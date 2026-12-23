@@ -1,6 +1,7 @@
 import { accountPage, escape, roleNames, settingsPage } from './accounts.js';
 import { inboxRows, isSnoozed, isUnread, queueTabs, timestamp, triageRows } from './queues.js';
 import { effortPoints, estimateOptions, estimateScales } from './estimation.js';
+import { dayValue, dependencyConflict, disconnectRoadmap, initiativeDetail, initiativeDirectory, initiativeStatuses, isoDay, linkedProjects, positionRoadmap, roadmapScales, todayDay } from './initiatives.js';
 
 const main = document.querySelector('#main');
 const sidebar = document.querySelector('#sidebar');
@@ -9,7 +10,6 @@ const formDialog = document.querySelector('#form-dialog');
 const searchDialog = document.querySelector('#search-dialog');
 const notice = document.querySelector('#notice');
 const priorityNames = ['No priority', 'Urgent', 'High', 'Medium', 'Low'];
-const priorityMarks = ['—', '!', '↑', '↗', '↓'];
 const statusMarks = { triage: '◇', backlog: '◌', unstarted: '○', started: '◐', completed: '✓', canceled: '×' };
 const workflowCategories = [{ id: 'backlog', name: 'Backlog' }, { id: 'unstarted', name: 'Unstarted' }, { id: 'started', name: 'Started' }, { id: 'completed', name: 'Completed' }, { id: 'canceled', name: 'Canceled' }];
 const workflowColors = ['Default', 'Gray', 'Blue', 'Purple', 'Green', 'Gold', 'Rose'].map(name => ({ id: name.toLowerCase(), name }));
@@ -31,6 +31,8 @@ let layout;
 let filters;
 let editing;
 let dragged;
+let scheduleDrag;
+let draggedRoadmapLink;
 let notifyTimer;
 let writePending = false;
 let mobileNavigation = false;
@@ -51,6 +53,8 @@ let previewId;
 let highlightedIssueId;
 let selectionAnchor;
 let rangeBase;
+let initiativeFilter = 'All initiatives';
+let roadmap = { id: '', layout: 'timeline', zoom: 'year', pivot: todayDay(), status: '' };
 let darkTheme = localStorage.getItem('relay-theme') !== 'light';
 
 function applyTheme() {
@@ -160,17 +164,18 @@ function draftsPage() {
 }
 
 function context() {
-  const [page, id] = (savedView()?.config.scope || scope).split('/');
-  return { page, id, item: get({ team: 'teams', triage: 'teams', projects: 'projects', cycles: 'cycles' }[page] || 'teams', id) };
+  const [page, id, section] = (savedView()?.config.scope || scope).split('/');
+  return { page, id, section, item: get({ team: 'teams', triage: 'teams', initiatives: 'initiatives', projects: 'projects', cycles: 'cycles' }[page] || 'teams', id) };
 }
 
 function navLink(page, label, icon, extra = '', count = 0, accessibleLabel = label) {
-  return `<a class="nav-link ${scope === page ? 'selected' : ''}" href="#${page}" ${scope === page ? 'aria-current="page"' : ''}>
+  const selected = scope === page || page === 'initiatives' && scope.startsWith('initiatives/');
+  return `<a class="nav-link ${selected ? 'selected' : ''}" href="#${page}" ${selected ? 'aria-current="page"' : ''}>
     <span class="nav-icon ${extra}" aria-hidden="true">${icon}</span><span class="nav-link-label" aria-label="${escape(accessibleLabel)}">${escape(label)}</span>${count ? `<span class="nav-count" aria-label="${count} pending">${count > 99 ? '99+' : count}</span>` : ''}</a>`;
 }
 
 const favoriteKinds = {
-  issue: ['issues', '▤'], team: ['teams', '⚙'], project: ['projects', '◇'], cycle: ['cycles', '◷'], view: ['views', '▱'],
+  issue: ['issues', '▤'], team: ['teams', '⚙'], initiative: ['initiatives', '◈'], project: ['projects', '◇'], cycle: ['cycles', '◷'], view: ['views', '▱'],
 };
 
 function isFavorite(kind, id) {
@@ -211,6 +216,7 @@ function renderSidebar() {
     </nav>
     <div class="nav-label">Workspace</div>
     <nav class="nav-stack" aria-label="Planning">
+      ${data.role !== 'guest' ? navLink('initiatives', 'Initiatives', '◈') : ''}
       ${navLink('projects', 'Projects', '◇')}${navLink('cycles', 'Cycles', '◷')}
       ${navLink('views', 'Saved views', '▱')}
     </nav>
@@ -229,29 +235,38 @@ function renderSidebar() {
 
 function render() {
   const focusedIssueId = document.activeElement?.dataset.issueLink;
+  const previousViewport = main.querySelector('.roadmap-viewport');
+  const previousRoadmap = previousViewport && { key: previousViewport.dataset.roadmapKey, left: previousViewport.scrollLeft, top: previousViewport.scrollTop };
+  if (previousViewport) disconnectRoadmap();
   renderSidebar();
   const view = savedView();
-  const { page, id, item } = context();
+  const { page, id, section, item } = context();
   const workflow = page === 'settings' && id && item;
   const labelSettings = page === 'settings' && id === 'labels';
   const templateSettings = page === 'settings' && id === 'templates';
   const settingsTeamId = (labelSettings || templateSettings) && scope.split('/')[2];
   const settingsTeam = settingsTeamId && get('teams', settingsTeamId);
-  const title = page === 'triage' ? 'Triage' : labelSettings ? 'Issue labels' : templateSettings ? 'Issue templates' : workflow ? 'Team workflow' : view?.name || item?.name || ({ inbox: 'Inbox', issues: 'All issues', mine: 'My issues', drafts: 'Drafts', archive: 'Archive', projects: 'Projects', cycles: 'Cycles', views: 'Saved views', settings: 'Workspace settings' })[page] || 'Workspace';
-  const newAction = !id && !view && ['projects', 'cycles'].includes(page) ? page.slice(0, -1) : 'issue';
-  const canCreate = !['archive', 'settings'].includes(page) && (page !== 'triage' || item?.can_triage) && (newAction === 'issue' ? data.teams.length : data.role !== 'guest');
+  const title = page === 'triage' ? 'Triage' : labelSettings ? 'Issue labels' : templateSettings ? 'Issue templates' : workflow ? 'Team workflow' : view?.name || item?.name || ({ inbox: 'Inbox', issues: 'All issues', mine: 'My issues', drafts: 'Drafts', archive: 'Archive', initiatives: 'Initiatives', projects: 'Projects', cycles: 'Cycles', views: 'Saved views', settings: 'Workspace settings' })[page] || 'Workspace';
+  const newAction = !id && !view && ['initiatives', 'projects', 'cycles'].includes(page) ? page.slice(0, -1) : 'issue';
+  const canCreate = !['archive', 'settings'].includes(page) && (page !== 'initiatives' || !id) && (page !== 'triage' || item?.can_triage) && (newAction === 'issue' ? data.teams.length : data.role !== 'guest');
   const inlineTitle = !['projects', 'cycles', 'settings'].includes(page) && (page !== 'views' || Boolean(view));
-  const kind = id ? ({ projects: 'Projects', cycles: 'Cycles', triage: item?.name })[page] : '';
+  const kind = id ? ({ initiatives: 'Initiatives', projects: 'Projects', cycles: 'Cycles', triage: item?.name })[page] : '';
   const titleMarkup = inlineTitle ? `<h1>${escape(title)}</h1>` : `<strong>${escape(title)}</strong>`;
   const teamSuffix = page === 'team' && item && !view ? '<span class="breadcrumb-separator" aria-hidden="true">›</span><span>Issues</span>' : '';
-  const favoriteKind = { team: 'team', projects: 'project', cycles: 'cycle' }[page];
+  const favoriteKind = { team: 'team', initiatives: 'initiative', projects: 'project', cycles: 'cycle' }[page];
   const favorite = view ? favoriteControl('view', view.id) : favoriteKind && item ? favoriteControl(favoriteKind, item.id) : '';
+  const initiativeActions = page === 'initiatives' && item ? `<button type="button" class="icon-button" data-action="copy-initiative" aria-label="Copy initiative link" title="Copy initiative link">↗</button>
+    ${item.can_manage ? `<button type="button" class="icon-button" popovertarget="initiative-actions" aria-label="Initiative actions" title="Initiative actions">⋯</button>
+    <div class="issue-actions-menu initiative-actions-menu" id="initiative-actions" popover><button type="button" class="button compact" data-action="edit-initiative">Edit initiative</button>
+    <button type="button" class="button compact" data-action="archive-initiative">${item.archived_at ? 'Restore initiative' : 'Archive initiative'}</button></div>
+    ${item.archived_at ? '' : '<button type="button" class="icon-button" data-action="manage-initiative-projects" aria-label="Manage initiative projects" title="Manage initiative projects">+</button>'}` : ''}` : '';
   main.innerHTML = `<header class="topbar">
       <button type="button" class="button mobile-menu" data-action="toggle-nav" aria-controls="sidebar" aria-expanded="${mobileNavigation}" aria-label="Workspace navigation">☰</button>
-      <div class="breadcrumb">${page === 'team' && item && !view ? `<span class="team-header-icon ${item.color}" aria-hidden="true">⚙</span>` : ''}${kind ? `<span>${escape(kind)}</span><span class="breadcrumb-separator" aria-hidden="true">›</span>` : ''}${titleMarkup}${teamSuffix}${favorite}</div>
+      <div class="breadcrumb">${page === 'team' && item && !view ? `<span class="team-header-icon ${item.color}" aria-hidden="true">⚙</span>` : ''}${kind ? `${page === 'initiatives' ? '<a href="#initiatives">Initiatives</a>' : `<span>${escape(kind)}</span>`}<span class="breadcrumb-separator" aria-hidden="true">›</span>` : ''}${titleMarkup}${teamSuffix}${favorite}</div>
       <span class="sync-status" id="sync-status" role="status" data-active="${liveStatus === 'Live'}">${liveStatus}</span>
       <button class="button search-button" data-action="search" aria-label="Search workspace"><span class="search-icon" aria-hidden="true"></span> <span>Search</span> <span class="shortcut">${hint('Control or Command K', /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K')}</span></button>
       ${canCreate ? `<button class="button new-resource" data-action="create-${newAction}"><span aria-hidden="true">+</span> New ${newAction}</button>` : ''}
+      ${initiativeActions}
     </header><div class="workspace-content" id="page-content"></div>`;
   const pageContent = document.querySelector('#page-content');
   if (page === 'settings' && data.role === 'owner') {
@@ -267,6 +282,12 @@ function render() {
     renderQueuePage(pageContent, title, item);
   } else if (page === 'drafts' && !id) {
     pageContent.innerHTML = draftsPage();
+  } else if (page === 'initiatives' && data.role !== 'guest' && (!id || item)) {
+    pageContent.classList.add('initiative-page');
+    if (item && roadmap.id !== id) roadmap = { ...roadmap, id, pivot: todayDay(), status: '' };
+    pageContent.innerHTML = item ? initiativeDetail(data, item, ['projects', 'activity'].includes(section) ? section : 'overview', roadmap, avatar) : initiativeDirectory(data, initiativeFilter, avatar);
+    const viewport = main.querySelector('.roadmap-viewport');
+    if (viewport) positionRoadmap(viewport, previousRoadmap);
   } else if (id && !item || !['issues', 'mine', 'archive', 'projects', 'cycles', 'views', 'team'].includes(page)) {
     pageContent.innerHTML = empty('Page unavailable', 'This workspace item may have been removed or your access may have changed.');
   } else if (!view && !id && page === 'projects') {
@@ -397,7 +418,7 @@ async function refreshLive() {
     if (live !== connection || !data) return;
     const lostAccess = data.teams.some(team => !updated.teams.some(current => current.id === team.id));
     const focused = document.activeElement;
-    if (!lostAccess && (writePending || formDialog.open || searchDialog.open || dragged || document.querySelector('#inline-issue-form') || focused?.matches('input, textarea, select'))) {
+    if (!lostAccess && (writePending || formDialog.open || searchDialog.open || dragged || scheduleDrag || document.querySelector('#inline-issue-form') || focused?.matches('input, textarea, select'))) {
       liveDirty = true;
       deferred = true;
       return;
@@ -527,6 +548,23 @@ function projectDirectory() {
 function healthBadge(status) {
   const health = projectHealth[status];
   return `<span class="tag ${health.color}">${health.label}</span>`;
+}
+
+function projectDependencies(project) {
+  const links = data.projectDependencies.filter(link => link.blocking_id === project.id || link.blocked_id === project.id);
+  const canAdd = project.can_edit && data.projects.some(other => other.can_edit && other.id !== project.id);
+  if (!links.length && !canAdd) return '';
+  return `<section class="settings-section project-dependencies" aria-labelledby="project-dependencies"><header><h2 id="project-dependencies">Dependencies</h2>
+    ${canAdd ? '<button type="button" class="button compact" data-action="add-project-dependency">+ Add dependency</button>' : ''}</header>
+    ${links.length ? links.map(link => {
+      const blocking = get('projects', link.blocking_id);
+      const blocked = get('projects', link.blocked_id);
+      const outgoing = project.id === blocking.id;
+      const related = outgoing ? blocked : blocking;
+      return `<div class="project-dependency-row"><span class="muted">${outgoing ? 'Blocks' : 'Blocked by'}</span><a href="#projects/${related.id}">${escape(related.name)}</a>
+        ${dependencyConflict(blocking, blocked) ? '<span class="dependency-conflict">Dates overlap</span>' : ''}
+        ${blocking.can_edit && blocked.can_edit ? `<button class="text-button" type="button" data-action="view-project-dependency" data-id="${blocking.id}" data-target="${blocked.id}">Manage<span class="visually-hidden"> dependency with ${escape(related.name)}</span></button>` : ''}</div>`;
+    }).join('') : '<p class="milestone-empty">No dependencies yet.</p>'}</section>`;
 }
 
 function projectUpdates(project) {
@@ -710,13 +748,14 @@ function renderIssuePage(container, title, view) {
     ${data.projectTeams.filter(link => link.project_id === id).map(link => `<span class="tag blue">${escape(get('teams', link.team_id).name)}</span>`).join('')}</div>` : '';
   const milestones = !view && page === 'projects' && item ? projectMilestones(item, issues) : '';
   const updates = !view && page === 'projects' && item ? projectUpdates(item) : '';
+  const dependencies = !view && page === 'projects' && item ? projectDependencies(item) : '';
   const rollover = !view && page === 'cycles' && item && rolloverFor(item.id);
   const cycleHistory = rollover ? `<section class="cycle-history" aria-label="Cycle results">${progress(issues, rollover)}<span>${rollover.carried} carried to <a href="#cycles/${rollover.next_cycle_id}">${escape(get('cycles', rollover.next_cycle_id)?.name || 'the next cycle')}</a>${rollover.effort_carried === null ? '' : ` · ${rollover.effort_carried} points`}</span></section>` : '';
   const workList = !['projects', 'cycles'].includes(page);
   container.classList.toggle('work-list-page', workList);
   const overview = page === 'archive' ? '' : summary(issues, workList);
   const pageHeader = workList ? '' : `${heading(title, subtitle, edit)}${metadata}<div id="planning-progress"></div>${cycleHistory || overview}`;
-  container.innerHTML = `${pageHeader}${updates}${milestones}
+  container.innerHTML = `${pageHeader}${updates}${milestones}${dependencies}
     <section class="tracker" aria-label="Issue tracker">
       <div class="tracker-bar">
         <div class="tabs" aria-label="Issue scope">${tabs.map(([value, label]) => `<button data-tab="${value}" class="tab ${tab === value ? 'current' : ''}" aria-pressed="${tab === value}">${label}</button>`).join('')}</div>
@@ -984,7 +1023,11 @@ function statusIcon(status) {
 }
 
 function priorityIcon(priority) {
-  return `<span class="priority priority-${priority}" role="img" title="${priorityNames[priority]}" aria-label="${priorityNames[priority]}">${priorityMarks[priority]}</span>`;
+  const label = priorityNames[priority];
+  const mark = priority === 1
+    ? '<span class="priority-alert" aria-hidden="true">!</span>'
+    : '<span class="priority-bars" aria-hidden="true"><i></i><i></i><i></i></span>';
+  return `<span class="priority priority-${priority}" role="img" title="${label}" aria-label="${label}">${mark}</span>`;
 }
 
 function issueLabels(issue) {
@@ -998,7 +1041,7 @@ function blockedMark(blocked) {
 function issueRow(issue, blocked) {
   const label = dateLabel(issue.due_date);
   const project = get('projects', issue.project_id);
-  return `<div class="issue-row ${selection.has(issue.id) ? 'row-selected' : ''}"><span class="row-leading">${priorityIcon(issue.priority)}${selectionCheckbox(issue)}</span>
+  return `<div class="issue-row ${selection.has(issue.id) ? 'row-selected' : ''}"><span class="row-leading">${selectionCheckbox(issue)}${priorityIcon(issue.priority)}</span>
     <a class="issue-link" data-issue-link="${issue.id}" href="${issueLink(issue)}"><span class="issue-id">${escape(issue.identifier)}</span><span class="issue-name">${statusIcon(get('statuses', issue.status_id))}${blockedMark(blocked)}<span title="${escape(issue.title)}">${escape(issue.title)}</span></span><span class="row-labels">${issueLabels(issue)}${estimateBadge(issue)}</span></a>
     <div class="row-properties"><span class="row-project">${project ? `<span class="project-pill">${escape(project.name)}</span>` : ''}</span><span class="row-owner">${rowAssignee(issue)}</span>
     <span class="row-due ${overdue(issue, today()) ? 'overdue' : ''}">${label}</span></div></div>`;
@@ -1497,7 +1540,73 @@ function projectForm(project = null) {
     ${textArea('description', 'Description', project?.description, 5000)}${checklist('team_ids', 'Teams', data.teams, teams)}
     <div class="form-grid">${field('lead_id', 'Lead', data.people, project ? project.lead_id ?? '' : data.viewer, 'No lead')}
       ${field('status', 'Status', ['Planned', 'In progress', 'Done'].map(name => ({ id: name, name })), project?.status ?? 'Planned', null)}
+      ${field('priority', 'Priority', priorityNames.map((name, id) => ({ id, name })), project?.priority ?? 0, null)}
+      ${input('start_date', 'Start date', project?.start_date ?? '', 'date')}
       ${input('target_date', 'Target date', project?.target_date ?? '', 'date')}</div>`, project ? 'Save changes' : 'Create project', project?.id);
+}
+
+function initiativeOwnerField(teamId, selected) {
+  const owners = data.people.filter(person => data.initiativeOwners.includes(person.id) && (!teamId || data.assignable[teamId]?.includes(person.id)));
+  return field('owner_id', 'Owner', owners, selected, 'Unassigned');
+}
+
+function initiativeForm(item = null) {
+  document.querySelector('#initiative-actions:popover-open')?.hidePopover();
+  const team = item ? `<div class="form-field">Lead team<span class="form-static">${escape(get('teams', item.team_id)?.name || 'Workspace')}</span></div>`
+    : field('team_id', 'Lead team', data.teams, '', 'Workspace');
+  openForm(item ? 'Edit initiative' : 'New initiative', 'initiative', `${input('name', 'Name', item?.name, 'text', 'required maxlength="100" autofocus')}
+    ${input('summary', 'Summary', item?.summary, 'text', 'maxlength="240"')}${textArea('description', 'Description', item?.description)}
+    <div class="form-grid">${team}<div id="initiative-owner-field">${initiativeOwnerField(item?.team_id, item ? item.owner_id : data.viewer)}</div>
+    ${field('status', 'Status', initiativeStatuses.map(name => ({ id: name, name })), item?.status || 'Planned', null)}
+    ${field('priority', 'Priority', priorityNames.map((name, id) => ({ id, name })), item?.priority ?? 0, null)}
+    ${input('target_date', 'Target date', item?.target_date, 'date')}</div>`, item ? 'Save changes' : 'Create initiative', item?.id);
+}
+
+function projectDependencyForm(project) {
+  const candidates = data.projects.filter(candidate => candidate.can_edit && candidate.id !== project.id);
+  if (!project.can_edit || !candidates.length) return;
+  openForm('Add dependency', 'add-project-dependency', `<p class="form-context">${escape(project.name)}</p>
+    ${field('direction', 'Relationship', [{ id: 'blocks', name: 'Blocks' }, { id: 'blocked-by', name: 'Blocked by' }], 'blocks', null)}
+    ${field('project', 'Project', candidates, '', 'Choose a project', true)}`, 'Add dependency', project.id);
+}
+
+function viewProjectDependency(blocking, blocked) {
+  if (!blocking || !blocked) return;
+  const canEdit = blocking.can_edit && blocked.can_edit;
+  openForm('Project dependency', 'view-project-dependency', `<p><a class="dependency-project-link" href="#projects/${blocking.id}">${escape(blocking.name)}</a> blocks
+    <a class="dependency-project-link" href="#projects/${blocked.id}">${escape(blocked.name)}</a>.</p>
+    ${dependencyConflict(blocking, blocked) ? '<p class="dependency-conflict">The blocking project finishes after the dependent project starts.</p>' : ''}`,
+    canEdit ? 'Remove dependency' : 'Done', blocking.id);
+  editing.blocked = blocked.id;
+  editing.canEdit = canEdit;
+}
+
+function roadmapDatesForm(project) {
+  if (!project?.can_edit) return;
+  openForm('Schedule project', 'project-schedule', `<p class="form-context">${escape(project.name)}</p>
+    <div class="form-grid">${input('start_date', 'Start date', project.start_date, 'date')}${input('target_date', 'Target date', project.target_date, 'date')}</div>`,
+    'Save dates', project.id);
+  editing.previousDates = project;
+}
+
+function saveRoadmapDates(project, start, target) {
+  return api(`/api/projects/${project.id}/schedule`, 'PATCH', {
+    start_date: start, target_date: target,
+    previous_start_date: project.start_date, previous_target_date: project.target_date,
+  });
+}
+
+function initiativeProjectsForm(item) {
+  const projects = linkedProjects(data, item.id);
+  openForm('Manage initiative projects', 'initiative-projects', `<p class="form-context">${escape(item.name)}</p>
+    ${data.projects.length ? checklist('project_ids', 'Projects', data.projects, projects.map(project => project.id)) : '<p class="muted">Create a project to link it here.</p>'}`, 'Save projects', item.id);
+  editing.projectIds = projects.map(project => project.id);
+}
+
+function initiativeUpdateForm(item) {
+  const choices = Object.entries(projectHealth).map(([id, value]) => ({ id, name: value.label }));
+  openForm('Post initiative update', 'initiative-update', `<p class="form-context">${escape(item.name)}</p>
+    ${field('health', 'Health', choices, 'on_track', null)}${textArea('body', 'Update')}`, 'Post update', item.id);
 }
 
 function cycleForm(cycle = null) {
@@ -1864,6 +1973,7 @@ function search() {
 function searchResults(query) {
   const normalized = query.trim().toLowerCase();
   const actions = [['New issue', 'create-issue', 'C'], ['Inbox', 'go-inbox'], ['All issues', 'go-issues'], ['My issues', 'go-mine'], ['Projects', 'go-projects'], ['Cycles', 'go-cycles'], ['Saved views', 'go-views']];
+  if (data.role !== 'guest') actions.push(['Initiatives', 'go-initiatives'], ['New initiative', 'create-initiative']);
   const opened = openedIssue();
   if (opened && !opened.archived_at) actions.push(['Add issue relationship', 'add-relation']);
   const favorite = currentFavoriteControl();
@@ -1874,7 +1984,7 @@ function searchResults(query) {
     .sort((a, b) => issueScore(a) - issueScore(b) || Number(Boolean(a.archived_at)) - Number(Boolean(b.archived_at)) || b.updated_at.localeCompare(a.updated_at)).slice(0, 8)
     : (recent.length ? recent : data.issues.filter(issue => !issue.archived_at).sort((a, b) => b.updated_at.localeCompare(a.updated_at))).slice(0, 5);
   const commands = actions.filter(([label]) => label.toLowerCase().includes(normalized));
-  const searchGroups = normalized ? [['projects', 'Projects'], ['cycles', 'Cycles'], ['views', 'Saved views'], ['teams', 'Teams']].map(([kind, label]) => {
+  const searchGroups = normalized ? [['initiatives', 'Initiatives'], ['projects', 'Projects'], ['cycles', 'Cycles'], ['views', 'Saved views'], ['teams', 'Teams']].map(([kind, label]) => {
     const items = data[kind].filter(item => `${item.name} ${item.description || ''}`.toLowerCase().includes(normalized)).slice(0, 4);
     return items.length ? `<div class="search-group">${label}</div>${items.map(item => `<a class="search-result" href="#${kind === 'teams' ? 'team' : kind}/${item.id}">${escape(item.name)}</a>`).join('')}` : '';
   }).join('') : '';
@@ -1939,6 +2049,7 @@ async function submitEditor(form) {
     if (values.has('intake')) body.intake = true;
   }
   if (kind === 'project') body.team_ids = values.getAll('team_ids');
+  if (kind === 'project' || kind === 'initiative') body.priority = Number(body.priority);
   if (kind === 'view') body.config = { scope: savedView()?.config.scope || scope, tab, layout, filters };
   const updated = await api(path, id ? 'PATCH' : 'POST', body);
   try {
@@ -1969,7 +2080,7 @@ async function submitEditor(form) {
   if (kind === 'issue') {
     if (!id) location.hash = issueLink(updated);
     else render();
-  } else if (scope === `${kind}s/${updated.id}`) {
+  } else if (scope === `${kind}s/${updated.id}` || kind === 'initiative' && context().id === updated.id) {
     render();
   } else {
     location.hash = `#${kind}s/${updated.id}`;
@@ -1990,7 +2101,81 @@ async function applySelection(property, value) {
   });
 }
 
+main.addEventListener('pointerdown', event => {
+  draggedRoadmapLink = undefined;
+  const bar = event.target.closest('[data-roadmap-project]');
+  if (!bar || scheduleDrag || writePending || event.button !== 0 || event.pointerType === 'touch' || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  const project = get('projects', bar.dataset.roadmapProject);
+  if (!project?.can_edit) return;
+  const viewport = bar.closest('.roadmap-viewport');
+  scheduleDrag = {
+    bar, viewport, project, pointer: event.pointerId, x: event.clientX, scroll: viewport.scrollLeft, edge: event.target.dataset.roadmapEdge,
+    start: dayValue(project.start_date), target: dayValue(project.target_date),
+  };
+  bar.setPointerCapture(event.pointerId);
+});
+
+main.addEventListener('pointermove', event => {
+  if (scheduleDrag?.pointer !== event.pointerId) return;
+  const drag = scheduleDrag;
+  const { bar, viewport, project, start, target, edge } = drag;
+  const dx = event.clientX - drag.x + viewport.scrollLeft - drag.scroll;
+  if (!drag.active && Math.abs(dx) < 5) return;
+  drag.active = true;
+  bar.classList.add('schedule-dragging');
+  const unit = Number(viewport.dataset.roadmapUnit);
+  const min = dayValue('0001-01-01');
+  const max = dayValue('9999-12-31');
+  const first = start ?? target;
+  const last = target ?? start;
+  const delta = Math.max(min - first, Math.min(max - last, Math.round(dx / unit)));
+  const newStart = start === null ? null : edge === 'end' ? start : Math.min(start + delta, edge === 'start' ? target : max);
+  const newTarget = target === null ? null : edge === 'start' ? target : Math.max(target + delta, edge === 'end' ? start : min);
+  drag.dates = [isoDay(newStart), isoDay(newTarget)];
+  const origin = Number(viewport.dataset.roadmapStart);
+  const lastVisible = Number(viewport.dataset.roadmapEnd);
+  const left = Math.min(lastVisible - 1, Math.max(origin, newStart ?? newTarget));
+  const end = Math.min(lastVisible, Math.max(left + 1, (newTarget ?? newStart) + 1));
+  bar.style.setProperty('--schedule-left', `${Math.round((left - origin) * unit)}px`);
+  bar.style.setProperty('--schedule-width', `${Math.max(10, Math.round((end - left) * unit))}px`);
+  bar.querySelector('span').textContent = delta
+    ? drag.dates.filter(Boolean).map(value => dateLabel(value)).join(' – ')
+    : project.name;
+});
+
+function finishScheduleDrag(event) {
+  if (scheduleDrag?.pointer !== event.pointerId) return;
+  const { bar, active, project, dates } = scheduleDrag;
+  scheduleDrag = undefined;
+  if (active && event.type === 'pointerup') draggedRoadmapLink = bar;
+  bar.classList.remove('schedule-dragging');
+  bar.style.removeProperty('--schedule-left');
+  bar.style.removeProperty('--schedule-width');
+  bar.querySelector('span').textContent = project.name;
+  if (bar.isConnected && event.type === 'pointerup' && dates && (dates[0] !== project.start_date || dates[1] !== project.target_date)) {
+    write(async () => {
+      try {
+        await saveRoadmapDates(project, ...dates);
+      } catch (error) {
+        if (error.status === 409) liveDirty = true;
+        throw error;
+      }
+      data = await api();
+      render();
+      toast('Project dates saved');
+    });
+  } else refreshLive();
+}
+
+for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) main.addEventListener(event, finishScheduleDrag);
+
 document.addEventListener('click', event => {
+  if (event.detail && event.target.closest('.roadmap-bar') === draggedRoadmapLink) {
+    draggedRoadmapLink = undefined;
+    event.preventDefault();
+    return;
+  }
+  if (event.target.closest('.dependency-project-link')) formDialog.close();
   const control = event.target.closest('button[data-action], button[data-tab], button[data-layout], button[data-queue-tab]');
   if (control?.dataset.action === 'switch-account') {
     write(async () => {
@@ -2332,8 +2517,53 @@ document.addEventListener('click', event => {
       issueForm();
       break;
     case 'create-project': projectForm(); break;
+    case 'create-initiative':
+      if (searchDialog.open) searchDialog.close();
+      initiativeForm();
+      break;
+    case 'edit-initiative': if (context().item?.can_manage) initiativeForm(context().item); break;
+    case 'copy-initiative':
+      write(async () => {
+        await navigator.clipboard.writeText(location.href);
+        toast('Initiative link copied');
+      });
+      break;
+    case 'archive-initiative': {
+      const { item } = context();
+      if (!item?.can_manage) break;
+      document.querySelector('#initiative-actions:popover-open')?.hidePopover();
+      const action = item.archived_at ? 'Restore initiative' : 'Archive initiative';
+      openForm(action, 'initiative-archive', `<p>${action} “${escape(item.name)}”?</p>`, action, item.id);
+      break;
+    }
+    case 'manage-initiative-projects': if (context().item?.can_manage) initiativeProjectsForm(context().item); break;
+    case 'post-initiative-update': if (context().item) initiativeUpdateForm(context().item); break;
+    case 'filter-initiatives':
+      initiativeFilter = control.dataset.value;
+      render();
+      main.querySelector(`[data-value="${initiativeFilter}"]`)?.focus();
+      break;
+    case 'roadmap-today': {
+      if (roadmap.pivot !== todayDay()) { roadmap.pivot = todayDay(); render(); }
+      else {
+        const viewport = main.querySelector('.roadmap-viewport');
+        if (viewport) positionRoadmap(viewport);
+      }
+      main.querySelector('[data-action="roadmap-today"]')?.focus({ preventScroll: true });
+      break;
+    }
+    case 'roadmap-shift': {
+      const { step } = control.dataset;
+      roadmap.pivot += Number(step) * roadmapScales[roadmap.zoom][2];
+      render();
+      main.querySelector(`[data-action="roadmap-shift"][data-step="${step}"]`)?.focus({ preventScroll: true });
+      break;
+    }
     case 'create-cycle': cycleForm(); break;
     case 'edit-project': projectForm(context().item); break;
+    case 'edit-roadmap-dates': roadmapDatesForm(get('projects', control.dataset.id)); break;
+    case 'add-project-dependency': projectDependencyForm(context().item); break;
+    case 'view-project-dependency': viewProjectDependency(get('projects', control.dataset.id), get('projects', control.dataset.target)); break;
     case 'edit-cycle': cycleForm(context().item); break;
     case 'copy-issue':
       if (issue) write(async () => {
@@ -2388,6 +2618,15 @@ document.addEventListener('input', event => {
 
 document.addEventListener('change', event => {
   const target = event.target;
+  const roadmapField = { 'roadmap-scale': 'zoom', 'initiative-project-layout': 'layout', 'initiative-project-status': 'status' }[target.id];
+  if (roadmapField) {
+    roadmap[roadmapField] = target.value;
+    render();
+    document.getElementById(target.id)?.focus({ preventScroll: true });
+  }
+  if (target.name === 'team_id' && editing?.kind === 'initiative' && target.form?.id === 'editor-form') {
+    document.querySelector('#initiative-owner-field').innerHTML = initiativeOwnerField(target.value, target.form.elements.owner_id.value);
+  }
   if (target.dataset.rowAssignee) {
     const issue = get('issues', target.dataset.rowAssignee);
     if (!issue) return;
@@ -2543,6 +2782,41 @@ document.addEventListener('submit', event => {
         }, `[data-action="team-estimates"][data-id="${id}"]`);
       }
       if (editing.kind === 'issue-relation') return changeRelation(editing.id, 'POST', Object.fromEntries(new FormData(form)));
+      if (['add-project-dependency', 'view-project-dependency', 'project-schedule'].includes(editing.kind)) {
+        const { id, kind, blocked, canEdit, previousDates } = editing;
+        const values = new FormData(form);
+        if (kind === 'add-project-dependency') {
+          const related = values.get('project');
+          const [source, target] = values.get('direction') === 'blocks' ? [id, related] : [related, id];
+          await api(`/api/projects/${source}/dependencies/${target}`, 'PATCH', {});
+        }
+        if (kind === 'view-project-dependency' && canEdit) await api(`/api/projects/${id}/dependencies/${blocked}`, 'DELETE', {});
+        if (kind === 'project-schedule') await saveRoadmapDates(previousDates, values.get('start_date'), values.get('target_date'));
+        data = await api();
+        formDialog.close();
+        render();
+        return;
+      }
+      if (['initiative-projects', 'initiative-update', 'initiative-archive'].includes(editing.kind)) {
+        const { id, kind } = editing;
+        const item = get('initiatives', id);
+        const path = `/api/initiatives/${id}`;
+        const values = new FormData(form);
+        if (kind === 'initiative-projects') {
+          const selected = values.getAll('project_ids');
+          await api(`${path}/projects`, 'PATCH', {
+            link_ids: selected.filter(id => !editing.projectIds.includes(id)),
+            unlink_ids: editing.projectIds.filter(id => !selected.includes(id)),
+          });
+        }
+        if (kind === 'initiative-update') await api(`${path}/updates`, 'POST', Object.fromEntries(values));
+        if (kind === 'initiative-archive') await api(path, 'PATCH', { archived: !item.archived_at });
+        data = await api();
+        formDialog.close();
+        if (kind === 'initiative-update' && !scope.endsWith('/activity')) location.hash = `#initiatives/${id}/activity`;
+        else render();
+        return;
+      }
       if (editing.kind === 'issue-template') {
         const { id, teamId } = editing;
         const fields = new FormData(form);
