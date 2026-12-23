@@ -18,8 +18,10 @@ export function teamReviewer(actor, teamId) {
 
 export function visibleTeams(actor) {
   return all(`SELECT team.id, team.name, team.code, team.color, team.visibility,
-    intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority
+    intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority,
+    rollover.team_id IS NOT NULL AS rollover_enabled
     FROM teams AS team LEFT JOIN team_triage AS intake ON intake.team_id = team.id
+    LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id
     WHERE ${visibleTeam} ORDER BY team.rowid`, actor.role, actor.id).map(team => ({ ...team, can_triage: Boolean(team.triage_enabled && teamReviewer(actor, team.id)) }));
 }
 
@@ -39,7 +41,7 @@ export function canEditProject(actor, projectId) {
 function assignablePeople(team) {
   return all(`SELECT person.id FROM people AS person
     LEFT JOIN workspace_members AS member ON member.person_id = person.id
-    WHERE (? = 'workspace' AND (member.role IS NULL OR member.role <> 'guest'))
+    WHERE (? = 'workspace' AND person.id <> 'cycle-rollover' AND (member.role IS NULL OR member.role <> 'guest'))
       OR EXISTS (SELECT 1 FROM team_members WHERE team_id = ? AND person_id = person.id)`, team.visibility, team.id).map(person => person.id);
 }
 
@@ -103,8 +105,10 @@ export function snapshot(actor) {
     teams,
     statuses: byTeams('SELECT * FROM statuses WHERE team_id IN (:teams) ORDER BY position, rowid'),
     projects,
+    milestones: all('SELECT * FROM milestones ORDER BY target_date IS NULL, target_date, rowid').filter(milestone => projects.some(project => project.id === milestone.project_id)),
     projectTeams: byTeams('SELECT * FROM project_teams WHERE team_id IN (:teams)'),
     cycles: byTeams('SELECT * FROM cycles WHERE team_id IN (:teams) ORDER BY start_date DESC, rowid'),
+    cycleRollovers: byTeams('SELECT rollover.* FROM cycle_rollovers AS rollover JOIN cycles ON cycles.id = rollover.cycle_id WHERE cycles.team_id IN (:teams)'),
     labels: all('SELECT * FROM labels ORDER BY name'),
     issues,
     issueLabels: byTeams('SELECT issue_labels.* FROM issue_labels JOIN issues ON issues.id = issue_labels.issue_id WHERE issues.team_id IN (:teams)'),
@@ -137,8 +141,10 @@ export function workspaceSettings() {
       FROM workspace_members AS member JOIN accounts AS account ON account.person_id = member.person_id
       JOIN people AS person ON person.id = member.person_id ORDER BY person.name`),
     teams: all(`SELECT team.id, team.name, team.code, team.color, team.visibility,
-      intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority
-      FROM teams AS team LEFT JOIN team_triage AS intake ON intake.team_id = team.id ORDER BY team.rowid`),
+      intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority,
+      rollover.team_id IS NOT NULL AS rollover_enabled FROM teams AS team
+      LEFT JOIN team_triage AS intake ON intake.team_id = team.id
+      LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id ORDER BY team.rowid`),
     teamMembers: all('SELECT team_id, person_id FROM team_members'),
     invitations: listInvitations(),
   };

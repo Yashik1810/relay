@@ -1,5 +1,6 @@
 import { all, one, run, transaction } from './db.mjs';
 import { notifySubscribers } from './notifications.mjs';
+import { activeCycleStatus, hasRolledOver } from './planning.mjs';
 import { canSeeTeam, nextIssueTimestamp, recordActivity, teamReviewer } from './workspace.mjs';
 import { assert, snoozeUntil, string } from './validation.mjs';
 
@@ -74,8 +75,9 @@ export function reviewTriage(actor, issueId, input) {
     const priority = accepted ? input.priority ?? issue.priority : issue.priority;
     assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid priority.');
     assert(!accepted || !intake.require_priority || priority > 0, 'Set a priority before accepting this issue.');
-    run(`UPDATE issues SET status_id = ?, priority = ?, duplicate_of_id = ?, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`,
-      status.id, priority, target?.id ?? null, nextIssueTimestamp(issue), issue.id);
+    const cycle = activeCycleStatus(status.category) && hasRolledOver(issue.cycle_id) ? null : issue.cycle_id;
+    run(`UPDATE issues SET status_id = ?, priority = ?, duplicate_of_id = ?, cycle_id = ?, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`,
+      status.id, priority, target?.id ?? null, cycle, nextIssueTimestamp(issue), issue.id);
     const description = accepted ? `accepted this issue into ${status.name}` : target ? 'marked this issue as a duplicate' : 'declined this issue in triage';
     recordActivity(issue.id, actor.id, description);
     if (explanation) recordActivity(issue.id, actor.id, explanation, 'comment');

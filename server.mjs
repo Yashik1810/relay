@@ -6,7 +6,8 @@ import { acceptInvitation, allowAuthentication, createInvitation, endSession, ne
 import { canAssign, canEditProject, canSeeTeam, canSeeViewScope, nextIssueTimestamp, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
 import { markInboxRead, notifyAssignment, notifySubscribers, setSubscription, subscribeAutomatically, updateNotification } from './notifications.mjs';
 import { configureTriage, intakeStatus, reviewTriage } from './triage.mjs';
-import { assert, string } from './validation.mjs';
+import { activeCycleStatus, configureRollover, hasRolledOver, removeMilestone, rollOverCycles, saveMilestone } from './planning.mjs';
+import { assert, date, string } from './validation.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -15,15 +16,8 @@ const assets = {
   '/queues.js': ['queues.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
-const issueFields = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'cycle_id', 'parent_id', 'due_date'];
-const fieldNames = ['title', 'description', 'status', 'priority', 'assignee', 'project', 'cycle', 'parent issue', 'due date'];
-
-function date(value, field) {
-  if (value === null || value === '') return null;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  assert(typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(+parsed) && parsed.toISOString().slice(0, 10) === value, `${field} must be a valid date.`);
-  return value;
-}
+const issueFields = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'cycle_id', 'parent_id', 'due_date', 'milestone_id'];
+const fieldNames = ['title', 'description', 'status', 'priority', 'assignee', 'project', 'cycle', 'parent issue', 'due date', 'milestone'];
 
 function findIssue(actor, id) {
   const issue = one('SELECT * FROM issues WHERE id = ? OR identifier = ?', id, id);
@@ -59,7 +53,8 @@ function issueValues(actor, input, current) {
   const priority = chosen('priority') ?? 0;
   const assignee = chosen('assignee_id') || null;
   const project = chosen('project_id') || null;
-  const cycle = chosen('cycle_id') || null;
+  let cycle = chosen('cycle_id') || null;
+  const milestone = (Object.hasOwn(input, 'milestone_id') || project === current?.project_id ? chosen('milestone_id') : null) || null;
   const parent = chosen('parent_id') || null;
   const due = date(chosen('due_date') ?? null, 'Due date');
   const destination = one('SELECT category FROM statuses WHERE id = ? AND team_id = ?', status, team.id);
@@ -70,7 +65,12 @@ function issueValues(actor, input, current) {
   assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid priority.');
   assert(!assignee || assignee === current?.assignee_id || typeof assignee === 'string' && canAssign(actor, team, assignee), 'Choose an assignee with access to this team.');
   assert(!project || typeof project === 'string' && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', project, team.id), 'Choose a project that includes this team.');
+  assert(!milestone || typeof milestone === 'string' && one('SELECT id FROM milestones WHERE id = ? AND project_id = ?', milestone, project), 'Choose a milestone in this issue’s project.');
   assert(!cycle || typeof cycle === 'string' && one('SELECT id FROM cycles WHERE id = ? AND team_id = ?', cycle, team.id), 'Choose a cycle from this team.');
+  if (activeCycleStatus(destination.category) && hasRolledOver(cycle)) {
+    assert(cycle === current?.cycle_id, 'Active issues can’t be added to a cycle that has rolled over.');
+    cycle = null;
+  }
   if (parent && parent !== current?.parent_id) {
     assert(typeof parent === 'string' && one('SELECT id FROM issues WHERE id = ? AND team_id = ? AND archived_at IS NULL', parent, team.id), 'Choose an active parent issue from this team.');
     const ancestors = all(`WITH RECURSIVE ancestors(id, parent_id) AS (
@@ -79,7 +79,7 @@ function issueValues(actor, input, current) {
     ) SELECT id FROM ancestors`, parent);
     assert(!ancestors.some(ancestor => ancestor.id === current?.id), 'An issue can’t be its own ancestor.');
   }
-  return { team, fields: [title, description, status, priority, assignee, project, cycle, parent, due] };
+  return { team, fields: [title, description, status, priority, assignee, project, cycle, parent, due, milestone] };
 }
 
 function createIssue(actor, input) {
@@ -90,7 +90,7 @@ function createIssue(actor, input) {
     const id = randomUUID();
     const timestamp = now();
     run(`INSERT INTO issues(id, identifier, team_id, ${issueFields.join(', ')}, creator_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, `${team.code}-${sequence}`, team.id, ...fields, actor.id, timestamp, timestamp);
+      VALUES (${Array(6 + issueFields.length).fill('?').join(', ')})`, id, `${team.code}-${sequence}`, team.id, ...fields, actor.id, timestamp, timestamp);
     writeLabels(id, labels);
     recordActivity(id, actor.id, 'created this issue');
     const issue = findIssue(actor, id);
@@ -143,7 +143,8 @@ function archiveIssue(actor, id, input) {
 
 function setArchived(actor, issue, archived) {
   if (Boolean(issue.archived_at) === archived) return issue;
-  run('UPDATE issues SET archived_at = ?, updated_at = ? WHERE id = ?', archived ? now() : null, nextIssueTimestamp(issue), issue.id);
+  const reopen = !archived && hasRolledOver(issue.cycle_id) && activeCycleStatus(one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category);
+  run('UPDATE issues SET archived_at = ?, cycle_id = ?, updated_at = ? WHERE id = ?', archived ? now() : null, reopen ? null : issue.cycle_id, nextIssueTimestamp(issue), issue.id);
   recordActivity(issue.id, actor.id, archived ? 'archived this issue' : 'restored this issue');
   return findIssue(actor, issue.id);
 }
@@ -221,9 +222,10 @@ function saveCycle(actor, input, id) {
   assert(start && end && start <= end, 'Choose a valid date range.');
   return transaction(() => {
     if (id) {
-      const cycle = one('SELECT team_id FROM cycles WHERE id = ?', id);
+      const cycle = one('SELECT team_id, start_date, end_date FROM cycles WHERE id = ?', id);
       assert(cycle && canSeeTeam(actor, cycle.team_id), 'Cycle not found.', 404);
       assert(cycle.team_id === team, 'Choose the existing team for this cycle.');
+      assert(!hasRolledOver(id) || cycle.start_date === start && cycle.end_date === end, 'Dates are fixed after a cycle rolls over.', 409);
     }
     const cycleId = id || randomUUID();
     assert(!one('SELECT id FROM cycles WHERE id <> ? AND team_id = ? AND start_date <= ? AND end_date >= ?', cycleId, team, end, start), 'This cycle overlaps an existing cycle for the team.', 409);
@@ -238,7 +240,7 @@ function saveView(actor, input, id = randomUUID()) {
   const { scope, layout, tab, filters } = input.config ?? {};
   assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created', 'subscribed'].includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'cycle', 'due', 'sort', 'group'];
+  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'milestone', 'cycle', 'due', 'sort', 'group'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
   assert(!filters.group || ['status', 'assignee', 'priority', 'team', 'none'].includes(filters.group), 'Choose a valid grouping.');
   run(`INSERT INTO views(id, name, config, owner_id) VALUES (?, ?, ?, ?)
@@ -348,6 +350,7 @@ const server = createServer(async (req, res) => {
       const invitation = path.match(/^\/api\/settings\/invitations\/([a-z0-9-]+)$/i);
       const team = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)$/i);
       const triage = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/triage$/i);
+      const rollover = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/rollover$/i);
       if (method === 'DELETE' && invitation) {
         revokeInvitation(invitation[1]);
         publish({ people: [actor.id] });
@@ -363,11 +366,29 @@ const server = createServer(async (req, res) => {
         publish({ teams: [triage[1]] });
         return json(res, 200, { updated: true });
       }
+      if (method === 'PATCH' && rollover) {
+        configureRollover(rollover[1], input);
+        publish({ teams: [rollover[1]] });
+        return json(res, 200, { updated: true });
+      }
     }
     const issueRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)(?:\/(activity|archive|triage|subscription))?$/i);
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
+    const milestone = path.match(/^\/api\/projects\/([a-z0-9-]+)\/milestones(?:\/([a-z0-9-]+))?$/i);
     const inboxRoute = path.match(/^\/api\/inbox\/([a-z0-9-]+)$/i);
+    if (milestone) {
+      const [, projectId, id] = milestone;
+      if (id && method === 'DELETE') {
+        publish({ teams: removeMilestone(actor, projectId, id) });
+        return json(res, 200, { removed: true });
+      }
+      if (!id && method === 'POST' || id && method === 'PATCH') {
+        const result = saveMilestone(actor, projectId, input, id);
+        publish({ teams: result.teams });
+        return json(res, id ? 200 : 201, { id: result.id });
+      }
+    }
     if (method === 'PATCH' && inboxRoute) {
       if (inboxRoute[1] === 'read-all') markInboxRead(actor);
       else updateNotification(actor, inboxRoute[1], input);
@@ -451,3 +472,15 @@ const server = createServer(async (req, res) => {
 server.listen(Number(process.env.PORT || 4173), '127.0.0.1', () => {
   console.log(`Relay is running at http://127.0.0.1:${server.address().port}`);
 });
+
+function applyCycleRollover() {
+  try {
+    const teams = rollOverCycles();
+    if (teams.length) publish({ teams });
+  } catch (error) {
+    console.error('Cycle rollover failed', error);
+  }
+}
+
+applyCycleRollover();
+setInterval(applyCycleRollover, 60_000).unref();

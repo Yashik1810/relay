@@ -248,3 +248,39 @@ test('Inbox is personal, keeps unread and snoozed state, and respects revoked ac
   await guest.request(inboxPath, 'PATCH', { read: false }, 404);
   await guest.request(`${path}/subscription`, 'PATCH', { subscribed: true }, 404);
 });
+
+test('milestone assignment stays within its project and deletion preserves issues', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Planning Studio', password });
+  const invitation = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token: invitation.token, name: 'Guest', password });
+  const milestoneInput = { name: 'Pilot launch', description: 'Deliver the first release', target_date: '2040-05-03' };
+  const url = '/api/projects/onboarding/milestones';
+  const milestone = await owner.request(url, 'POST', milestoneInput, 201);
+  const other = await owner.request('/api/projects/reliability/milestones', 'POST', { name: 'Internal milestone' }, 201);
+  await guest.request(url, 'POST', milestoneInput, 404);
+  await guest.request(`${url}/${milestone.id}`, 'PATCH', milestoneInput, 404);
+  await owner.request(url, 'POST', { name: 'Invalid date', target_date: '2040-02-30' }, 400);
+  assert.equal((await guest.request('/api/workspace')).milestones.some(row => row.id === other.id), false);
+
+  const created = await owner.request('/api/issues', 'POST', { title: 'Build pilot flow', team_id: 'studio', project_id: 'onboarding', milestone_id: milestone.id }, 201);
+  assert.equal(created.milestone_id, milestone.id);
+  const path = `/api/issues/${created.id}`;
+  await owner.request(path, 'PATCH', { milestone_id: other.id }, 400);
+  assert.equal((await owner.request(path, 'PATCH', { project_id: 'library' })).milestone_id, null);
+  await owner.request(path, 'PATCH', { project_id: 'onboarding', milestone_id: milestone.id, status_id: 'studio-done' });
+  await owner.request(`${url}/${milestone.id}`, 'PATCH', { ...milestoneInput, name: 'Pilot ready' });
+  assert.ok((await guest.request('/api/workspace')).milestones.some(item => item.name === 'Pilot ready'));
+  await owner.request(`${url}/${milestone.id}`, 'DELETE', {});
+  const result = await owner.request('/api/workspace');
+  const preserved = result.issues.find(issue => issue.id === created.id);
+  assert.equal(preserved.project_id, 'onboarding');
+  assert.equal(preserved.milestone_id, null);
+  assert.equal(preserved.identifier, created.identifier);
+  assert.ok(result.activity.some(item => item.issue_id === created.id && item.body.includes('milestone when it was removed')));
+  await owner.request('/api/settings/teams/studio/rollover', 'PATCH', { enabled: true });
+  assert.equal((await owner.request('/api/workspace')).teams.find(team => team.id === 'studio').rollover_enabled, 1);
+  await guest.request('/api/settings/teams/studio/rollover', 'PATCH', { enabled: false }, 403);
+});

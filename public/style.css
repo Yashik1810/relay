@@ -410,10 +410,21 @@ dialog::backdrop { background: #14223872; }
 .triage-actions div > span { display: block; color: var(--muted); font-size: .8125rem; }
 .duplicate-relation { display: block; }
 .setting-check { display: flex; align-items: center; gap: 8px; font-size: .875rem; font-weight: 620; }
+.project-milestones { margin-bottom: 18px; }
+.settings-list .milestone-row { display: grid; grid-template-columns: minmax(125px, 1fr) auto minmax(90px, 150px) auto; }
+.milestone-name, .milestone-name button { min-width: 0; overflow-wrap: anywhere; white-space: normal; text-align: start; }
+.milestone-name p, .milestone-date, .milestone-empty { color: var(--muted); font-size: .8125rem; }
+.milestone-empty { padding: 12px 15px; }
+.milestone-row .text-button[aria-pressed=true] { text-decoration: underline; }
+.cycle-history { display: flex; flex-wrap: wrap; gap: 12px 22px; align-items: center; padding: 12px 15px; margin-bottom: 18px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); font-size: .875rem; }
+.cycle-history .progress { width: min(100%, 200px); }
+.cycle-history a { color: var(--accent); text-decoration: underline; }
 @media (max-width: 700px) {
   .queue-row { grid-template-columns: minmax(0, 1fr) auto; gap: 5px; padding-inline: 8px; }
   .queue-row .queue-actions { grid-column: 1 / -1; }
   .queue-row .queue-time { font-size: .75rem; }
   .queue-row .button.compact { font-size: .8125rem; }
   .settings-actions { max-width: 45%; }
+  .settings-list .milestone-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .milestone-row .settings-actions { max-width: none; }
 }

@@ -27,6 +27,11 @@ This release hosts one workspace per SQLite database on the local machine. Invit
 - In **Workspace settings → Team access**, enable **Triage** for a team. Requests created by people outside that team go to its queue. The owner and team members can accept, decline, link a duplicate, or snooze a request. A comment or edit brings a snoozed issue back to the queue.
 - **Inbox** shows assignments, comments, and closures. Open an item to mark it read, or snooze it from the list. Follow or unfollow an issue in **Activity** and find followed issues under **My issues → Subscribed**.
 
+## Milestones and cycle rollover
+
+- Open a project and choose **Add milestone**. Set a target date, assign project issues to the milestone, and click the milestone name to filter the list. Removing a milestone keeps its issues in the project.
+- Enable rollover in **Workspace settings → Team access → Cycles**. When the next scheduled cycle begins, active issues carry forward and the prior cycle retains its closing totals. The job uses UTC dates, respects gaps between scheduled cycles, and starts with cycles ending on or after the day the setting was enabled.
+
 ## Try the core workflow
 
 1. Open **Product Studio** and press **C** to create an issue. Choose a status, priority, and assignee.
@@ -38,4 +43,4 @@ This release hosts one workspace per SQLite database on the local machine. Invit
 
 ## Verify
 
-Run `npm test` to check invitation redemption, activity attribution, live updates, and access rules with a temporary database.
+Run `npm test` to check invitations, live updates, access rules, triage, Inbox, milestones, and rollover with temporary databases.

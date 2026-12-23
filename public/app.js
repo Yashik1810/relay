@@ -43,6 +43,8 @@ const placeholder = (label, items, selected) => option('', label, selected) + op
 const statusesFor = team => data.statuses.filter(status => status.team_id === team);
 const cyclesFor = team => data.cycles.filter(cycle => cycle.team_id === team);
 const projectsFor = team => data.projects.filter(project => data.projectTeams.some(link => link.project_id === project.id && link.team_id === team));
+const milestonesFor = project => data.milestones.filter(milestone => milestone.project_id === project);
+const rolloverFor = cycle => data.cycleRollovers.find(rollover => rollover.cycle_id === cycle);
 const assigneesFor = (team, current) => data.people.filter(person => data.assignable[team]?.includes(person.id) || person.id === current);
 const labelsFor = issue => data.issueLabels.filter(link => link.issue_id === issue.id).map(link => get('labels', link.label_id));
 const issueLink = (issue, target = scope || 'issues') => `#${target.split('/').map(encodeURIComponent).join('/')}?issue=${encodeURIComponent(issue.identifier)}`;
@@ -355,9 +357,10 @@ function countComplete(issues) {
   return issues.filter(issue => get('statuses', issue.status_id).category === 'completed').length;
 }
 
-function progress(issues) {
-  const complete = countComplete(issues);
-  return `<div class="progress"><progress value="${complete}" max="${issues.length || 1}" aria-label="Completed issues"></progress><span>${complete} of ${issues.length} done</span></div>`;
+function progress(issues, rollover) {
+  const complete = rollover?.completed ?? countComplete(issues);
+  const total = rollover?.total ?? issues.length;
+  return `<div class="progress"><progress value="${complete}" max="${total || 1}" aria-label="Completed issues"></progress><span>${complete} of ${total} done</span></div>`;
 }
 
 function summary(issues) {
@@ -376,7 +379,7 @@ function dateLabel(value, long = false) {
 }
 
 function cycleState(cycle) {
-  const day = today();
+  const day = new Date().toISOString().slice(0, 10);
   if (day < cycle.start_date) return 'Upcoming';
   return day <= cycle.end_date ? 'Current' : 'Past';
 }
@@ -391,11 +394,24 @@ function projectDirectory() {
   }).join('')}</div>`;
 }
 
+function projectMilestones(project, issues) {
+  const milestones = milestonesFor(project.id);
+  return `<section class="settings-section project-milestones" aria-labelledby="project-milestones"><header><h2 id="project-milestones">Milestones</h2>
+    ${project.can_edit ? '<button class="button compact" data-action="new-milestone">+ Add milestone</button>' : ''}</header>
+    ${milestones.length ? `<ul class="settings-list">${milestones.map(milestone => {
+      const linked = issues.filter(issue => issue.milestone_id === milestone.id);
+      return `<li class="milestone-row"><div class="milestone-name"><button class="text-button" data-action="filter-milestone" data-id="${milestone.id}" aria-pressed="${filters.milestone === milestone.id}">${escape(milestone.name)}</button>
+        ${milestone.description ? `<p>${escape(milestone.description)}</p>` : ''}</div>
+        <span class="milestone-date">${milestone.target_date ? dateLabel(milestone.target_date, true) : 'No target date'}</span>${progress(linked)}
+        ${project.can_edit ? `<div class="settings-actions"><button class="button compact" data-action="edit-milestone" data-id="${milestone.id}">Edit</button><button class="text-button" data-action="remove-milestone" data-id="${milestone.id}">Remove</button></div>` : ''}</li>`;
+    }).join('')}</ul>` : `<p class="milestone-empty">${project.can_edit ? 'Add a milestone to group work and track a delivery date.' : 'This project has no milestones.'}</p>`}</section>`;
+}
+
 function cycleDirectory() {
   return data.teams.map(team => `<section class="directory-section"><h2>${escape(team.name)}</h2><div class="directory">${cyclesFor(team.id).map(cycle => {
     const issues = data.issues.filter(issue => !issue.archived_at && issue.cycle_id === cycle.id);
     return `<a href="#cycles/${cycle.id}" class="directory-card cycle-card"><div class="card-heading"><span class="project-icon ${team.color}" aria-hidden="true">◷</span><span class="subtle-tag">${cycleState(cycle)}</span></div>
-      <h3>${escape(cycle.name)}</h3><p>${dateLabel(cycle.start_date)} – ${dateLabel(cycle.end_date, true)}</p>${progress(issues)}</a>`;
+      <h3>${escape(cycle.name)}</h3><p>${dateLabel(cycle.start_date)} – ${dateLabel(cycle.end_date, true)}</p>${progress(issues, rolloverFor(cycle.id))}</a>`;
   }).join('')}</div></section>`).join('');
 }
 
@@ -438,6 +454,7 @@ function shownIssues() {
       && (!filters.assignee || (issue.assignee_id || 'none') === filters.assignee)
       && (!filters.label || labelsFor(issue).some(label => label.id === filters.label))
       && (!filters.project || issue.project_id === filters.project)
+      && (!filters.milestone || issue.milestone_id === filters.milestone)
       && (!filters.cycle || issue.cycle_id === filters.cycle)
       && (filters.due !== 'overdue' || overdue(issue, day))
       && (filters.due !== 'week' || isOpen(issue) && issue.due_date >= day && issue.due_date <= endOfWeek)
@@ -474,7 +491,10 @@ function renderIssuePage(container, title, view) {
     <span>${avatar(get('people', item.lead_id))} ${escape(get('people', item.lead_id)?.name || 'No lead')}</span>
     <span>${item.target_date ? `Target ${dateLabel(item.target_date, true)}` : 'No target date'}</span>
     ${data.projectTeams.filter(link => link.project_id === id).map(link => `<span class="tag blue">${escape(get('teams', link.team_id).name)}</span>`).join('')}</div>` : '';
-  container.innerHTML = `${heading(title, subtitle, edit)}${metadata}${page === 'archive' ? '' : summary(issues)}
+  const milestones = !view && page === 'projects' && item ? projectMilestones(item, issues) : '';
+  const rollover = !view && page === 'cycles' && item && rolloverFor(item.id);
+  const cycleHistory = rollover ? `<section class="cycle-history" aria-label="Cycle results">${progress(issues, rollover)}<span>${rollover.carried} carried to <a href="#cycles/${rollover.next_cycle_id}">${escape(get('cycles', rollover.next_cycle_id)?.name || 'the next cycle')}</a></span></section>` : '';
+  container.innerHTML = `${heading(title, subtitle, edit)}${metadata}${cycleHistory || (page === 'archive' ? '' : summary(issues))}${milestones}
     <section class="tracker" aria-label="Issue tracker">
       <div class="tracker-bar">
         <div class="tabs" aria-label="Issue scope">${tabs.map(([value, label]) => `<button data-tab="${value}" class="tab ${tab === value ? 'current' : ''}" aria-pressed="${tab === value}">${label}</button>`).join('')}</div>
@@ -511,6 +531,8 @@ function filterDefinitions() {
     priority: ['Priority', [{ id: 'high', name: 'Urgent or high' }, ...priorityNames.map((name, id) => ({ name, id }))]],
     assignee: ['Assignee', [{ id: 'none', name: 'Unassigned' }, ...data.people]],
     label: ['Label', data.labels], project: ['Project', data.projects],
+    milestone: ['Milestone', data.milestones.filter(item => context().page !== 'projects' || !context().id || item.project_id === context().id)
+      .map(item => ({ ...item, name: `${get('projects', item.project_id).name} · ${item.name}` }))],
     cycle: ['Cycle', data.cycles.map(cycle => ({ ...cycle, name: `${get('teams', cycle.team_id).code} · ${cycle.name}` }))],
     due: ['Due date', dueOptions],
   };
@@ -521,6 +543,9 @@ function filterField(key, name, items, fallback) {
 }
 
 function renderFilterChips() {
+  for (const button of document.querySelectorAll('[data-action="filter-milestone"]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.id === filters.milestone));
+  }
   const active = Object.entries(filterDefinitions()).filter(([key]) => filters[key]);
   const count = document.querySelector('#filter-count');
   const chips = document.querySelector('#active-filters');
@@ -658,6 +683,7 @@ function renderDetail(identifier) {
     const team = get('teams', issue.team_id);
     const status = get('statuses', issue.status_id);
     const project = get('projects', issue.project_id);
+    const milestone = get('milestones', issue.milestone_id);
     const cycle = get('cycles', issue.cycle_id);
     const parent = get('issues', issue.parent_id);
     const duplicate = get('issues', issue.duplicate_of_id);
@@ -678,6 +704,7 @@ function renderDetail(identifier) {
             ${detailProperty(issue, 'priority', 'Priority', priorityNames.map((name, id) => ({ name, id })), null, `${priorityIcon(issue.priority)} ${priorityNames[issue.priority]}`)}
             ${detailProperty(issue, 'assignee_id', 'Assignee', assigneesFor(team.id, issue.assignee_id), 'Unassigned', `${avatar(assignee)} ${escape(assignee?.name || 'Unassigned')}`)}
             ${detailProperty(issue, 'project_id', 'Project', projectsFor(team.id), 'No project', project ? `<a href="#projects/${project.id}">${escape(project.name)}</a>` : 'No project')}
+            ${project ? detailProperty(issue, 'milestone_id', 'Milestone', milestonesFor(project.id), 'No milestone', escape(milestone?.name || 'No milestone')) : ''}
             ${detailProperty(issue, 'cycle_id', 'Cycle', cyclesFor(team.id), 'No cycle', cycle ? `<a href="#cycles/${cycle.id}">${escape(cycle.name)}</a>` : 'No cycle')}
             <div><dt>Due date</dt><dd>${issue.archived_at ? dateLabel(issue.due_date, true) || 'No due date' : `<input type="date" aria-label="Due date" data-property="due_date" value="${issue.due_date || ''}">`}</dd></div>
             ${labelsFor(issue).length ? `<div><dt>Labels</dt><dd>${issueLabels(issue)}</dd></div>` : ''}
@@ -787,6 +814,7 @@ function issueForm(existing = null, parent = null) {
   const draft = existing || {
     team_id: suggestedTeam || data.teams[0].id,
     project_id: parent?.project_id || (page === 'projects' ? item?.id : null),
+    milestone_id: parent?.milestone_id || (page === 'projects' ? filters.milestone : null),
     cycle_id: page === 'cycles' ? item?.id : null,
     parent_id: parent?.id,
     assignee_id: page === 'mine' && tab === 'assigned' ? data.viewer : null,
@@ -804,6 +832,7 @@ function issueForm(existing = null, parent = null) {
       ${field('priority', 'Priority', priorityNames.map((name, id) => ({ id, name })), draft.priority ?? 0, null)}
       <div id="assignee-field">${field('assignee_id', 'Assignee', assigneesFor(draft.team_id, draft.assignee_id), draft.assignee_id, 'Unassigned')}</div>
       <div id="project-field">${projectField(draft.team_id, draft.project_id)}</div>
+      <div id="milestone-field">${milestoneField(draft.project_id, draft.milestone_id)}</div>
       <div id="cycle-field">${cycleField(draft.team_id, draft.cycle_id)}</div>
       <div id="parent-field">${parentField(draft.team_id, draft.parent_id, existing?.id)}</div>
       ${input('due_date', 'Due date', draft.due_date ?? '', 'date')}
@@ -823,6 +852,10 @@ function statusField(teamId, selected, creating = false, intake = false) {
 
 function projectField(team, selected) {
   return field('project_id', 'Project', projectsFor(team), selected, 'No project');
+}
+
+function milestoneField(project, selected) {
+  return project ? field('milestone_id', 'Milestone', milestonesFor(project), selected, 'No milestone') : '';
 }
 
 function cycleField(team, selected) {
@@ -885,6 +918,35 @@ function triageSettingsForm(team) {
     <p class="field-hint">Requests from outside the team go to triage. Turning it off moves queued issues to Backlog.</p>`, 'Save triage settings', team.id);
 }
 
+function rolloverSettingsForm(team) {
+  openForm('Cycle settings', 'rollover-settings', `<p class="form-context">${escape(team.name)}</p>
+    <label class="setting-check"><input type="checkbox" name="enabled" ${team.rollover_enabled ? 'checked' : ''}> Carry active issues into the next cycle</label>
+    <p class="field-hint">Rollover runs when the next scheduled cycle starts. It uses UTC dates and applies to cycles ending on or after the day you enable it.</p>`, 'Save cycle settings', team.id);
+}
+
+function milestoneForm(milestone) {
+  openForm(milestone ? 'Edit milestone' : 'New milestone', 'milestone',
+    `${input('name', 'Name', milestone?.name, 'text', 'required maxlength="100" autofocus')}
+     ${textArea('description', 'Description', milestone?.description, 5_000)}
+     ${input('target_date', 'Target date', milestone?.target_date ?? '', 'date')}`,
+    milestone ? 'Save milestone' : 'Create milestone', milestone?.id);
+}
+
+async function submitMilestone(form) {
+  const { kind, id } = editing;
+  const project = context().item;
+  const path = `/api/projects/${project.id}/milestones${id ? `/${id}` : ''}`;
+  if (kind === 'remove-milestone') {
+    await api(path, 'DELETE', {});
+    if (filters.milestone === id) delete filters.milestone;
+  } else {
+    await api(path, id ? 'PATCH' : 'POST', Object.fromEntries(new FormData(form)));
+  }
+  formDialog.close();
+  await refreshQueueState();
+  toast(kind === 'remove-milestone' ? 'Milestone removed' : 'Milestone saved');
+}
+
 function snoozeHoursField() {
   const intervals = [{ id: '1', name: '1 hour' }, { id: '4', name: '4 hours' }, { id: '24', name: '24 hours' }, { id: '168', name: '7 days' }];
   return field('hours', 'Snooze for', intervals, '4', null);
@@ -919,6 +981,9 @@ async function submitQueueForm(form) {
     await api(`/api/settings/teams/${id}/triage`, 'PATCH', {
       enabled: values.has('enabled'), require_priority: values.has('require_priority'),
     });
+    await refreshSettings();
+  } else if (kind === 'rollover-settings') {
+    await api(`/api/settings/teams/${id}/rollover`, 'PATCH', { enabled: values.has('enabled') });
     await refreshSettings();
   } else if (kind === 'inbox-snooze') {
     await api(`/api/inbox/${id}`, 'PATCH', { snooze_hours: Number(values.get('hours')) });
@@ -1100,6 +1165,25 @@ document.addEventListener('click', event => {
     case 'team-triage': {
       const team = settings?.teams.find(team => team.id === control.dataset.id);
       if (team) triageSettingsForm(team);
+      break;
+    }
+    case 'team-rollover': {
+      const team = settings?.teams.find(team => team.id === control.dataset.id);
+      if (team) rolloverSettingsForm(team);
+      break;
+    }
+    case 'new-milestone': milestoneForm(); break;
+    case 'edit-milestone': milestoneForm(get('milestones', control.dataset.id)); break;
+    case 'remove-milestone': {
+      const milestone = get('milestones', control.dataset.id);
+      if (milestone) openForm('Remove milestone', 'remove-milestone', `<p>Remove ${escape(milestone.name)}? Its issues will stay in the project.</p>`, 'Remove milestone', milestone.id);
+      break;
+    }
+    case 'filter-milestone': {
+      const id = control.dataset.id;
+      filters.milestone = filters.milestone === id ? '' : id;
+      render();
+      document.querySelector(`[data-action="filter-milestone"][data-id="${id}"]`)?.focus();
       break;
     }
     case 'triage-accept': triageForm(issue, 'accept'); break;
@@ -1294,10 +1378,14 @@ document.addEventListener('change', event => {
   if (target.name === 'team_id' && editing?.kind === 'issue' && target.closest('#editor-form')) {
     document.querySelector('#status-field').innerHTML = statusField(target.value, null, !editing.id);
     document.querySelector('#project-field').innerHTML = projectField(target.value);
+    document.querySelector('#milestone-field').replaceChildren();
     document.querySelector('#cycle-field').innerHTML = cycleField(target.value);
     document.querySelector('#parent-field').innerHTML = parentField(target.value);
     const assignee = target.form.elements.assignee_id.value;
     document.querySelector('#assignee-field').innerHTML = field('assignee_id', 'Assignee', assigneesFor(target.value), assignee, 'Unassigned');
+  }
+  if (target.name === 'project_id' && editing?.kind === 'issue' && target.closest('#editor-form')) {
+    document.querySelector('#milestone-field').innerHTML = milestoneField(target.value);
   }
 });
 
@@ -1333,7 +1421,8 @@ document.addEventListener('submit', event => {
     event.preventDefault();
     write(async () => {
       if (['invitation', 'team-access'].includes(editing.kind)) return submitSettings(form);
-      if (['triage-settings', 'triage-action', 'inbox-snooze'].includes(editing.kind)) return submitQueueForm(form);
+      if (['triage-settings', 'triage-action', 'inbox-snooze', 'rollover-settings'].includes(editing.kind)) return submitQueueForm(form);
+      if (['milestone', 'remove-milestone'].includes(editing.kind)) return submitMilestone(form);
       if (editing.kind !== 'remove-view') return submitEditor(form);
       await api(`/api/views/${editing.id}`, 'DELETE', {});
       data = await api();

@@ -222,3 +222,25 @@ transaction(() => {
     INSERT OR IGNORE INTO issue_subscriptions SELECT id, assignee_id, 1 FROM issues WHERE assignee_id IS NOT NULL;
   `);
 });
+
+transaction(() => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS milestones (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL,
+      description TEXT NOT NULL, target_date TEXT
+    );
+    CREATE INDEX IF NOT EXISTS milestones_project ON milestones(project_id);
+    CREATE TABLE IF NOT EXISTS cycle_rollover_settings (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id), enabled_from TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS cycle_rollovers (
+      cycle_id TEXT PRIMARY KEY REFERENCES cycles(id), next_cycle_id TEXT NOT NULL REFERENCES cycles(id),
+      total INTEGER NOT NULL, completed INTEGER NOT NULL, carried INTEGER NOT NULL, recorded_at TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO people VALUES ('cycle-rollover', 'Cycle automation', 'CA', 'blue');
+  `);
+  if (!all('PRAGMA table_info(issues)').some(column => column.name === 'milestone_id')) {
+    db.exec('ALTER TABLE issues ADD COLUMN milestone_id TEXT REFERENCES milestones(id)');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS issues_milestone ON issues(milestone_id)');
+});

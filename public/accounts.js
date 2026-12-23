@@ -44,6 +44,7 @@ export function settingsPage(settings) {
       <ul class="settings-list">${settings.teams.map(team => `<li><span class="team-badge ${team.color}" aria-hidden="true">${escape(team.code.slice(0, 2))}</span>
         <div class="settings-identity"><strong>${escape(team.name)}</strong><span>${team.visibility === 'private' ? 'Private team' : 'Visible to workspace members'} · Triage ${team.triage_enabled ? 'on' : 'off'}</span></div>
         <div class="settings-actions"><button type="button" class="button compact" data-action="team-triage" data-id="${team.id}" aria-label="Triage settings for ${escape(team.name)}">Triage</button>
+        <button type="button" class="button compact" data-action="team-rollover" data-id="${team.id}" aria-label="Cycle settings for ${escape(team.name)}">Cycles</button>
         <button type="button" class="button compact" data-action="team-access" data-id="${team.id}" aria-label="Manage access to ${escape(team.name)}">Manage access</button></div></li>`).join('')}</ul></section>
   </div>`;
 }
