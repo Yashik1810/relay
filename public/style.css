@@ -343,6 +343,72 @@ dialog::backdrop { background: #0007; }
 .form-footer { position: sticky; bottom: 0; justify-content: flex-end; border-top: 1px solid var(--line); }
 .form-error { color: #9f2336; font-size: .8125rem; margin-right: auto; }
 .form-body { display: grid; gap: 13px; padding: 16px; }
+.form-dialog.issue-composer { --composer-surface: light-dark(#fff, #1c1d1f); --composer-control: light-dark(#f2f2f5, #2a2b30); width: min(780px, calc(100vw - 24px)); border-radius: 11px; border-color: var(--line); background: var(--composer-surface); box-shadow: 0 18px 54px #0005; }
+.form-dialog.issue-composer.composer-expanded { width: min(1080px, calc(100vw - 24px)); }
+.composer-header, .composer-footer { background: var(--composer-surface); }
+.composer-header { align-items: flex-start; gap: 9px; padding: 12px 14px 7px; border: 0; }
+.composer-actions, .issue-composer-context { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.composer-actions { flex: 0 0 auto; }
+.issue-composer-context > * { min-width: 0; }
+.issue-composer-context #issue-template-field:empty { display: none; }
+.composer-actions .icon-button { height: 28px; width: 28px; font-size: 1rem; }
+.composer-actions .button { min-height: 28px; background: var(--composer-control); font-weight: 500; font-size: .8125rem; }
+.composer-body { gap: 9px; padding: 0 14px 12px; }
+.composer-writing { display: grid; gap: 2px; }
+.composer-writing :is(input, textarea) { width: 100%; min-width: 0; border: 1px solid transparent; border-radius: 5px; padding: 6px 4px; background: transparent; outline-offset: 0; }
+.composer-writing input { font-size: 1.25rem; line-height: 1.35; font-weight: 650; letter-spacing: -.02em; }
+.composer-writing textarea { min-height: 94px; field-sizing: content; line-height: 1.5; }
+.composer-expanded .composer-writing textarea { min-height: min(34dvh, 240px); }
+.composer-writing :is(input, textarea):focus-visible { outline: 0; border-color: var(--line); }
+.composer-properties { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px; }
+.composer-properties > * { min-width: 0; }
+.issue-composer-context .form-field, .composer-properties .form-field { font-weight: 500; }
+.issue-composer-context .field-name, .composer-properties > .form-field .field-name, .composer-properties > div > .form-field .field-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.issue-composer-context :is(select, .form-static), .composer-properties > .form-field select, .composer-properties > div > .form-field :is(select, .form-static), .composer-properties summary { min-height: 28px; max-width: 168px; padding: 3px 7px; background-color: var(--composer-control); border: 1px solid var(--line); border-radius: 5px; font-size: .8125rem; line-height: 1.5; }
+.issue-composer-context select, .composer-properties > .form-field select, .composer-properties > div > .form-field select { padding-right: 17px !important; background-position: right 5px center; background-size: 7px 5px; text-overflow: ellipsis; }
+.issue-composer-context select, .composer-properties > .form-field select, .composer-properties > div > .form-field select { field-sizing: content; }
+.issue-composer-context :is(select, .form-static) { max-width: min(28vw, 185px); }
+.issue-composer-context .form-field:has([name="team_id"]), .composer-properties .form-field:has([name="priority"], [name="project_id"]) { position: relative; }
+.issue-composer-context .form-field:has([name="team_id"])::before, .composer-properties .form-field:has([name="priority"], [name="project_id"])::before { position: absolute; z-index: 1; top: 5px; left: 7px; color: var(--muted); pointer-events: none; }
+.issue-composer-context .form-field:has([name="team_id"])::before { content: '⚙'; color: var(--team-mark); }
+.composer-properties .form-field:has([name="priority"])::before { content: '▂'; }
+.composer-properties .form-field:has([name="project_id"])::before { content: '◇'; }
+.issue-composer-context .form-field:has([name="team_id"]) :is(select, .form-static), .composer-properties .form-field :is([name="priority"], [name="project_id"]) { padding-left: 22px; }
+.composer-properties summary { display: inline-block; cursor: pointer; color: var(--muted); }
+.composer-properties summary::marker, .composer-properties summary::-webkit-details-marker { display: none; }
+.composer-properties details[open] { flex-basis: 100%; }
+.composer-properties details[open] summary { color: var(--ink); }
+.composer-properties .composer-more summary { padding-inline: 11px; }
+.composer-extra, .composer-labels[open] #issue-label-field { margin-top: 6px; padding: 7px; border: 1px solid var(--line); border-radius: 6px; }
+.composer-extra > div:empty { display: none; }
+.composer-extra .form-field { font-weight: 500; }
+.composer-properties #status-field { position: relative; }
+.composer-properties #status-field::before { content: ''; position: absolute; top: 9px; left: 7px; width: 9px; height: 9px; border: 1px solid var(--muted); border-radius: 50%; pointer-events: none; }
+.composer-properties #status-field[data-category="backlog"]::before { border-style: dashed; }
+.composer-properties #status-field[data-category="started"]::before { border-color: #d9a724; background: conic-gradient(#d9a724 50%, transparent 0); }
+.composer-properties #status-field[data-category="completed"]::before { background: var(--accent); border-color: var(--accent); }
+.composer-properties #status-field :is(select, .form-static) { padding-left: 22px; }
+.composer-footer { gap: 9px; padding: 9px 14px; }
+.composer-footer .form-error:empty { display: none; }
+.composer-repeat { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .8125rem; white-space: nowrap; }
+.composer-repeat input { appearance: none; position: relative; width: 25px; height: 14px; border-radius: 10px; background: var(--muted); }
+.composer-repeat input::before { content: ''; position: absolute; inset: 2px auto 2px 2px; width: 10px; border-radius: 50%; background: white; }
+.composer-repeat input:checked { background: var(--accent-button); }
+.composer-repeat input:checked::before { left: 13px; }
+.composer-dismiss { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 14px; border-top: 1px solid var(--line); background: var(--composer-surface); }
+.composer-dismiss p { flex: 1 0 100%; font-size: .8125rem; }
+.draft-list { padding: 13px; }
+.draft-entry { display: grid; gap: 2px; width: 100%; padding: 4px; border: 0; border-radius: 5px; text-align: start; background: transparent; white-space: normal; }
+.draft-entry:hover { background: var(--hover); }
+.draft-entry span { color: var(--muted); font-size: .8125rem; }
+@media (max-width: 560px) {
+  .composer-header { flex-wrap: wrap; }
+  .composer-actions { margin-left: auto; }
+  .composer-actions .composer-expand { display: none; }
+  .composer-header, .composer-footer { padding-inline: 10px; }
+  .composer-body { padding-inline: 10px; }
+  .issue-composer-context :is(select, .form-static) { max-width: min(43vw, 168px); }
+}
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .form-grid > div { min-width: 0; }
 .form-field { display: grid; gap: 4px; min-width: 0; font-size: .875rem; font-weight: 650; }

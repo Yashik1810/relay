@@ -137,6 +137,28 @@ function savedView() {
   return page === 'views' && id ? get('views', id) : undefined;
 }
 
+const draftStorageKey = () => `relay-issue-drafts:${data.viewer}`;
+
+function storedDrafts() {
+  try {
+    const entries = JSON.parse(localStorage.getItem(draftStorageKey()));
+    return Array.isArray(entries) ? entries.filter(entry => entry?.id && entry.values?.team_id && Number.isFinite(Date.parse(entry.updated_at))) : [];
+  } catch { return []; }
+}
+
+function drafts() {
+  return storedDrafts().filter(draft => get('teams', draft.values.team_id));
+}
+
+function draftsPage() {
+  const entries = drafts();
+  if (!entries.length) return empty('No drafts', 'Saved issue drafts appear here on this browser.');
+  return `<div class="settings-stack draft-list"><section class="settings-section" aria-label="Saved issue drafts"><ul class="settings-list">
+    ${entries.map(draft => `<li><button type="button" class="draft-entry" data-action="open-draft" data-id="${escape(draft.id)}"><strong>${escape(draft.values.title || 'Untitled issue')}</strong>
+    <span>${escape(get('teams', draft.values.team_id).name)} · ${dateLabel(draft.updated_at)}</span></button>
+    <button type="button" class="button compact" data-action="remove-draft" data-id="${escape(draft.id)}">Delete draft</button></li>`).join('')}</ul></section></div>`;
+}
+
 function context() {
   const [page, id] = (savedView()?.config.scope || scope).split('/');
   return { page, id, item: get({ team: 'teams', triage: 'teams', projects: 'projects', cycles: 'cycles' }[page] || 'teams', id) };
@@ -185,6 +207,7 @@ function renderSidebar() {
     <nav class="nav-stack" aria-label="Workspace">
       ${navLink('inbox', 'Inbox', '▣', '', data.inbox.filter(isUnread).length)}
       ${navLink('issues', 'All issues', '▤')}${navLink('mine', 'My issues', '◎')}
+      ${drafts().length || scope === 'drafts' ? navLink('drafts', 'Drafts', '▱') : ''}
     </nav>
     <div class="nav-label">Workspace</div>
     <nav class="nav-stack" aria-label="Planning">
@@ -211,9 +234,10 @@ function render() {
   const { page, id, item } = context();
   const workflow = page === 'settings' && id && item;
   const labelSettings = page === 'settings' && id === 'labels';
-  const labelsTeamId = labelSettings && scope.split('/')[2];
-  const labelsTeam = labelsTeamId && get('teams', labelsTeamId);
-  const title = page === 'triage' ? 'Triage' : labelSettings ? 'Issue labels' : workflow ? 'Team workflow' : view?.name || item?.name || ({ inbox: 'Inbox', issues: 'All issues', mine: 'My issues', archive: 'Archive', projects: 'Projects', cycles: 'Cycles', views: 'Saved views', settings: 'Workspace settings' })[page] || 'Workspace';
+  const templateSettings = page === 'settings' && id === 'templates';
+  const settingsTeamId = (labelSettings || templateSettings) && scope.split('/')[2];
+  const settingsTeam = settingsTeamId && get('teams', settingsTeamId);
+  const title = page === 'triage' ? 'Triage' : labelSettings ? 'Issue labels' : templateSettings ? 'Issue templates' : workflow ? 'Team workflow' : view?.name || item?.name || ({ inbox: 'Inbox', issues: 'All issues', mine: 'My issues', drafts: 'Drafts', archive: 'Archive', projects: 'Projects', cycles: 'Cycles', views: 'Saved views', settings: 'Workspace settings' })[page] || 'Workspace';
   const newAction = !id && !view && ['projects', 'cycles'].includes(page) ? page.slice(0, -1) : 'issue';
   const canCreate = !['archive', 'settings'].includes(page) && (page !== 'triage' || item?.can_triage) && (newAction === 'issue' ? data.teams.length : data.role !== 'guest');
   const inlineTitle = !['projects', 'cycles', 'settings'].includes(page) && (page !== 'views' || Boolean(view));
@@ -232,7 +256,8 @@ function render() {
   const pageContent = document.querySelector('#page-content');
   if (page === 'settings' && data.role === 'owner') {
     const back = '<a class="button" href="#settings">Workspace settings</a>';
-    if (labelSettings && (!labelsTeamId || labelsTeam)) pageContent.innerHTML = heading(title, labelsTeam?.name || data.workspace.name, back) + labelsPage(labelsTeam);
+    if (labelSettings && (!settingsTeamId || settingsTeam)) pageContent.innerHTML = heading(title, settingsTeam?.name || data.workspace.name, back) + labelsPage(settingsTeam);
+    else if (templateSettings && (!settingsTeamId || settingsTeam)) pageContent.innerHTML = heading(title, settingsTeam?.name || data.workspace.name, back) + templatesPage(settingsTeam);
     else if (workflow) pageContent.innerHTML = heading(title, item.name, back) + workflowPage(item);
     else if (!id) {
       pageContent.innerHTML = heading(title) + '<div id="workspace-settings"></div>';
@@ -240,6 +265,8 @@ function render() {
     } else pageContent.innerHTML = empty('Team unavailable', 'The team may have been removed or your access may have changed.');
   } else if (page === 'inbox' && !id || page === 'triage' && item?.can_triage) {
     renderQueuePage(pageContent, title, item);
+  } else if (page === 'drafts' && !id) {
+    pageContent.innerHTML = draftsPage();
   } else if (id && !item || !['issues', 'mine', 'archive', 'projects', 'cycles', 'views', 'team'].includes(page)) {
     pageContent.innerHTML = empty('Page unavailable', 'This workspace item may have been removed or your access may have changed.');
   } else if (!view && !id && page === 'projects') {
@@ -632,6 +659,7 @@ function shownIssues(issueDependencies = dependencies()) {
       && (!filters.project || issue.project_id === filters.project)
       && (!filters.milestone || issue.milestone_id === filters.milestone)
       && (!filters.cycle || issue.cycle_id === filters.cycle)
+      && (!filters.template || issue.template_id === filters.template)
       && (!filters.estimate || get('teams', issue.team_id)?.estimate_enabled &&
         (filters.estimate === 'none' ? issue.estimate === null : issue.estimate === Number(filters.estimate)))
       && (!filters.dependency || issueDependencies[filters.dependency].has(issue.id))
@@ -767,6 +795,9 @@ function filterDefinitions() {
     milestone: ['Milestone', data.milestones.filter(item => context().page !== 'projects' || !context().id || item.project_id === context().id)
       .map(item => ({ ...item, name: `${get('projects', item.project_id).name} · ${item.name}` }))],
     cycle: ['Cycle', data.cycles.map(cycle => ({ ...cycle, name: `${get('teams', cycle.team_id).code} · ${cycle.name}` }))],
+    ...(data.issueTemplates.length || filters.template ? { template: ['Template', data.issueTemplates.map(template => ({
+      id: template.id, name: `${template.name}${template.team_id ? ` · ${get('teams', template.team_id).code}` : ''}${template.archived_at ? ' (archived)' : ''}`,
+    }))] } : {}),
     ...(estimatedTeams.length || filters.estimate ? { estimate: ['Estimate', [{ id: 'none', name: 'No estimate' }, ...[...estimates].sort((a, b) => a - b).map(id => ({ id, name: pointLabel(id) }))]] } : {}),
     due: ['Due date', dueOptions],
     dependency: ['Dependency', dependencyOptions],
@@ -1029,6 +1060,7 @@ function renderDetail(identifier) {
     const project = get('projects', issue.project_id);
     const milestone = get('milestones', issue.milestone_id);
     const cycle = get('cycles', issue.cycle_id);
+    const template = get('issueTemplates', issue.template_id);
     const parent = get('issues', issue.parent_id);
     const duplicate = get('issues', issue.duplicate_of_id);
     const children = data.issues.filter(item => item.parent_id === issue.id && !item.archived_at);
@@ -1059,6 +1091,7 @@ function renderDetail(identifier) {
             ${project ? detailProperty(issue, 'milestone_id', 'Milestone', milestonesFor(project.id), 'No milestone', escape(milestone?.name || 'No milestone')) : ''}
             ${detailProperty(issue, 'cycle_id', 'Cycle', cyclesFor(team.id), 'No cycle', cycle ? `<a href="#cycles/${cycle.id}">${escape(cycle.name)}</a>` : 'No cycle')}
             <div><dt>Due date</dt><dd>${issue.archived_at ? dateLabel(issue.due_date, true) || 'No due date' : `<input type="date" aria-label="Due date" data-property="due_date" value="${issue.due_date || ''}">`}</dd></div>
+            ${template ? `<div><dt>Template</dt><dd>${escape(template.name)}</dd></div>` : ''}
             ${labelsFor(issue).length ? `<div><dt>Labels</dt><dd>${issueLabels(issue)}</dd></div>` : ''}
           </dl>${issueRelations(issue)}<p class="form-error" id="property-error" role="alert"></p><button class="button compact archive-action" data-action="archive-issue">${archiveAction}</button></section>
           <div class="detail-main">
@@ -1167,7 +1200,7 @@ function closeIssue() {
 }
 
 function field(name, label, items, selected, fallback, required = false) {
-  return `<label class="form-field">${label}<select name="${name}" ${required ? 'required' : ''}>
+  return `<label class="form-field"><span class="field-name">${label}</span><select name="${name}" ${required ? 'required' : ''}>
     ${fallback === null ? options(items, selected) : placeholder(fallback, items, selected)}</select></label>`;
 }
 
@@ -1183,14 +1216,76 @@ function checklist(name, label, items, checked) {
   return `<fieldset class="checklist"><legend>${label}</legend><div>${items.map(item => `<label><input type="checkbox" name="${name}" value="${escape(item.id)}" ${checked.includes(item.id) ? 'checked' : ''}><span>${escape(item.name)}</span></label>`).join('')}</div></fieldset>`;
 }
 
-function issueForm(existing = null, parent = null, groupStatus = null) {
+function draftValues(form) {
+  const values = new FormData(form);
+  const body = Object.fromEntries(values);
+  delete body.create_more;
+  return { ...body, label_ids: values.getAll('label_ids') };
+}
+
+function restoredDraft({ values }) {
+  const team = get('teams', values.team_id);
+  const draft = { ...values };
+  if (!team.triage_enabled || !team.can_triage) delete draft.intake;
+  if (!statusesFor(team.id).some(status => status.id === draft.status_id)) delete draft.status_id;
+  if (!projectsFor(team.id).some(project => project.id === draft.project_id)) {
+    delete draft.project_id;
+    delete draft.milestone_id;
+  }
+  if (!data.issues.some(issue => issue.id === draft.parent_id && issue.team_id === team.id && !issue.archived_at)) delete draft.parent_id;
+  draft.label_ids = (draft.label_ids || []).filter(id => {
+    const label = get('labels', id);
+    return label && !label.archived_at && (!label.team_id || label.team_id === team.id);
+  });
+  const estimate = draft.estimate === '' ? null : Number(draft.estimate);
+  draft.estimate = estimateOptions(team).some(option => option.id === estimate) ? estimate : null;
+  return draft;
+}
+
+function removeDraft(id) {
+  localStorage.setItem(draftStorageKey(), JSON.stringify(storedDrafts().filter(draft => draft.id !== id)));
+}
+
+function saveIssueDraft() {
+  const form = formDialog.querySelector('#editor-form');
+  if (!form || !formDialog.classList.contains('issue-composer') || writePending) return;
+  const values = draftValues(form);
+  const id = editing.draftId || crypto.randomUUID();
+  const saved = { id, values, updated_at: new Date().toISOString() };
+  try {
+    localStorage.setItem(draftStorageKey(), JSON.stringify([saved, ...storedDrafts().filter(draft => draft.id !== id)]));
+  } catch {
+    form.querySelector('.form-footer .form-error').textContent = 'This browser could not save the draft.';
+    form.querySelector('.composer-dismiss').hidden = true;
+    return;
+  }
+  formDialog.close();
+  if (scope === 'drafts') render();
+  else renderSidebar();
+  toast('Draft saved');
+}
+
+function dismissForm() {
+  if (writePending) return;
+  const form = formDialog.querySelector('#editor-form');
+  if (formDialog.classList.contains('issue-composer') && form && JSON.stringify(draftValues(form)) !== editing.baseline) {
+    const prompt = form.querySelector('.composer-dismiss');
+    prompt.hidden = false;
+    prompt.querySelector('button').focus();
+    return;
+  }
+  formDialog.close();
+  formDialog.replaceChildren();
+}
+
+function issueForm(existing = null, parent = null, groupStatus = null, pickTemplate = false, saved = null) {
   if (!data.teams.length) return;
   const { page, item } = context();
   const projectTeams = page === 'projects' && item ? data.projectTeams.filter(link => link.project_id === item.id).map(link => link.team_id) : [];
   const suggestedTeam = parent?.team_id || (['team', 'triage'].includes(page) ? item?.id : page === 'cycles' ? item?.team_id : null);
   const groupTeam = groupStatus && data.teams.find(team => (!projectTeams.length || projectTeams.includes(team.id))
     && statusesFor(team.id).some(status => statusLaneKey(status) === groupStatus))?.id;
-  const draft = existing || {
+  const draft = existing || (saved && restoredDraft(saved)) || {
     team_id: suggestedTeam || groupTeam || projectTeams[0] || data.teams[0].id,
     project_id: parent?.project_id || (page === 'projects' ? item?.id : null),
     milestone_id: parent?.milestone_id || (page === 'projects' ? filters.milestone : null),
@@ -1199,34 +1294,113 @@ function issueForm(existing = null, parent = null, groupStatus = null) {
     assignee_id: page === 'mine' && tab === 'assigned' ? data.viewer : null,
   };
   if (!existing && groupStatus) draft.status_id = statusesFor(draft.team_id).find(status => statusLaneKey(status) === groupStatus)?.id;
-  const triageRequest = !existing && !parent && page === 'triage' && item?.can_triage;
+  const triageRequest = saved ? Boolean(draft.intake) : !existing && !parent && page === 'triage' && item?.can_triage;
   const title = existing ? 'Edit issue' : parent ? 'New sub-issue' : triageRequest ? 'Submit to triage' : 'New issue';
+  const team = get('teams', draft.team_id);
+  const teamField = existing || parent || triageRequest
+    ? `<div class="form-field"><span class="field-name">Team</span><span class="form-static">${escape(team.name)}</span><input type="hidden" name="team_id" value="${escape(team.id)}"></div>`
+    : field('team_id', 'Team', data.teams, draft.team_id, null, true);
+  const primaryFields = `<div id="status-field">${statusField(draft.team_id, draft.status_id, !existing, triageRequest)}</div>
+    ${field('priority', 'Priority', priorityNames.map((name, id) => ({ id, name })), draft.priority ?? 0, null)}
+    <div id="assignee-field">${field('assignee_id', 'Assignee', assigneesFor(draft.team_id, draft.assignee_id), draft.assignee_id, 'Unassigned')}</div>
+    <div id="project-field">${projectField(draft.team_id, draft.project_id)}</div>
+    <div id="estimate-field" ${team.estimate_enabled ? '' : 'hidden'}>${issueEstimateField(draft.team_id, draft.estimate ?? null)}</div>
+    <div id="cycle-field">${cycleField(draft.team_id, draft.cycle_id)}</div>`;
+  const extraFields = `<div id="milestone-field">${milestoneField(draft.project_id, draft.milestone_id)}</div>
+    <div id="parent-field">${parentField(draft.team_id, draft.parent_id, existing?.id)}</div>${input('due_date', 'Due date', draft.due_date ?? '', 'date')}`;
+  const labels = issueLabelField(draft.team_id, existing ? labelsFor(existing).map(label => label.id) : draft.label_ids || []);
+  if (!existing) {
+    const contextFields = `<div class="issue-composer-context">${teamField}<div id="issue-template-field">${issueTemplateField(draft.team_id, draft.template_id)}</div></div>`;
+    openIssueComposer(title, contextFields, `<div class="composer-writing">
+      <label><span class="visually-hidden">Title</span><input name="title" value="${escape(draft.title)}" placeholder="Issue title" maxlength="200" required autofocus></label>
+      <label><span class="visually-hidden">Description</span><textarea name="description" placeholder="Add description…" rows="3" maxlength="20000">${escape(draft.description)}</textarea></label></div>
+      <div class="composer-properties">${primaryFields}<details class="composer-labels"><summary>Labels</summary><div id="issue-label-field">${labels}</div></details>
+      <details class="composer-more"><summary aria-label="More properties" title="More properties">⋯</summary><div class="composer-extra form-grid">${extraFields}</div></details></div>
+      ${triageRequest ? '<input type="hidden" name="intake" value="true">' : ''}`, triageRequest ? 'Submit issue' : 'Create issue', saved?.id);
+    const form = document.querySelector('#editor-form');
+    if (!saved) applyDefaultIssueTemplate(form, draft.team_id, Boolean(groupStatus || parent));
+    if (pickTemplate) form.elements.template_id?.focus();
+    updateComposerProperties(form);
+    editing.baseline = JSON.stringify(draftValues(form));
+    return;
+  }
   openForm(title, 'issue', `
-    ${existing ? `<input type="hidden" name="if_updated_at" value="${escape(existing.updated_at)}">` : ''}
-    ${triageRequest ? '<input type="hidden" name="intake" value="true">' : ''}
+    <input type="hidden" name="if_updated_at" value="${escape(existing.updated_at)}">
     ${input('title', 'Title', draft.title, 'text', 'required maxlength="200" autofocus')}
     ${textArea('description', 'Description', draft.description)}
-    <div class="form-grid">
-      ${existing || parent || triageRequest ? `<div class="form-field">Team <span class="form-static">${escape(get('teams', draft.team_id).name)}</span><input type="hidden" name="team_id" value="${draft.team_id}"></div>` : field('team_id', 'Team', data.teams, draft.team_id, null, true)}
-      <div id="status-field">${statusField(draft.team_id, draft.status_id, !existing, triageRequest)}</div>
-      ${field('priority', 'Priority', priorityNames.map((name, id) => ({ id, name })), draft.priority ?? 0, null)}
-      <div id="estimate-field" ${get('teams', draft.team_id)?.estimate_enabled ? '' : 'hidden'}>${issueEstimateField(draft.team_id, draft.estimate ?? null)}</div>
-      <div id="assignee-field">${field('assignee_id', 'Assignee', assigneesFor(draft.team_id, draft.assignee_id), draft.assignee_id, 'Unassigned')}</div>
-      <div id="project-field">${projectField(draft.team_id, draft.project_id)}</div>
-      <div id="milestone-field">${milestoneField(draft.project_id, draft.milestone_id)}</div>
-      <div id="cycle-field">${cycleField(draft.team_id, draft.cycle_id)}</div>
-      <div id="parent-field">${parentField(draft.team_id, draft.parent_id, existing?.id)}</div>
-      ${input('due_date', 'Due date', draft.due_date ?? '', 'date')}
-    </div>
-    <div id="issue-label-field">${issueLabelField(draft.team_id, existing ? labelsFor(existing).map(label => label.id) : [])}</div>`,
-    existing ? 'Save changes' : triageRequest ? 'Submit issue' : 'Create issue', existing?.id);
+    <div class="form-grid">${teamField}${primaryFields}${extraFields}</div><div id="issue-label-field">${labels}</div>`, 'Save changes', existing.id);
+}
+
+function templatesFor(teamId) {
+  return data.issueTemplates.filter(template => !template.archived_at && (!template.team_id || template.team_id === teamId))
+    .map(template => ({ id: template.id, name: `${template.name} · ${template.team_id ? 'Team' : 'Workspace'}` }));
+}
+
+function issueTemplateField(teamId, selected = '') {
+  const templates = templatesFor(teamId);
+  return templates.length ? field('template_id', 'Template', templates, selected, 'Template') : '';
+}
+
+function restoreTemplateFields(form) {
+  const previous = editing.template;
+  const changed = new Set();
+  if (!previous) return changed;
+  for (const [name, { before, value }] of Object.entries(previous.fields)) {
+    const control = form.elements[name];
+    if (control?.value === value) control.value = before;
+    else changed.add(name);
+  }
+  const selected = new FormData(form).getAll('label_ids').filter(id => !previous.addedLabels.includes(id));
+  document.querySelector('#issue-label-field').innerHTML = issueLabelField(form.elements.team_id.value, selected);
+  if (previous.fields.project_id && !changed.has('project_id')) {
+    document.querySelector('#milestone-field').innerHTML = milestoneField(form.elements.project_id.value, previous.milestone);
+  }
+  editing.template = undefined;
+  return changed;
+}
+
+function applyIssueTemplate(form, templateId, keepContext = false) {
+  const changed = restoreTemplateFields(form);
+  const template = get('issueTemplates', templateId);
+  if (!template) return;
+  const fields = {};
+  const milestone = form.elements.milestone_id?.value;
+  const currentLabels = new FormData(form).getAll('label_ids');
+  const teamId = form.elements.team_id.value;
+  for (const [name, value] of Object.entries(template.config)) {
+    if (name === 'label_ids' || value === null || value === '' || changed.has(name)) continue;
+    const control = form.elements[name];
+    if (!control || ['title', 'description'].includes(name) && control.value) continue;
+    if (keepContext && ['status_id', 'project_id'].includes(name) && control.value) continue;
+    if (control instanceof HTMLSelectElement && ![...control.options].some(option => option.value === String(value))) continue;
+    fields[name] = { before: control.value, value: String(value) };
+    control.value = String(value);
+  }
+  if (fields.project_id) document.querySelector('#milestone-field').innerHTML = milestoneField(form.elements.project_id.value, milestone);
+  const addedLabels = template.config.label_ids.filter(id => !currentLabels.includes(id));
+  const activeLabels = data.labels.filter(label => !label.archived_at && (!label.team_id || label.team_id === teamId)).map(label => label.id);
+  const availableLabels = addedLabels.filter(id => activeLabels.includes(id));
+  document.querySelector('#issue-label-field').innerHTML = issueLabelField(teamId, [...currentLabels, ...availableLabels]);
+  editing.template = { fields, addedLabels: availableLabels, milestone };
+}
+
+function applyDefaultIssueTemplate(form, teamId, keepContext = false) {
+  const selector = form.elements.template_id;
+  if (!selector) return;
+  const team = get('teams', teamId);
+  const audience = form.elements.intake || !team.is_team_member ? 'intake' : 'member';
+  const templateId = data.issueTemplateDefaults.find(entry => entry.team_id === teamId && entry.audience === audience)?.template_id;
+  if (templateId && [...selector.options].some(option => option.value === templateId)) {
+    selector.value = templateId;
+    applyIssueTemplate(form, templateId, keepContext);
+  }
 }
 
 function statusField(teamId, selected, creating = false, intake = false) {
   const team = get('teams', teamId);
   const pending = get('statuses', selected)?.category === 'triage';
   if (pending || intake || creating && team?.triage_enabled && !team.can_triage) {
-    return '<div class="form-field">Status<span class="form-static">Triage</span></div>';
+    return '<div class="form-field"><span class="field-name">Status</span><span class="form-static">Triage</span></div>';
   }
   const statuses = statusesFor(teamId).filter(item => item.category !== 'triage');
   return field('status_id', 'Status', statuses, selected ?? defaultStatusFor(teamId), null, true);
@@ -1283,10 +1457,38 @@ function parentField(team, selected, self) {
 
 function openForm(title, kind, body, submit, id) {
   editing = { kind, id };
+  formDialog.classList.remove('issue-composer', 'composer-expanded');
   formDialog.innerHTML = `<form id="editor-form"><header class="form-header"><h2 id="form-title">${title}</h2><button type="button" class="icon-button" data-action="close-form" aria-label="Close dialog">×</button></header>
     <div class="form-body">${body}</div><footer class="form-footer"><p class="form-error" role="alert"></p><button type="button" class="button" data-action="close-form">Cancel</button><button class="button primary" type="submit">${submit}</button></footer></form>`;
   if (!formDialog.open) formDialog.showModal();
   formDialog.querySelector('[autofocus], input:not([type=hidden])')?.focus();
+}
+
+function openIssueComposer(title, contextFields, body, submit, draftId) {
+  editing = { kind: 'issue', draftId };
+  formDialog.classList.add('issue-composer');
+  formDialog.classList.remove('composer-expanded');
+  formDialog.innerHTML = `<form id="editor-form">
+    <header class="form-header composer-header"><h2 id="form-title" class="visually-hidden">${title}</h2>${contextFields}
+      <div class="composer-actions"><button type="button" class="button compact" data-action="save-issue-draft">Save as draft</button><button type="button" class="icon-button composer-expand" data-action="expand-composer" aria-label="Expand composer" aria-pressed="false" title="Expand composer">⤢</button><button type="button" class="icon-button" data-action="close-form" aria-label="Close dialog">×</button></div></header>
+    <div class="form-body composer-body">${body}</div>
+    <footer class="form-footer composer-footer"><p class="form-error" role="alert"></p>
+      <label class="composer-repeat"><input type="checkbox" name="create_more"> Create more</label><button type="submit" class="button primary">${submit}</button></footer>
+    <div class="composer-dismiss" hidden><p>Save this issue as a draft?</p><button type="button" class="button compact" data-action="keep-composing">Keep editing</button><button type="button" class="button compact" data-action="discard-composer">Discard changes</button><button type="button" class="button compact primary" data-action="save-issue-draft">Save draft</button></div>
+    </form>`;
+  if (!formDialog.open) formDialog.showModal();
+  formDialog.querySelector('[autofocus]').focus();
+}
+
+function updateComposerProperties(form) {
+  if (!formDialog.classList.contains('issue-composer')) return;
+  const count = new FormData(form).getAll('label_ids').length;
+  form.querySelector('.composer-labels summary').textContent = count ? `Labels · ${count}` : 'Labels';
+  for (const select of form.querySelectorAll('.composer-properties select, .issue-composer-context select')) {
+    select.title = select.selectedOptions[0]?.textContent || '';
+  }
+  const status = get('statuses', form.elements.status_id?.value);
+  form.querySelector('#status-field').dataset.category = status?.category || 'triage';
 }
 
 function projectForm(project = null) {
@@ -1388,6 +1590,45 @@ function labelsPage(team) {
       <div class="workflow-actions"><button class="button compact" data-action="edit-label" data-id="${label.id}" aria-label="Edit ${escape(label.name)}">Edit</button>
       <button class="button compact" data-action="archive-label" data-id="${label.id}" aria-label="${label.archived_at ? 'Restore' : 'Archive'} ${escape(label.name)}">${label.archived_at ? 'Restore' : 'Archive'}</button></div></li>`).join('')}</ul>` : empty('No labels', 'Add a label to categorize issues in this scope.')}
     </section></div>`;
+}
+
+function templatesPage(team) {
+  const templates = data.issueTemplates.filter(item => item.team_id === (team?.id ?? null));
+  const defaults = team ? data.issueTemplateDefaults.filter(item => item.team_id === team.id) : [];
+  const defaultName = audience => get('issueTemplates', defaults.find(item => item.audience === audience)?.template_id)?.name || 'No default';
+  return `<div class="settings-stack">
+    ${team ? `<section class="settings-section" aria-label="Default templates"><header><h2>Default templates</h2><button type="button" class="button compact" data-action="template-defaults" data-team="${team.id}">Edit defaults</button></header>
+      <ul class="settings-list"><li>Team members <span class="muted">${escape(defaultName('member'))}</span></li><li>People outside the team <span class="muted">${escape(defaultName('intake'))}</span></li></ul></section>` : ''}
+    <section class="settings-section" aria-label="Manage issue templates"><header><h2>Templates</h2><button class="button compact" data-action="add-template" data-team="${team?.id || ''}">+ Add template</button></header>
+    ${templates.length ? `<ul class="settings-list">${templates.map(template => `<li><div class="settings-identity"><strong>${escape(template.name)}</strong>
+      <span>${template.archived_at ? 'Archived' : escape(template.config.title || (template.team_id ? 'Team template' : 'Workspace template'))}</span></div>
+      <div class="workflow-actions">${template.archived_at ? '' : `<button class="button compact" data-action="edit-template" data-id="${template.id}" aria-label="Edit ${escape(template.name)}">Edit</button>`}
+      <button class="button compact" data-action="archive-template" data-id="${template.id}" aria-label="${template.archived_at ? 'Restore' : 'Archive'} ${escape(template.name)}">${template.archived_at ? 'Restore' : 'Archive'}</button></div></li>`).join('')}</ul>` : empty('No templates yet', 'Create a template to reuse issue descriptions and properties.')}
+    </section></div>`;
+}
+
+function templateEditor(team, template) {
+  const config = template?.config || {};
+  const labels = data.labels.filter(label => !label.archived_at && (!label.team_id || label.team_id === team?.id));
+  const pendingEstimate = team?.estimate_enabled ? field('estimate', 'Estimate', estimateOptions(team), config.estimate ?? '', 'Keep issue default') : '';
+  openForm(template ? 'Edit issue template' : 'New issue template', 'issue-template', `
+    <p class="form-context">${escape(team?.name || data.workspace.name)}</p>
+    ${input('name', 'Template name', template?.name, 'text', 'required maxlength="60" autofocus')}
+    ${input('title', 'Issue title (optional)', config.title, 'text', 'maxlength="200"')}
+    ${textArea('description', 'Issue description', config.description)}
+    <div class="form-grid">${field('priority', 'Priority', priorityNames.map((name, id) => ({ id, name })), config.priority ?? '', 'Keep issue default')}
+      ${team ? `${field('status_id', 'Status', statusesFor(team.id).filter(status => status.category !== 'triage'), config.status_id, 'Keep issue default')}
+      ${field('assignee_id', 'Assignee', assigneesFor(team.id), config.assignee_id, 'Keep issue default')}${field('project_id', 'Project', projectsFor(team.id), config.project_id, 'Keep issue default')}${pendingEstimate}` : ''}</div>
+    ${labels.length ? checklist('label_ids', 'Labels', labels, config.label_ids || []) : ''}`, template ? 'Save template' : 'Add template', template?.id);
+  editing.teamId = team?.id ?? null;
+}
+
+function templateDefaultsForm(team) {
+  const defaults = data.issueTemplateDefaults.filter(item => item.team_id === team.id);
+  const candidates = templatesFor(team.id);
+  openForm('Default issue templates', 'template-defaults', `<p class="form-context">${escape(team.name)}</p>
+    ${field('member', 'Team members', candidates, defaults.find(item => item.audience === 'member')?.template_id, 'No default')}
+    ${field('intake', 'People outside the team', candidates, defaults.find(item => item.audience === 'intake')?.template_id, 'No default')}`, 'Save defaults', team.id);
 }
 
 function labelForm(team, label) {
@@ -1685,12 +1926,14 @@ async function write(operation, form) {
 }
 
 async function submitEditor(form) {
-  const { kind, id } = editing;
+  const { kind, id, draftId } = editing;
   const values = new FormData(form);
   const body = Object.fromEntries(values);
   const path = `/api/${kind}s${id ? `/${id}` : ''}`;
   if (kind === 'issue') {
+    delete body.create_more;
     body.priority = Number(body.priority);
+    if (!body.template_id) delete body.template_id;
     if (values.has('estimate')) body.estimate = body.estimate === '' ? null : Number(body.estimate);
     body.label_ids = values.getAll('label_ids');
     if (values.has('intake')) body.intake = true;
@@ -1698,7 +1941,30 @@ async function submitEditor(form) {
   if (kind === 'project') body.team_ids = values.getAll('team_ids');
   if (kind === 'view') body.config = { scope: savedView()?.config.scope || scope, tab, layout, filters };
   const updated = await api(path, id ? 'PATCH' : 'POST', body);
-  data = await api();
+  try {
+    data = await api();
+  } catch (error) {
+    if (kind !== 'issue' || id || error.status === 401) throw error;
+    if (!get('issues', updated.id)) data.issues.unshift(updated);
+    liveDirty = true;
+  }
+  if (kind === 'issue' && draftId) {
+    try { removeDraft(draftId); } catch { /* The issue was created even if the browser could not remove its draft. */ }
+    editing.draftId = undefined;
+  }
+  if (kind === 'issue' && !id && values.has('create_more')) {
+    form.elements.title.value = '';
+    form.elements.description.value = '';
+    if (editing.template) {
+      delete editing.template.fields.title;
+      delete editing.template.fields.description;
+    }
+    editing.baseline = JSON.stringify(draftValues(form));
+    render();
+    form.elements.title.focus();
+    toast(`${updated.identifier} created`);
+    return;
+  }
   formDialog.close();
   if (kind === 'issue') {
     if (!id) location.hash = issueLink(updated);
@@ -1793,6 +2059,22 @@ document.addEventListener('click', event => {
         `[data-action="reorder-workflow-status"][data-id="${control.dataset.id}"][data-direction="${control.dataset.direction}"]:not(:disabled), [data-action="edit-workflow-status"][data-id="${control.dataset.id}"]`));
       break;
     case 'add-label': labelForm(get('teams', control.dataset.team)); break;
+    case 'add-template': templateEditor(get('teams', control.dataset.team)); break;
+    case 'edit-template': {
+      const template = get('issueTemplates', control.dataset.id);
+      if (template) templateEditor(get('teams', template.team_id), template);
+      break;
+    }
+    case 'archive-template': {
+      const template = get('issueTemplates', control.dataset.id);
+      if (template) write(() => updateSettingsResource(`templates/${template.id}`, 'PATCH', { archived: !template.archived_at }, `[data-action="archive-template"][data-id="${template.id}"]`));
+      break;
+    }
+    case 'template-defaults': {
+      const team = get('teams', control.dataset.team);
+      if (team) templateDefaultsForm(team);
+      break;
+    }
     case 'edit-label': {
       const label = get('labels', control.dataset.id);
       if (label) labelForm(get('teams', label.team_id), label);
@@ -1871,7 +2153,33 @@ document.addEventListener('click', event => {
       break;
     }
     case 'add-to-group': issueForm(null, null, control.dataset.key); break;
-    case 'close-form': formDialog.close(); formDialog.replaceChildren(); break;
+    case 'close-form': dismissForm(); break;
+    case 'save-issue-draft': saveIssueDraft(); break;
+    case 'open-draft': {
+      const saved = drafts().find(draft => draft.id === control.dataset.id);
+      if (saved) issueForm(null, null, null, false, saved);
+      break;
+    }
+    case 'remove-draft': {
+      const saved = drafts().find(draft => draft.id === control.dataset.id);
+      if (saved) openForm('Delete draft', 'remove-draft', `<p>Delete the draft “${escape(saved.values.title || 'Untitled issue')}”?</p>`, 'Delete draft', saved.id);
+      break;
+    }
+    case 'expand-composer': {
+      const expanded = formDialog.classList.toggle('composer-expanded');
+      control.setAttribute('aria-pressed', String(expanded));
+      control.setAttribute('aria-label', expanded ? 'Shrink composer' : 'Expand composer');
+      control.title = expanded ? 'Shrink composer' : 'Expand composer';
+      break;
+    }
+    case 'keep-composing':
+      control.closest('.composer-dismiss').hidden = true;
+      control.form.elements.title.focus();
+      break;
+    case 'discard-composer':
+      formDialog.close();
+      formDialog.replaceChildren();
+      break;
     case 'sign-out':
       write(async () => {
         await api('/api/sign-out', 'POST', {});
@@ -2154,7 +2462,9 @@ document.addEventListener('change', event => {
     localStorage.setItem(`relay-display:${data.viewer}:${scope}`, JSON.stringify(preferences));
     renderResults();
   }
+  if (target.name === 'template_id' && editing?.kind === 'issue' && !editing.id) applyIssueTemplate(target.form, target.value);
   if (target.name === 'team_id' && editing?.kind === 'issue' && target.closest('#editor-form')) {
+    restoreTemplateFields(target.form);
     document.querySelector('#status-field').innerHTML = statusField(target.value, null, !editing.id);
     document.querySelector('#project-field').innerHTML = projectField(target.value);
     document.querySelector('#milestone-field').replaceChildren();
@@ -2170,10 +2480,16 @@ document.addEventListener('change', event => {
     const selectedEstimate = rawEstimate !== '' && estimateOptions(team).some(option => option.id === Number(rawEstimate)) ? Number(rawEstimate) : null;
     estimateField.hidden = !team?.estimate_enabled;
     estimateField.innerHTML = issueEstimateField(target.value, selectedEstimate);
+    const templateField = document.querySelector('#issue-template-field');
+    if (templateField) {
+      templateField.innerHTML = issueTemplateField(target.value);
+      applyDefaultIssueTemplate(target.form, target.value);
+    }
   }
   if (target.name === 'project_id' && editing?.kind === 'issue' && target.closest('#editor-form')) {
     document.querySelector('#milestone-field').innerHTML = milestoneField(target.value);
   }
+  if (target.form?.id === 'editor-form' && editing?.kind === 'issue') updateComposerProperties(target.form);
 });
 
 document.addEventListener('submit', event => {
@@ -2207,6 +2523,12 @@ document.addEventListener('submit', event => {
   if (form.id === 'editor-form') {
     event.preventDefault();
     write(async () => {
+      if (editing.kind === 'remove-draft') {
+        removeDraft(editing.id);
+        formDialog.close();
+        render();
+        return;
+      }
       if (['invitation', 'team-access'].includes(editing.kind)) return submitSettings(form);
       if (['triage-settings', 'triage-action', 'inbox-snooze', 'rollover-settings'].includes(editing.kind)) return submitQueueForm(form);
       if (['milestone', 'remove-milestone'].includes(editing.kind)) return submitMilestone(form);
@@ -2221,6 +2543,19 @@ document.addEventListener('submit', event => {
         }, `[data-action="team-estimates"][data-id="${id}"]`);
       }
       if (editing.kind === 'issue-relation') return changeRelation(editing.id, 'POST', Object.fromEntries(new FormData(form)));
+      if (editing.kind === 'issue-template') {
+        const { id, teamId } = editing;
+        const fields = new FormData(form);
+        const values = { ...Object.fromEntries(fields), team_id: teamId, label_ids: fields.getAll('label_ids') };
+        for (const key of ['status_id', 'assignee_id', 'project_id']) values[key] ||= null;
+        for (const key of ['priority', 'estimate']) values[key] = fields.get(key) ? Number(fields.get(key)) : null;
+        return updateSettingsResource(id ? `templates/${id}` : 'templates', id ? 'PATCH' : 'POST', values, result => `[data-action="edit-template"][data-id="${result.id}"]`);
+      }
+      if (editing.kind === 'template-defaults') {
+        const { id } = editing;
+        const values = new FormData(form);
+        return updateSettingsResource(`teams/${id}/template-defaults`, 'PATCH', { member: values.get('member') || null, intake: values.get('intake') || null }, '[data-action="template-defaults"]');
+      }
       if (editing.kind === 'workflow-status' || editing.kind === 'remove-workflow-status') {
         const { kind, teamId, id } = editing;
         const values = Object.fromEntries(new FormData(form));
@@ -2256,6 +2591,17 @@ document.addEventListener('submit', event => {
 
 document.addEventListener('keydown', event => {
   if (!data) return;
+  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && formDialog.open && formDialog.classList.contains('issue-composer')) {
+    event.preventDefault();
+    const form = formDialog.querySelector('#editor-form');
+    if (form.querySelector('.composer-dismiss').hidden) form.requestSubmit();
+    return;
+  }
+  if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.code === 'KeyC' && !formDialog.open && !searchDialog.open && !event.target.closest('input, textarea, select, [contenteditable]')) {
+    event.preventDefault();
+    issueForm(null, null, null, true);
+    return;
+  }
   if (event.altKey && !event.metaKey && !event.ctrlKey && event.code === 'KeyF' && !formDialog.open && !searchDialog.open && !event.target.closest('input, textarea, select, [contenteditable]')) {
     const favorite = currentFavoriteControl();
     if (favorite) { event.preventDefault(); favorite.click(); }
@@ -2465,6 +2811,15 @@ issueDialog.addEventListener('cancel', event => {
   }
 });
 for (const dialog of [issueDialog, formDialog, searchDialog]) dialog.addEventListener('close', refreshLive);
+formDialog.addEventListener('cancel', event => {
+  if (!formDialog.classList.contains('issue-composer')) return;
+  event.preventDefault();
+  const prompt = formDialog.querySelector('.composer-dismiss');
+  if (prompt && !prompt.hidden) {
+    prompt.hidden = true;
+    formDialog.querySelector('[name="title"]').focus();
+  } else dismissForm();
+});
 main.addEventListener('focusin', event => {
   const link = event.target.closest('[data-issue-link]');
   if (link) highlightedIssueId = link.dataset.issueLink;

@@ -47,6 +47,10 @@ In an issue, use **Issue actions → Move to team** or **⌘/Ctrl Shift M** to h
 
 In the issue list or board, press **J/K** or the arrow keys to navigate, **Space** to preview an issue, and **Enter** to open it. Press **X** to select an issue, or hold **Shift** while clicking or using the arrow keys to select a range. Use **Display** to choose visible properties or show empty groups. The profile control switches between light and dark themes.
 
+Create reusable issue templates in **Workspace settings** or under a team’s **Templates**. Team templates can include team-specific properties. Set separate defaults for team members and outside requests, or choose a template next to **Team** in the issue composer. Press **Alt/Option+C** to jump to the template picker.
+
+Choose **Save as draft** to resume an issue later from **Drafts** in the same browser. Select **Create more** to keep the composer open with the same properties after submitting an issue.
+
 ## Verify
 
 Run `npm test` to check invitations, live updates, access rules, triage, Inbox, milestones, project updates, and cycle schedules with temporary databases.

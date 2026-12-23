@@ -25,7 +25,10 @@ export function visibleTeams(actor) {
     LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id
     LEFT JOIN team_workflows AS workflow ON workflow.team_id = team.id
     LEFT JOIN team_estimates AS estimate ON estimate.team_id = team.id
-    WHERE ${visibleTeam} ORDER BY team.rowid`, actor.role, actor.id).map(team => ({ ...team, can_triage: Boolean(team.triage_enabled && teamReviewer(actor, team.id)) }));
+    WHERE ${visibleTeam} ORDER BY team.rowid`, actor.role, actor.id).map(team => {
+    const isTeamMember = teamReviewer(actor, team.id);
+    return { ...team, is_team_member: isTeamMember, can_triage: Boolean(team.triage_enabled && isTeamMember) };
+  });
 }
 
 export function projectTeamIds(projectId) {
@@ -67,7 +70,9 @@ export function visibleIssue(actor, issue) {
     const target = id && one('SELECT team_id FROM issues WHERE id = ?', id);
     return target && canSeeTeam(actor, target.team_id) ? id : null;
   };
-  return { ...issue, duplicate_of_id: canSeeRelation(issue.duplicate_of_id), parent_id: canSeeRelation(issue.parent_id) };
+  const template = issue.template_id && one('SELECT team_id FROM issue_templates WHERE id = ?', issue.template_id);
+  return { ...issue, duplicate_of_id: canSeeRelation(issue.duplicate_of_id), parent_id: canSeeRelation(issue.parent_id),
+    template_id: template && (!template.team_id || canSeeTeam(actor, template.team_id)) ? issue.template_id : null };
 }
 
 export function snapshot(actor) {
@@ -75,11 +80,15 @@ export function snapshot(actor) {
   const ids = teams.map(team => team.id);
   const placeholders = ids.map(() => '?').join(', ') || 'NULL';
   const byTeams = sql => all(sql.replaceAll(':teams', placeholders), ...ids);
+  const templates = byTeams('SELECT * FROM issue_templates WHERE team_id IS NULL OR team_id IN (:teams) ORDER BY name COLLATE NOCASE')
+    .map(template => ({ ...template, config: JSON.parse(template.config) }));
+  const templateIds = new Set(templates.map(template => template.id));
   const rawIssues = byTeams('SELECT * FROM issues WHERE team_id IN (:teams) ORDER BY rowid DESC');
   const visibleIds = new Set(rawIssues.map(issue => issue.id));
   const issues = rawIssues.map(issue => ({ ...issue,
     duplicate_of_id: visibleIds.has(issue.duplicate_of_id) ? issue.duplicate_of_id : null,
     parent_id: visibleIds.has(issue.parent_id) ? issue.parent_id : null,
+    template_id: templateIds.has(issue.template_id) ? issue.template_id : null,
   }));
   const issueAliases = byTeams('SELECT identifier, issue_id FROM issue_aliases WHERE team_id IN (:teams)').filter(alias => visibleIds.has(alias.issue_id));
   const inbox = all(`SELECT notice.issue_id, notice.actor_id, notice.kind, notice.updated_at, notice.read_at, notice.snoozed_until
@@ -134,6 +143,8 @@ export function snapshot(actor) {
     cycles,
     cycleRollovers: byTeams('SELECT rollover.* FROM cycle_rollovers AS rollover JOIN cycles ON cycles.id = rollover.cycle_id WHERE cycles.team_id IN (:teams)'),
     labels: all('SELECT * FROM labels ORDER BY name COLLATE NOCASE, rowid').filter(label => !label.team_id || ids.includes(label.team_id)),
+    issueTemplates: templates,
+    issueTemplateDefaults: byTeams('SELECT * FROM issue_template_defaults WHERE team_id IN (:teams)').filter(setting => templateIds.has(setting.template_id)),
     issues,
     issueAliases,
     issueRelations: byTeams(`SELECT relation.* FROM issue_relations AS relation
