@@ -3,6 +3,7 @@ import { notifySubscribers } from './notifications.mjs';
 import { activeCycleStatus, hasRolledOver } from './planning.mjs';
 import { canSeeTeam, nextIssueTimestamp, recordActivity, teamReviewer } from './workspace.mjs';
 import { assert, snoozeUntil, string } from './validation.mjs';
+import { defaultIssueStatus } from './workflow.mjs';
 
 export function triageStatus(teamId) {
   return one(`SELECT status.id, intake.require_priority FROM team_triage AS intake
@@ -24,7 +25,7 @@ export function configureTriage(actor, teamId, input) {
     if (input.enabled) {
       run(`INSERT INTO team_triage VALUES (?, ?) ON CONFLICT(team_id)
         DO UPDATE SET require_priority = excluded.require_priority`, teamId, Number(input.require_priority));
-      run(`INSERT OR IGNORE INTO statuses VALUES (?, ?, 'Triage', 'triage', -1)`, `${teamId}-triage`, teamId);
+      run(`INSERT OR IGNORE INTO statuses(id, team_id, name, category, position) VALUES (?, ?, 'Triage', 'triage', -1)`, `${teamId}-triage`, teamId);
       return;
     }
     const status = triageStatus(teamId);
@@ -70,7 +71,7 @@ export function reviewTriage(actor, issueId, input) {
     const accepted = action === 'accept';
     const status = accepted && input.status_id
       ? one("SELECT * FROM statuses WHERE id = ? AND team_id = ? AND category IN ('backlog', 'unstarted', 'started')", String(input.status_id), issue.team_id)
-      : defaultStatus(issue.team_id, accepted ? 'backlog' : 'canceled');
+      : accepted ? defaultIssueStatus(issue.team_id) : defaultStatus(issue.team_id, 'canceled');
     assert(status, 'Choose a destination status from this team.');
     const priority = accepted ? input.priority ?? issue.priority : issue.priority;
     assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid priority.');

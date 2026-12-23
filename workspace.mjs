@@ -19,9 +19,12 @@ export function teamReviewer(actor, teamId) {
 export function visibleTeams(actor) {
   return all(`SELECT team.id, team.name, team.code, team.color, team.visibility,
     intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority,
-    rollover.team_id IS NOT NULL AS rollover_enabled
+    rollover.team_id IS NOT NULL AS rollover_enabled, workflow.default_status_id,
+    estimate.estimate_enabled, estimate.estimate_scale, estimate.estimate_extended, estimate.estimate_allow_zero, estimate.estimate_include_unestimated
     FROM teams AS team LEFT JOIN team_triage AS intake ON intake.team_id = team.id
     LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id
+    LEFT JOIN team_workflows AS workflow ON workflow.team_id = team.id
+    LEFT JOIN team_estimates AS estimate ON estimate.team_id = team.id
     WHERE ${visibleTeam} ORDER BY team.rowid`, actor.role, actor.id).map(team => ({ ...team, can_triage: Boolean(team.triage_enabled && teamReviewer(actor, team.id)) }));
 }
 
@@ -130,7 +133,7 @@ export function snapshot(actor) {
     projectTeams: byTeams('SELECT * FROM project_teams WHERE team_id IN (:teams)'),
     cycles,
     cycleRollovers: byTeams('SELECT rollover.* FROM cycle_rollovers AS rollover JOIN cycles ON cycles.id = rollover.cycle_id WHERE cycles.team_id IN (:teams)'),
-    labels: all('SELECT * FROM labels ORDER BY name'),
+    labels: all('SELECT * FROM labels ORDER BY name COLLATE NOCASE, rowid').filter(label => !label.team_id || ids.includes(label.team_id)),
     issues,
     issueAliases,
     issueRelations: byTeams(`SELECT relation.* FROM issue_relations AS relation

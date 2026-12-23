@@ -8,16 +8,20 @@ import { markInboxRead, notifyAssignment, notifySubscribers, setSubscription, su
 import { configureTriage, intakeStatus, reviewTriage, triageStatus } from './triage.mjs';
 import { activeCycleStatus, configureRollover, generateCycles, hasRolledOver, removeMilestone, rollOverCycles, saveMilestone, saveProjectUpdate } from './planning.mjs';
 import { assert, date, string } from './validation.mjs';
+import { defaultIssueStatus, removeWorkflowStatus, reorderWorkflowStatus, saveWorkflowStatus, setWorkflowDefault } from './workflow.mjs';
+import { moveTeamLabels, saveLabel, validateIssueLabels } from './labels.mjs';
+import { configureEstimates, estimateSettings, supportsEstimate } from './estimates.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/accounts.js': ['accounts.js', 'text/javascript; charset=utf-8'],
+  '/estimation.js': ['estimation.js', 'text/javascript; charset=utf-8'],
   '/queues.js': ['queues.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
-const issueFields = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'cycle_id', 'parent_id', 'due_date', 'milestone_id'];
-const fieldNames = ['title', 'description', 'status', 'priority', 'assignee', 'project', 'cycle', 'parent issue', 'due date', 'milestone'];
+const issueFields = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'cycle_id', 'parent_id', 'due_date', 'milestone_id', 'estimate'];
+const fieldNames = ['title', 'description', 'status', 'priority', 'assignee', 'project', 'cycle', 'parent issue', 'due date', 'milestone', 'estimate'];
 
 function findAccessibleIssue(actor, id) {
   const alias = one('SELECT * FROM issue_aliases WHERE identifier = ? COLLATE NOCASE', id);
@@ -85,11 +89,6 @@ function linkIssueReferences(actor, issueId, text, previousText = '') {
   }
 }
 
-function validateLabels(value) {
-  assert(Array.isArray(value) && value.every(id => typeof id === 'string' && one('SELECT id FROM labels WHERE id = ?', id)), 'Choose valid labels.');
-  return [...new Set(value)].sort();
-}
-
 function writeLabels(issueId, labels) {
   run('DELETE FROM issue_labels WHERE issue_id = ?', issueId);
   for (const label of labels) run('INSERT INTO issue_labels VALUES (?, ?)', issueId, label);
@@ -101,7 +100,7 @@ function issueValues(actor, input, current) {
   const chosen = field => Object.hasOwn(input, field) ? input[field] : current?.[field];
   const title = string(chosen('title'), 200, 'Title');
   const description = string(chosen('description') ?? '', 20_000, 'Description', false);
-  const defaultStatus = one("SELECT id FROM statuses WHERE team_id = ? AND category = 'backlog' ORDER BY position LIMIT 1", team.id);
+  const defaultStatus = !current && defaultIssueStatus(team.id);
   const intake = !current && intakeStatus(actor, team.id, input.intake);
   const status = intake || String(chosen('status_id') ?? defaultStatus.id);
   const priority = chosen('priority') ?? 0;
@@ -112,6 +111,10 @@ function issueValues(actor, input, current) {
   let parent = chosen('parent_id') || null;
   if (!parent && current?.parent_id && !visibleIssue(actor, current).parent_id) parent = current.parent_id;
   const due = date(chosen('due_date') ?? null, 'Due date');
+  const estimate = chosen('estimate') ?? null;
+  if (estimate !== null && estimate !== current?.estimate) {
+    assert(supportsEstimate(estimateSettings(team.id), estimate), 'Choose an estimate from this team’s scale.');
+  }
   const destination = one('SELECT category FROM statuses WHERE id = ? AND team_id = ?', status, team.id);
   assert(destination && (destination.category !== 'triage' || intake || current?.status_id === status), 'Choose a status from this team.');
   if (current && current.status_id !== status) {
@@ -134,13 +137,13 @@ function issueValues(actor, input, current) {
     ) SELECT id FROM ancestors`, parent);
     assert(!ancestors.some(ancestor => ancestor.id === current?.id), 'An issue can’t be its own ancestor.');
   }
-  return { team, fields: [title, description, status, priority, assignee, project, cycle, parent, due, milestone] };
+  return { team, fields: [title, description, status, priority, assignee, project, cycle, parent, due, milestone, estimate] };
 }
 
 function createIssue(actor, input) {
   return transaction(() => {
     const { team, fields } = issueValues(actor, input);
-    const labels = validateLabels(input.label_ids ?? []);
+    const labels = validateIssueLabels(input.label_ids ?? [], team.id);
     const { sequence } = one('UPDATE teams SET sequence = sequence + 1 WHERE id = ? RETURNING sequence', team.id);
     const id = randomUUID();
     const timestamp = now();
@@ -169,8 +172,8 @@ function applyIssueEdit(actor, issue, input) {
   assert(!Object.hasOwn(input, 'team_id') || input.team_id === issue.team_id, 'Issue team changes are not supported.');
   const { fields } = issueValues(actor, input, issue);
   const changed = issueFields.filter((field, index) => issue[field] !== fields[index]);
-  const labels = Object.hasOwn(input, 'label_ids') ? validateLabels(input.label_ids) : null;
-  const previousLabels = all('SELECT label_id FROM issue_labels WHERE issue_id = ? ORDER BY label_id', issue.id).map(row => row.label_id);
+  const previousLabels = Object.hasOwn(input, 'label_ids') ? all('SELECT label_id FROM issue_labels WHERE issue_id = ? ORDER BY label_id', issue.id).map(row => row.label_id) : [];
+  const labels = Object.hasOwn(input, 'label_ids') ? validateIssueLabels(input.label_ids, issue.team_id, previousLabels) : null;
   const labelsChanged = labels && JSON.stringify(previousLabels) !== JSON.stringify(labels);
   if (!changed.length && !labelsChanged) return issue;
   run(`UPDATE issues SET ${issueFields.map(field => `${field} = ?`).join(', ')}, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`, ...fields, nextIssueTimestamp(issue), issue.id);
@@ -205,7 +208,7 @@ function moveIssue(actor, id, { team_id: teamId, if_updated_at: expected }) {
       : ['completed', 'canceled'].includes(current.category) ? null : intakeStatus(actor, team.id, false);
     const mapped = one(`SELECT id, category FROM statuses WHERE team_id = ? AND category = ? AND category <> 'triage'
       ORDER BY (name = ?) DESC, position LIMIT 1`, team.id, current.category, current.name)
-      || one("SELECT id, category FROM statuses WHERE team_id = ? AND category = 'backlog' ORDER BY position LIMIT 1", team.id);
+      || defaultIssueStatus(team.id);
     const status = stage || mapped.id;
     const project = issue.project_id && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', issue.project_id, team.id) ? issue.project_id : null;
     const assignee = issue.assignee_id && canAssign(actor, team, issue.assignee_id) ? issue.assignee_id : null;
@@ -213,13 +216,16 @@ function moveIssue(actor, id, { team_id: teamId, if_updated_at: expected }) {
       ON source.start_date = destination.start_date AND source.end_date = destination.end_date
       WHERE source.id = ? AND destination.team_id = ?`, issue.cycle_id, team.id);
     const cycleId = cycle && (!activeCycleStatus(mapped.category) || stage || !hasRolledOver(cycle.id)) ? cycle.id : null;
+    const estimate = supportsEstimate(estimateSettings(team.id), issue.estimate) ? issue.estimate : null;
     const { sequence } = one('UPDATE teams SET sequence = sequence + 1 WHERE id = ? RETURNING sequence', team.id);
     const issueId = issue.id === issue.identifier ? assignInternalId(issue) : issue.id;
     run('INSERT INTO issue_aliases VALUES (?, ?, ?)', issue.identifier, issueId, issue.team_id);
     run(`UPDATE issues SET identifier = ?, team_id = ?, status_id = ?, project_id = ?, milestone_id = ?,
-      assignee_id = ?, cycle_id = ?, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`,
-    `${team.code}-${sequence}`, team.id, status, project, project ? issue.milestone_id : null, assignee, cycleId, nextIssueTimestamp(issue), issueId);
+      assignee_id = ?, cycle_id = ?, estimate = ?, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`,
+    `${team.code}-${sequence}`, team.id, status, project, project ? issue.milestone_id : null, assignee, cycleId, estimate, nextIssueTimestamp(issue), issueId);
+    moveTeamLabels(issueId, team.id);
     recordActivity(issueId, actor.id, 'moved this issue to another team');
+    if (issue.estimate !== estimate) recordActivity(issueId, actor.id, 'cleared the estimate after a team move');
     return { issue: findIssue(actor, issueId), source: issue.team_id };
   });
 }
@@ -343,10 +349,11 @@ function saveView(actor, input, id = randomUUID()) {
   const { scope, layout, tab, filters } = input.config ?? {};
   assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created', 'subscribed'].includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'milestone', 'cycle', 'due', 'dependency', 'sort', 'group'];
+  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'sort', 'group'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
   assert(!filters.group || ['status', 'assignee', 'priority', 'team', 'none'].includes(filters.group), 'Choose a valid grouping.');
   assert(!filters.dependency || ['blocked', 'blocking'].includes(filters.dependency), 'Choose a valid dependency filter.');
+  assert(!filters.estimate || /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/.test(filters.estimate), 'Choose a valid estimate filter.');
   run(`INSERT INTO views(id, name, config, owner_id) VALUES (?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET name = excluded.name, config = excluded.config WHERE views.owner_id = excluded.owner_id`, id, name, JSON.stringify({ scope, layout, tab, filters }), actor.id);
   return { id };
@@ -480,6 +487,10 @@ const server = createServer(async (req, res) => {
       const team = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)$/i);
       const triage = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/triage$/i);
       const rollover = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/rollover$/i);
+      const workflow = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/workflow$/i);
+      const estimates = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/estimates$/i);
+      const status = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/statuses(?:\/([a-z0-9-]+))?$/i);
+      const label = path.match(/^\/api\/settings\/labels(?:\/([a-z0-9-]+))?$/i);
       if (method === 'DELETE' && invitation) {
         revokeInvitation(invitation[1]);
         publish({ people: [actor.id] });
@@ -500,6 +511,39 @@ const server = createServer(async (req, res) => {
         maintainCycles();
         publish({ teams: [rollover[1]] });
         return json(res, 200, { updated: true });
+      }
+      if (method === 'PATCH' && workflow) {
+        setWorkflowDefault(workflow[1], input.default_status_id);
+        publish({ teams: [workflow[1]] });
+        return json(res, 200, { updated: true });
+      }
+      if (method === 'PATCH' && estimates) {
+        configureEstimates(actor, estimates[1], input);
+        publish({ teams: [estimates[1]] });
+        return json(res, 200, { updated: true });
+      }
+      if (label && (method === 'POST' && !label[1] || method === 'PATCH' && label[1])) {
+        const result = saveLabel(actor, input, label[1]);
+        if (result.teamId) publish({ teams: [result.teamId] });
+        else publish({ people: all('SELECT person_id FROM workspace_members').map(row => row.person_id) });
+        return json(res, label[1] ? 200 : 201, { id: result.id });
+      }
+      if (status) {
+        const [, teamId, id] = status;
+        if (method === 'POST' && !id || method === 'PATCH' && id) {
+          if (id && Object.hasOwn(input, 'direction')) {
+            if (reorderWorkflowStatus(teamId, id, input.direction)) publish({ teams: [teamId] });
+            return json(res, 200, { id });
+          }
+          const statusId = saveWorkflowStatus(teamId, input, id);
+          publish({ teams: [teamId] });
+          return json(res, id ? 200 : 201, { id: statusId });
+        }
+        if (method === 'DELETE' && id) {
+          removeWorkflowStatus(actor, teamId, id, input.replacement_id);
+          publish({ teams: [teamId] });
+          return json(res, 200, { removed: true });
+        }
       }
     }
     const issueRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)(?:\/(activity|archive|triage|subscription|move))?$/i);

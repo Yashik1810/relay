@@ -7,6 +7,7 @@ const { generateCycles, rollOverCycles } = await import('../planning.mjs');
 
 test('rollover waits for the next cycle, preserves completion totals, and handles catch-up once', () => {
   run("INSERT INTO cycle_rollover_settings VALUES ('studio', '2040-05-01')");
+  run("INSERT INTO team_estimates VALUES ('studio', 1, 'fibonacci', 1, 1, 1)");
   for (const [id, start, end] of [
     ['old', '2040-04-16', '2040-04-30'], ['first', '2040-05-01', '2040-05-07'],
     ['second', '2040-05-10', '2040-05-16'], ['third', '2040-05-17', '2040-05-23'],
@@ -14,6 +15,7 @@ test('rollover waits for the next cycle, preserves completion totals, and handle
   run("UPDATE issues SET cycle_id = 'old' WHERE id = 'PRD-12'");
   run("UPDATE issues SET cycle_id = 'first' WHERE id IN ('PRD-18', 'PRD-17', 'PRD-16', 'PRD-15', 'PRD-11')");
   run("UPDATE issues SET archived_at = '2040-05-01T00:00:00Z' WHERE id = 'PRD-16'");
+  for (const [id, estimate] of [['PRD-18', 8], ['PRD-17', 0], ['PRD-16', 13], ['PRD-11', 5]]) run('UPDATE issues SET estimate = ? WHERE id = ?', estimate, id);
   const cycle = id => one('SELECT cycle_id FROM issues WHERE id = ?', id).cycle_id;
   assert.deepEqual(rollOverCycles('2040-05-08'), []);
   assert.equal(cycle('PRD-18'), 'first');
@@ -25,8 +27,10 @@ test('rollover waits for the next cycle, preserves completion totals, and handle
   assert.equal(cycle('PRD-16'), 'first');
   assert.equal(cycle('PRD-12'), 'old');
   assert.deepEqual({ ...one("SELECT total, completed, carried FROM cycle_rollovers WHERE cycle_id = 'first'") }, { total: 4, completed: 1, carried: 2 });
-  run("UPDATE issues SET cycle_id = 'third' WHERE id = 'PRD-11'");
+  assert.deepEqual({ ...one("SELECT effort_total, effort_completed, effort_carried FROM cycle_rollovers WHERE cycle_id = 'first'") }, { effort_total: 14, effort_completed: 5, effort_carried: 8 });
+  run("UPDATE issues SET cycle_id = 'third', estimate = 1 WHERE id = 'PRD-11'");
   assert.equal(one("SELECT completed FROM cycle_rollovers WHERE cycle_id = 'first'").completed, 1);
+  assert.equal(one("SELECT effort_completed FROM cycle_rollovers WHERE cycle_id = 'first'").effort_completed, 5);
   assert.deepEqual(rollOverCycles('2040-05-17'), []);
   assert.equal(one("SELECT count(*) AS count FROM activity WHERE actor_id = 'cycle-rollover'").count, 4);
 });

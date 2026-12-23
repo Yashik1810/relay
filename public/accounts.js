@@ -40,11 +40,15 @@ export function settingsPage(settings) {
     ${settings.invitations.length ? `<section class="settings-section" aria-labelledby="settings-invites"><header><h2 id="settings-invites">Pending invitations</h2></header>
       <ul class="settings-list">${settings.invitations.map(invite => `<li><div class="settings-identity"><strong>${escape(invite.email)}</strong><span>${roleNames[invite.role]} · Expires ${date(invite.expires_at)}</span></div>
         <button type="button" class="text-button" data-action="revoke-invite" data-id="${invite.id}">Revoke</button></li>`).join('')}</ul></section>` : ''}
+    <section class="settings-section" aria-labelledby="settings-labels"><header><h2 id="settings-labels">Issue labels</h2><a class="button compact" href="#settings/labels">Manage workspace labels</a></header></section>
     <section class="settings-section" aria-labelledby="settings-teams"><header><h2 id="settings-teams">Team access</h2></header>
       <ul class="settings-list">${settings.teams.map(team => `<li><span class="team-badge ${team.color}" aria-hidden="true">${escape(team.code.slice(0, 2))}</span>
         <div class="settings-identity"><strong>${escape(team.name)}</strong><span>${team.visibility === 'private' ? 'Private team' : 'Visible to workspace members'} · Triage ${team.triage_enabled ? 'on' : 'off'}</span></div>
         <div class="settings-actions"><button type="button" class="button compact" data-action="team-triage" data-id="${team.id}" aria-label="Triage settings for ${escape(team.name)}">Triage</button>
         <button type="button" class="button compact" data-action="team-rollover" data-id="${team.id}" aria-label="Cycle settings for ${escape(team.name)}">Cycles</button>
+        <button type="button" class="button compact" data-action="team-estimates" data-id="${team.id}" aria-label="Estimate settings for ${escape(team.name)}">Estimates</button>
+        <a class="button compact" href="#settings/${team.id}" aria-label="Workflow settings for ${escape(team.name)}">Workflow</a>
+        <a class="button compact" href="#settings/labels/${team.id}" aria-label="Labels for ${escape(team.name)}">Labels</a>
         <button type="button" class="button compact" data-action="team-access" data-id="${team.id}" aria-label="Manage access to ${escape(team.name)}">Manage access</button></div></li>`).join('')}</ul></section>
   </div>`;
 }

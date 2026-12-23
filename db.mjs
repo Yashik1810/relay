@@ -106,12 +106,12 @@ transaction(() => {
       ['done', 'Done', 'completed'], ['canceled', 'Canceled', 'canceled'],
     ];
     for (const [position, [key, name, category]] of workflow.entries()) {
-      run('INSERT INTO statuses VALUES (?, ?, ?, ?, ?)', `${team[0]}-${key}`, team[0], name, category, position);
+      run('INSERT INTO statuses(id, team_id, name, category, position) VALUES (?, ?, ?, ?, ?)', `${team[0]}-${key}`, team[0], name, category, position);
     }
   }
 
   for (const label of [['design', 'Design', 'rose'], ['bug', 'Bug', 'gold'], ['feature', 'Feature', 'green'], ['infra', 'Infrastructure', 'blue'], ['research', 'Research', 'purple']]) {
-    run('INSERT INTO labels VALUES (?, ?, ?)', ...label);
+    run('INSERT INTO labels(id, name, color) VALUES (?, ?, ?)', ...label);
   }
 
   for (const [id, name, description, status, lead, target, color, teams] of [
@@ -238,6 +238,24 @@ transaction(() => {
 });
 
 transaction(() => {
+  const columns = new Set(all('PRAGMA table_info(statuses)').map(column => column.name));
+  if (!columns.has('color')) db.exec("ALTER TABLE statuses ADD COLUMN color TEXT NOT NULL DEFAULT 'default'");
+  if (!columns.has('description')) db.exec("ALTER TABLE statuses ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+  const labelColumns = new Set(all('PRAGMA table_info(labels)').map(column => column.name));
+  if (!labelColumns.has('team_id')) db.exec('ALTER TABLE labels ADD COLUMN team_id TEXT REFERENCES teams(id)');
+  if (!labelColumns.has('description')) db.exec("ALTER TABLE labels ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+  if (!labelColumns.has('archived_at')) db.exec('ALTER TABLE labels ADD COLUMN archived_at TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS team_workflows (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id),
+      default_status_id TEXT NOT NULL,
+      FOREIGN KEY(team_id, default_status_id) REFERENCES statuses(team_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS issues_status ON issues(status_id);
+  `);
+});
+
+transaction(() => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS milestones (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL,
@@ -275,4 +293,22 @@ transaction(() => {
     db.exec('ALTER TABLE issues ADD COLUMN milestone_id TEXT REFERENCES milestones(id)');
   }
   db.exec('CREATE INDEX IF NOT EXISTS issues_milestone ON issues(milestone_id)');
+});
+
+transaction(() => {
+  if (!all('PRAGMA table_info(issues)').some(column => column.name === 'estimate')) {
+    db.exec('ALTER TABLE issues ADD COLUMN estimate INTEGER CHECK(estimate BETWEEN 0 AND 64)');
+  }
+  const rolloverColumns = new Set(all('PRAGMA table_info(cycle_rollovers)').map(column => column.name));
+  for (const column of ['effort_total', 'effort_completed', 'effort_carried']) {
+    if (!rolloverColumns.has(column)) db.exec(`ALTER TABLE cycle_rollovers ADD COLUMN ${column} INTEGER`);
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS team_estimates (
+    team_id TEXT PRIMARY KEY REFERENCES teams(id),
+    estimate_enabled INTEGER NOT NULL CHECK(estimate_enabled IN (0, 1)),
+    estimate_scale TEXT NOT NULL CHECK(estimate_scale IN ('fibonacci', 'exponential', 'sequential', 'sizes')),
+    estimate_extended INTEGER NOT NULL CHECK(estimate_extended IN (0, 1)),
+    estimate_allow_zero INTEGER NOT NULL CHECK(estimate_allow_zero IN (0, 1)),
+    estimate_include_unestimated INTEGER NOT NULL CHECK(estimate_include_unestimated IN (0, 1))
+  )`);
 });
