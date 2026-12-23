@@ -466,3 +466,135 @@ test('favorites are personal and follow issue moves and resource access', { time
   await star(member, 'issue', moved.id, false);
   assert.deepEqual((await member.request('/api/workspace')).favorites, []);
 });
+
+test('team workflows preserve defaults, issue history, and saved status filters through edits', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delivery Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+
+  const path = '/api/settings/teams/studio/statuses';
+  const workflow = '/api/settings/teams/studio/workflow';
+  const draft = { name: 'Next up', category: 'unstarted', color: 'blue', description: 'Ready for scheduling' };
+  await member.request(path, 'POST', draft, 403);
+  await owner.request(path, 'POST', { ...draft, name: 'Triage' }, 400);
+  await owner.request(path, 'POST', { ...draft, name: 'todo' }, 409);
+  const status = await owner.request(path, 'POST', draft, 201);
+  await owner.request(`${path}/${status.id}`, 'PATCH', { direction: 'up' });
+  const studioStatuses = (await member.request('/api/workspace')).statuses.filter(item => item.team_id === 'studio' && item.category === 'unstarted');
+  assert.deepEqual(studioStatuses.map(item => item.id), [status.id, 'studio-todo']);
+  assert.equal(studioStatuses[0].color, 'blue');
+  assert.equal(studioStatuses[0].description, draft.description);
+
+  await owner.request(workflow, 'PATCH', { default_status_id: 'studio-progress' }, 400);
+  await owner.request(workflow, 'PATCH', { default_status_id: status.id });
+  const issue = await member.request('/api/issues', 'POST', { team_id: 'studio', title: 'Check configured default' }, 201);
+  assert.equal(issue.status_id, status.id);
+  const view = await member.request('/api/views', 'POST', { name: 'Next up', config: { scope: 'team/studio', layout: 'board', tab: 'all', filters: { status: 'Next up' } } }, 201);
+  await owner.request(`${path}/${status.id}`, 'PATCH', { ...draft, name: 'Ready for work' });
+  const state = await member.request('/api/workspace');
+  assert.equal(state.views.find(item => item.id === view.id).config.filters.status, `id:${status.id}`);
+  assert.equal(state.statuses.find(item => item.id === status.id).name, 'Ready for work');
+  assert.equal(state.issues.find(item => item.id === issue.id).status_id, status.id);
+
+  await owner.request(`${path}/${status.id}`, 'DELETE', { replacement_id: 'studio-done' }, 400);
+  await owner.request(`${path}/${status.id}`, 'DELETE', { replacement_id: 'studio-todo' });
+  const migrated = await member.request('/api/workspace');
+  assert.equal(migrated.views.find(item => item.id === view.id).config.filters.status, 'id:studio-todo');
+  assert.equal(migrated.teams.find(item => item.id === 'studio').default_status_id, 'studio-todo');
+  assert.equal(migrated.issues.find(item => item.id === issue.id).status_id, 'studio-todo');
+  assert.ok(migrated.activity.some(entry => entry.issue_id === issue.id && entry.body.includes('workflow change')));
+  assert.ok(!migrated.statuses.some(item => item.id === status.id));
+  await owner.request(`${path}/studio-todo`, 'DELETE', { replacement_id: 'platform-todo' }, 400);
+
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: true, require_priority: false });
+  await owner.request(`${path}/studio-triage`, 'PATCH', { name: 'External requests' }, 404);
+  const incoming = await member.request('/api/issues', 'POST', { team_id: 'studio', title: 'Check Triage stays available' }, 201);
+  assert.equal(incoming.status_id, 'studio-triage');
+  await owner.request(`/api/issues/${incoming.id}/triage`, 'PATCH', { action: 'accept' });
+  assert.equal((await owner.request('/api/workspace')).issues.find(item => item.id === incoming.id).status_id, 'studio-todo');
+});
+
+test('issue labels respect team scope, keep archived assignments, and match destination labels on moves', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delivery Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+
+  const labels = '/api/settings/labels';
+  const draft = { name: 'Needs signoff', color: 'purple', description: 'Waiting for a reviewer' };
+  await member.request(labels, 'POST', draft, 403);
+  const workspaceLabel = await owner.request(labels, 'POST', { name: 'Customer-impacting', color: 'rose' }, 201);
+  const studioLabel = await owner.request(labels, 'POST', { ...draft, team_id: 'studio' }, 201);
+  const platformLabel = await owner.request(labels, 'POST', { ...draft, team_id: 'platform' }, 201);
+  const privateLabel = await owner.request(labels, 'POST', { name: 'Internal plan', team_id: 'platform' }, 201);
+  await owner.request(labels, 'POST', { ...draft, name: 'needs signoff', team_id: 'studio' }, 409);
+  await owner.request(`${labels}/${studioLabel.id}`, 'PATCH', { ...draft, team_id: 'platform' }, 400);
+  await owner.request(`${labels}/${workspaceLabel.id}`, 'PATCH', { name: 'Customer impact', color: 'gold', description: 'Affects customers' });
+
+  await member.request('/api/issues', 'POST', { team_id: 'studio', title: 'Wrong label scope', label_ids: [platformLabel.id] }, 400);
+  const issue = await member.request('/api/issues', 'POST', { team_id: 'platform', title: 'Plan engineering handoff', label_ids: [workspaceLabel.id, platformLabel.id, privateLabel.id] }, 201);
+  const issuePath = `/api/issues/${issue.id}`;
+  await owner.request(`${labels}/${platformLabel.id}`, 'PATCH', { archived: true });
+  await member.request(issuePath, 'PATCH', { title: 'Update handoff', label_ids: [workspaceLabel.id, platformLabel.id, privateLabel.id] });
+  await member.request('/api/issues', 'POST', { team_id: 'platform', title: 'Archived label', label_ids: [platformLabel.id] }, 400);
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const hidden = await member.request('/api/workspace');
+  assert.ok(!hidden.labels.some(label => [platformLabel.id, privateLabel.id].includes(label.id)));
+  assert.ok(!hidden.issueLabels.some(link => link.issue_id === issue.id));
+  const moved = await owner.request(`${issuePath}/move`, 'PATCH', { team_id: 'studio' });
+  const visible = await member.request('/api/workspace');
+  const applied = visible.issueLabels.filter(link => link.issue_id === moved.id).map(link => link.label_id).sort();
+  assert.deepEqual(applied, [workspaceLabel.id, studioLabel.id].sort());
+  assert.equal(visible.labels.find(label => label.id === workspaceLabel.id).name, 'Customer impact');
+  await owner.request(`${labels}/${platformLabel.id}`, 'PATCH', { archived: false });
+  assert.equal((await owner.request('/api/workspace')).labels.find(label => label.id === platformLabel.id).archived_at, null);
+});
+
+test('team estimates enforce scales, retain existing values, and carry compatible points between teams', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delivery Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const setting = team => `/api/settings/teams/${team}/estimates`;
+  const config = { enabled: true, scale: 'fibonacci', extended: false, allow_zero: false, include_unestimated: true };
+  const draft = { title: 'Estimate rollout work', team_id: 'studio' };
+
+  await member.request(setting('studio'), 'PATCH', config, 403);
+  await member.request('/api/issues', 'POST', { ...draft, estimate: 3 }, 400);
+  await owner.request(setting('studio'), 'PATCH', { ...config, scale: 'constructor' }, 400);
+  await owner.request(setting('studio'), 'PATCH', config);
+  await member.request('/api/issues', 'POST', { ...draft, estimate: '3' }, 400);
+  await member.request('/api/issues', 'POST', { ...draft, estimate: 0 }, 400);
+  await member.request('/api/issues', 'POST', { ...draft, estimate: 13 }, 400);
+  const issue = await member.request('/api/issues', 'POST', { ...draft, estimate: 3 }, 201);
+  const path = `/api/issues/${issue.id}`;
+  assert.equal(issue.estimate, 3);
+  await owner.request(setting('studio'), 'PATCH', { ...config, scale: 'exponential', extended: true, allow_zero: true, include_unestimated: false });
+  assert.equal((await member.request(path, 'PATCH', { title: 'Update scope' })).estimate, 3);
+  await member.request(path, 'PATCH', { estimate: 5 }, 400);
+  assert.equal((await member.request(path, 'PATCH', { estimate: 32 })).estimate, 32);
+  assert.equal((await member.request(path, 'PATCH', { estimate: 0 })).estimate, 0);
+  const view = { name: 'Zero effort', config: { scope: 'team/studio', tab: 'all', layout: 'list', filters: { estimate: '0' } } };
+  await member.request('/api/views', 'POST', view, 201);
+  await member.request('/api/views', 'POST', { ...view, config: { ...view.config, filters: { estimate: '65' } } }, 400);
+
+  await owner.request(setting('studio'), 'PATCH', { ...config, enabled: false });
+  assert.equal((await member.request(path, 'PATCH', { title: 'Still zero effort' })).estimate, 0);
+  await member.request(path, 'PATCH', { estimate: 1 }, 400);
+  const studio = (await member.request('/api/workspace')).teams.find(team => team.id === 'studio');
+  assert.equal(studio.estimate_enabled, 0);
+  await owner.request(setting('platform'), 'PATCH', { ...config, scale: 'sizes', allow_zero: true });
+  assert.equal((await owner.request(`${path}/move`, 'PATCH', { team_id: 'platform' })).estimate, 0);
+  await owner.request(path, 'PATCH', { estimate: 5 });
+  assert.equal((await owner.request(`${path}/move`, 'PATCH', { team_id: 'studio' })).estimate, null);
+  const updated = await member.request('/api/workspace');
+  assert.ok(updated.activity.some(entry => entry.issue_id === issue.id && entry.body === 'cleared the estimate after a team move'));
+});

@@ -45,7 +45,7 @@ This release hosts one workspace per SQLite database on the local machine. Invit
 
 In an issue, use **Issue actions → Move to team** or **⌘/Ctrl Shift M** to hand it off. The destination gets a new issue ID. Old links resolve when the viewer can access both the original and destination teams. Relay retains comments and activity and carries over project and cycle assignments that fit the destination.
 
-In the issue list, press **J/K** or the arrow keys to navigate, **Space** to open the selected issue, and **X** to select it. Use the group header to collapse a section or add an issue to that status. The profile control switches between light and dark themes.
+In the issue list or board, press **J/K** or the arrow keys to navigate, **Space** to preview an issue, and **Enter** to open it. Press **X** to select an issue, or hold **Shift** while clicking or using the arrow keys to select a range. Use **Display** to choose visible properties or show empty groups. The profile control switches between light and dark themes.
 
 ## Verify
 

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { all, one, run, now, transaction } from './db.mjs';
+import { estimateSettings } from './estimates.mjs';
+import { effortPoints } from './public/estimation.js';
 import { canEditProject, nextIssueTimestamp, projectTeamIds, recordActivity } from './workspace.mjs';
 import { assert, date, string } from './validation.mjs';
 
@@ -131,11 +133,14 @@ export function rollOverCycles(day = cycleDay()) {
     for (const cycle of ready) {
       const next = one('SELECT name FROM cycles WHERE id = ? AND start_date <= ?', cycle.next_id, day);
       if (!next) continue;
-      const issues = all(`SELECT issue.id, issue.updated_at, status.category FROM issues AS issue
+      const issues = all(`SELECT issue.id, issue.updated_at, issue.estimate, status.category FROM issues AS issue
         JOIN statuses AS status ON status.id = issue.status_id WHERE issue.cycle_id = ? AND issue.archived_at IS NULL`, cycle.id);
       const carry = issues.filter(issue => activeCycleStatus(issue.category));
-      const completed = issues.filter(issue => issue.category === 'completed').length;
-      run('INSERT INTO cycle_rollovers VALUES (?, ?, ?, ?, ?, ?)', cycle.id, cycle.next_id, issues.length, completed, carry.length, now());
+      const completed = issues.filter(issue => issue.category === 'completed');
+      const settings = estimateSettings(cycle.team_id);
+      const effort = items => settings?.estimate_enabled ? items.reduce((total, issue) => total + effortPoints(issue.estimate, settings), 0) : null;
+      run(`INSERT INTO cycle_rollovers(cycle_id, next_cycle_id, total, completed, carried, recorded_at, effort_total, effort_completed, effort_carried)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, cycle.id, cycle.next_id, issues.length, completed.length, carry.length, now(), effort(issues), effort(completed), effort(carry));
       for (const issue of carry) {
         run('UPDATE issues SET cycle_id = ?, updated_at = ? WHERE id = ?', cycle.next_id, nextIssueTimestamp(issue), issue.id);
         recordActivity(issue.id, 'cycle-rollover', `carried this issue forward to ${next.name}`);
