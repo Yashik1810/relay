@@ -1,0 +1,185 @@
+import { all, one, run, now, transaction } from './db.mjs';
+import { listInvitations, workspace } from './auth.mjs';
+import { assert } from './validation.mjs';
+
+const visibleTeam = `(
+  (team.visibility = 'workspace' AND ? <> 'guest')
+  OR EXISTS (SELECT 1 FROM team_members AS member WHERE member.team_id = team.id AND member.person_id = ?)
+)`;
+
+export function canSeeTeam(actor, teamId) {
+  return Boolean(one(`SELECT team.id FROM teams AS team WHERE team.id = ? AND ${visibleTeam}`, teamId, actor.role, actor.id));
+}
+
+export function teamReviewer(actor, teamId) {
+  return canSeeTeam(actor, teamId) && (actor.role === 'owner' || Boolean(one(
+    'SELECT person_id FROM team_members WHERE team_id = ? AND person_id = ?', teamId, actor.id)));
+}
+
+export function visibleTeams(actor) {
+  return all(`SELECT team.id, team.name, team.code, team.color, team.visibility,
+    intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority,
+    rollover.team_id IS NOT NULL AS rollover_enabled
+    FROM teams AS team LEFT JOIN team_triage AS intake ON intake.team_id = team.id
+    LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id
+    WHERE ${visibleTeam} ORDER BY team.rowid`, actor.role, actor.id).map(team => ({ ...team, can_triage: Boolean(team.triage_enabled && teamReviewer(actor, team.id)) }));
+}
+
+export function projectTeamIds(projectId) {
+  return all('SELECT team_id FROM project_teams WHERE project_id = ?', projectId).map(link => link.team_id);
+}
+
+export function canSeeProject(actor, projectId) {
+  return projectTeamIds(projectId).some(team => canSeeTeam(actor, team));
+}
+
+export function canEditProject(actor, projectId) {
+  const teams = projectTeamIds(projectId);
+  return actor.role !== 'guest' && teams.length > 0 && teams.every(team => canSeeTeam(actor, team));
+}
+
+function assignablePeople(team) {
+  return all(`SELECT person.id FROM people AS person
+    LEFT JOIN workspace_members AS member ON member.person_id = person.id
+    WHERE (? = 'workspace' AND person.id <> 'cycle-rollover' AND (member.role IS NULL OR member.role <> 'guest'))
+      OR EXISTS (SELECT 1 FROM team_members WHERE team_id = ? AND person_id = person.id)`, team.visibility, team.id).map(person => person.id);
+}
+
+export function canAssign(actor, team, personId) {
+  if (!assignablePeople(team).includes(personId)) return false;
+  if (actor.role !== 'guest' || personId === actor.id) return true;
+  return Boolean(one('SELECT person_id FROM workspace_members WHERE person_id = ?', personId));
+}
+
+export function recordActivity(issueId, actorId, body, kind = 'event') {
+  run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)', issueId, actorId, kind, body, now());
+}
+
+export function nextIssueTimestamp(issue) {
+  return new Date(Math.max(Date.now(), Date.parse(issue.updated_at) + 1)).toISOString();
+}
+
+export function visibleIssue(actor, issue) {
+  if (!issue.duplicate_of_id) return issue;
+  const target = one('SELECT team_id FROM issues WHERE id = ?', issue.duplicate_of_id);
+  return target && canSeeTeam(actor, target.team_id) ? issue : { ...issue, duplicate_of_id: null };
+}
+
+export function snapshot(actor) {
+  const teams = visibleTeams(actor);
+  const ids = teams.map(team => team.id);
+  const placeholders = ids.map(() => '?').join(', ') || 'NULL';
+  const byTeams = sql => all(sql.replaceAll(':teams', placeholders), ...ids);
+  const rawIssues = byTeams('SELECT * FROM issues WHERE team_id IN (:teams) ORDER BY rowid DESC');
+  const visibleIds = new Set(rawIssues.map(issue => issue.id));
+  const issues = rawIssues.map(issue => issue.duplicate_of_id && !visibleIds.has(issue.duplicate_of_id) ? { ...issue, duplicate_of_id: null } : issue);
+  const inbox = all(`SELECT notice.issue_id, notice.actor_id, notice.kind, notice.updated_at, notice.read_at, notice.snoozed_until
+    FROM inbox_notifications AS notice JOIN issues AS issue ON issue.id = notice.issue_id
+    WHERE notice.person_id = ? AND issue.team_id IN (${placeholders}) ORDER BY notice.updated_at DESC, notice.issue_id`, actor.id, ...ids);
+  const subscriptions = all(`SELECT subscription.issue_id FROM issue_subscriptions AS subscription
+    JOIN issues AS issue ON issue.id = subscription.issue_id
+    WHERE subscription.person_id = ? AND subscription.subscribed = 1 AND issue.team_id IN (${placeholders})`, actor.id, ...ids).map(row => row.issue_id);
+  const activity = byTeams('SELECT activity.* FROM activity JOIN issues ON issues.id = activity.issue_id WHERE issues.team_id IN (:teams) ORDER BY activity.id');
+  const allowedProjects = byTeams(`SELECT projects.* FROM projects WHERE EXISTS (
+    SELECT 1 FROM project_teams WHERE project_id = projects.id AND team_id IN (:teams)
+  ) ORDER BY projects.rowid`);
+  const projects = allowedProjects.map(project => ({ ...project, can_edit: canEditProject(actor, project.id) }));
+  const projectUpdates = byTeams(`SELECT update_entry.* FROM project_updates AS update_entry WHERE EXISTS (
+    SELECT 1 FROM project_teams WHERE project_id = update_entry.project_id AND team_id IN (:teams)
+  ) ORDER BY update_entry.created_at DESC, update_entry.rowid DESC`);
+  const assignable = Object.fromEntries(teams.map(team => [team.id, assignablePeople(team).filter(id =>
+    actor.role !== 'guest' || id === actor.id || one('SELECT person_id FROM workspace_members WHERE person_id = ?', id))]));
+  const people = new Set([actor.id, ...Object.values(assignable).flat()]);
+  for (const issue of issues) {
+    people.add(issue.creator_id);
+    if (issue.assignee_id) people.add(issue.assignee_id);
+  }
+  for (const entry of activity) people.add(entry.actor_id);
+  for (const entry of inbox) people.add(entry.actor_id);
+  for (const entry of projectUpdates) people.add(entry.author_id);
+  for (const project of projects) {
+    if (project.lead_id) people.add(project.lead_id);
+  }
+  return {
+    viewer: actor.id,
+    role: actor.role,
+    workspace: workspace(),
+    people: all('SELECT * FROM people ORDER BY name').filter(person => people.has(person.id)),
+    assignable,
+    teams,
+    statuses: byTeams('SELECT * FROM statuses WHERE team_id IN (:teams) ORDER BY position, rowid'),
+    projects,
+    projectUpdates,
+    milestones: all('SELECT * FROM milestones ORDER BY target_date IS NULL, target_date, rowid').filter(milestone => projects.some(project => project.id === milestone.project_id)),
+    projectTeams: byTeams('SELECT * FROM project_teams WHERE team_id IN (:teams)'),
+    cycles: byTeams('SELECT * FROM cycles WHERE team_id IN (:teams) ORDER BY start_date DESC, rowid'),
+    cycleRollovers: byTeams('SELECT rollover.* FROM cycle_rollovers AS rollover JOIN cycles ON cycles.id = rollover.cycle_id WHERE cycles.team_id IN (:teams)'),
+    labels: all('SELECT * FROM labels ORDER BY name'),
+    issues,
+    issueLabels: byTeams('SELECT issue_labels.* FROM issue_labels JOIN issues ON issues.id = issue_labels.issue_id WHERE issues.team_id IN (:teams)'),
+    activity,
+    inbox,
+    subscriptions,
+    views: all('SELECT id, name, config FROM views WHERE owner_id = ? ORDER BY rowid', actor.id)
+      .map(view => ({ ...view, config: JSON.parse(view.config) }))
+      .filter(view => canSeeViewScope(actor, view.config.scope)),
+  };
+}
+
+export function canSeeViewScope(actor, scope) {
+  if (typeof scope !== 'string') return false;
+  const [kind, id, extra] = scope.split('/');
+  if (extra !== undefined) return false;
+  if (id === undefined) return ['issues', 'mine', 'archive'].includes(kind);
+  if (kind === 'team') return canSeeTeam(actor, id);
+  if (kind === 'projects') return canSeeProject(actor, id);
+  if (kind === 'cycles') {
+    const cycle = one('SELECT team_id FROM cycles WHERE id = ?', id);
+    return Boolean(cycle && canSeeTeam(actor, cycle.team_id));
+  }
+  return false;
+}
+
+export function workspaceSettings() {
+  return {
+    members: all(`SELECT person.id, person.name, person.initials, person.color, account.email, member.role
+      FROM workspace_members AS member JOIN accounts AS account ON account.person_id = member.person_id
+      JOIN people AS person ON person.id = member.person_id ORDER BY person.name`),
+    teams: all(`SELECT team.id, team.name, team.code, team.color, team.visibility,
+      intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority,
+      rollover.team_id IS NOT NULL AS rollover_enabled, schedule.duration_weeks, schedule.cooldown_weeks, schedule.upcoming_count FROM teams AS team
+      LEFT JOIN team_triage AS intake ON intake.team_id = team.id
+      LEFT JOIN cycle_schedules AS schedule ON schedule.team_id = team.id
+      LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id ORDER BY team.rowid`),
+    teamMembers: all('SELECT team_id, person_id FROM team_members'),
+    invitations: listInvitations(),
+  };
+}
+
+export function updateTeamAccess(actor, id, input) {
+  const team = one('SELECT id, visibility FROM teams WHERE id = ?', id);
+  assert(team, 'Team not found.', 404);
+  const visibility = input.visibility;
+  const members = input.member_ids;
+  assert(['workspace', 'private'].includes(visibility), 'Choose a team visibility.');
+  assert(Array.isArray(members) && members.every(member => typeof member === 'string' && one('SELECT person_id FROM workspace_members WHERE person_id = ?', member)), 'Choose workspace members.');
+  return transaction(() => {
+    const membership = all('SELECT person_id AS id, role FROM workspace_members');
+    const affected = new Set(membership.filter(member => canSeeTeam(member, id)).map(member => member.id));
+    const selected = new Set(members);
+    if (visibility === 'private') selected.add(actor.id);
+    run('UPDATE teams SET visibility = ? WHERE id = ?', visibility, id);
+    run('DELETE FROM team_members WHERE team_id = ?', id);
+    for (const person of selected) run('INSERT INTO team_members VALUES (?, ?)', id, person);
+    const eligible = new Set(assignablePeople({ id, visibility }));
+    const issues = all('SELECT id, assignee_id, updated_at FROM issues WHERE team_id = ? AND archived_at IS NULL AND assignee_id IS NOT NULL', id);
+    for (const issue of issues) {
+      if (eligible.has(issue.assignee_id)) continue;
+      run('UPDATE issues SET assignee_id = NULL, updated_at = ? WHERE id = ?', nextIssueTimestamp(issue), issue.id);
+      recordActivity(issue.id, actor.id, 'cleared the assignee after a team access change');
+    }
+    for (const member of membership) if (canSeeTeam(member, id)) affected.add(member.id);
+    affected.add(actor.id);
+    return [...affected];
+  });
+}

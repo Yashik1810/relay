@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+async function startServer(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'relay-test-'));
+  const child = spawn(process.execPath, ['server.mjs'], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, RELAY_DB: join(directory, 'workspace.sqlite'), PORT: '0' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    child.kill();
+    await exited;
+    await rm(directory, { recursive: true, force: true });
+  });
+  return Promise.race([
+    once(child.stdout, 'data').then(([output]) => {
+      const address = String(output).match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+      assert.ok(address, String(output));
+      return address;
+    }),
+    exited.then(([code]) => { throw new Error(`Server exited with status ${code}`); }),
+  ]);
+}
+
+function client(address) {
+  let cookie;
+  return {
+    async request(path, method = 'GET', body, expected = 200) {
+      const headers = cookie ? { Cookie: cookie } : {};
+      if (body) Object.assign(headers, { 'Content-Type': 'application/json', Origin: address });
+      const response = await fetch(address + path, { method, headers, body: body && JSON.stringify(body) });
+      const payload = await response.json();
+      assert.equal(response.status, expected, JSON.stringify(payload));
+      const session = response.headers.get('set-cookie');
+      if (session) cookie = session.split(';')[0];
+      return payload;
+    },
+    async events(t) {
+      const controller = new AbortController();
+      t.after(() => controller.abort());
+      const response = await fetch(address + '/api/events', { headers: { Cookie: cookie }, signal: controller.signal });
+      assert.equal(response.status, 200);
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      const messages = [];
+      let buffer = '';
+      const reading = (async () => {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop();
+          for (const frame of frames) {
+            const event = frame.match(/^event: (.+)$/m)?.[1];
+            if (event) messages.push(event);
+          }
+        }
+      })();
+      reading.catch(() => {});
+      return { messages, close: () => controller.abort() };
+    },
+  };
+}
+
+async function waitFor(condition) {
+  for (let attempts = 0; attempts < 100; attempts += 1) {
+    if (condition()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.fail('Expected workspace event did not arrive');
+}
+
+const password = 'A local test passphrase';
+
+test('members collaborate live and team access is enforced in payloads and writes', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  const anonymous = client(address);
+  const newOwner = { email: 'owner@example.test', name: 'Owner Account', workspace: 'Shared Studio', password };
+
+  await anonymous.request('/api/workspace', 'GET', undefined, 401);
+  await anonymous.request('/api/events', 'GET', undefined, 401);
+  await owner.request('/api/setup', 'POST', newOwner);
+  await anonymous.request('/api/setup', 'POST', newOwner, 409);
+  const original = await owner.request('/api/workspace');
+  assert.equal(original.workspace.name, 'Shared Studio');
+  assert.ok(original.issues.some(issue => issue.identifier === 'PRD-18' && issue.creator_id === original.viewer));
+
+  const memberInvite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  const guestInvite = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: memberInvite.token, name: 'Member Account', password });
+  await guest.request('/api/invitations/accept', 'POST', { token: guestInvite.token, name: 'Guest Account', password });
+  await anonymous.request('/api/invitations/accept', 'POST', { token: guestInvite.token, name: 'Another Account', password }, 404);
+  await member.request('/api/settings', 'GET', undefined, 403);
+  const second = await member.request('/api/workspace');
+  const guestState = await guest.request('/api/workspace');
+  assert.equal(second.role, 'member');
+  assert.equal(guestState.role, 'guest');
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const restricted = await guest.request('/api/workspace');
+  assert.deepEqual(restricted.teams.map(team => team.id), ['studio']);
+  assert.ok(restricted.projects.some(project => project.id === 'onboarding' && !project.can_edit));
+  assert.ok(restricted.projectTeams.every(team => team.team_id === 'studio'));
+  assert.ok(restricted.issues.every(issue => issue.team_id === 'studio'));
+  assert.ok(restricted.activity.every(event => restricted.issues.some(issue => issue.id === event.issue_id)));
+  assert.ok((await member.request('/api/workspace')).issues.every(issue => issue.team_id === 'studio'));
+  await guest.request('/api/issues/PLT-7', 'PATCH', { priority: 2 }, 404);
+  await guest.request('/api/issues/PLT-7/activity', 'POST', { body: 'Guest comment' }, 404);
+  await guest.request('/api/issues/bulk', 'PATCH', { ids: ['PRD-18', 'PLT-7'], property: 'priority', value: 4 }, 404);
+  assert.equal((await owner.request('/api/workspace')).issues.find(issue => issue.id === 'PRD-18').priority, 2);
+  await member.request('/api/projects/onboarding', 'PATCH', { name: 'Project', team_ids: ['studio'] }, 404);
+
+  const streams = await Promise.all([owner.events(t), member.events(t), guest.events(t)]);
+  const [ownerEvents, memberEvents, guestEvents] = streams.map(stream => stream.messages);
+  await waitFor(() => streams.every(stream => stream.messages.includes('ready')));
+  await owner.request('/api/issues/PLT-7', 'PATCH', { priority: 2 });
+  await waitFor(() => ownerEvents.includes('workspace'));
+  assert.deepEqual(memberEvents, ['ready']);
+  assert.deepEqual(guestEvents, ['ready']);
+
+  const issue = await owner.request('/api/issues', 'POST', { title: 'Shared workflow', team_id: 'studio', assignee_id: second.viewer }, 201);
+  await waitFor(() => memberEvents.includes('workspace') && guestEvents.includes('workspace'));
+  assert.equal((await member.request('/api/workspace')).issues.find(row => row.id === issue.id).assignee_id, second.viewer);
+  await member.request(`/api/issues/${issue.id}`, 'PATCH', { status_id: 'studio-progress' });
+  await member.request(`/api/issues/${issue.id}`, 'PATCH', { title: 'Stale edit', if_updated_at: issue.updated_at }, 409);
+  await member.request(`/api/issues/${issue.id}/activity`, 'POST', { body: 'I started work.' }, 201);
+  const shared = await owner.request('/api/workspace');
+  assert.equal(shared.issues.find(row => row.id === issue.id).status_id, 'studio-progress');
+  assert.equal(shared.activity.find(event => event.body === 'I started work.').actor_id, second.viewer);
+
+  const eventCount = guestEvents.length;
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'workspace', member_ids: [] });
+  await waitFor(() => guestEvents.length > eventCount);
+  assert.deepEqual((await guest.request('/api/workspace')).issues, []);
+  await guest.request(`/api/issues/${issue.id}`, 'PATCH', { priority: 3 }, 404);
+
+  await member.request('/api/sign-out', 'POST', {});
+  await member.request('/api/workspace', 'GET', undefined, 401);
+  await member.request('/api/sign-in', 'POST', { email: 'member@example.test', password });
+  assert.equal((await member.request('/api/workspace')).viewer, second.viewer);
+  for (const stream of streams) stream.close();
+});
+
+test('triage routes outside requests, reviews them atomically, and preserves issue access', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const requester = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Triage Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'requester@example.test', role: 'member', team_ids: [] }, 201);
+  await requester.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Requester', password });
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: true, require_priority: true });
+  await requester.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: false, require_priority: false }, 403);
+  const ownerWorkspace = await owner.request('/api/workspace');
+  assert.equal(ownerWorkspace.teams.find(team => team.id === 'studio').can_triage, true);
+  const requesterWorkspace = await requester.request('/api/workspace');
+  assert.equal(requesterWorkspace.teams.find(team => team.id === 'studio').can_triage, false);
+  assert.equal(requesterWorkspace.teams.some(team => team.id === 'platform'), false);
+
+  const issue = await requester.request('/api/issues', 'POST', { title: 'Review this request', team_id: 'studio', status_id: 'studio-done' }, 201);
+  const path = `/api/issues/${issue.id}`;
+  assert.equal(issue.status_id, 'studio-triage');
+  await requester.request(`${path}/triage`, 'PATCH', { action: 'accept', priority: 2 }, 403);
+  await owner.request(path, 'PATCH', { status_id: 'studio-todo' }, 409);
+  await owner.request(`${path}/triage`, 'PATCH', { action: 'accept', priority: 0 }, 400);
+  await owner.request(`${path}/triage`, 'PATCH', { action: 'snooze', hours: 4 });
+  const getIssue = async (user, id) => (await user.request('/api/workspace')).issues.find(item => item.id === id);
+  assert.ok((await getIssue(owner, issue.id)).triage_snoozed_until > Date.now());
+  await requester.request(`${path}/activity`, 'POST', { body: 'One more detail for the review.' }, 201);
+  assert.equal((await getIssue(owner, issue.id)).triage_snoozed_until, null);
+  await owner.request(`${path}/triage`, 'PATCH', { action: 'accept', status_id: 'studio-todo', priority: 2 });
+  assert.equal((await getIssue(requester, issue.id)).status_id, 'studio-todo');
+  assert.equal((await getIssue(requester, issue.id)).priority, 2);
+  await owner.request(`${path}/triage`, 'PATCH', { action: 'decline' }, 409);
+
+  const duplicate = await requester.request('/api/issues', 'POST', { title: 'Duplicate report', team_id: 'studio' }, 201);
+  await owner.request(`/api/issues/${duplicate.id}/triage`, 'PATCH', { action: 'duplicate', duplicate_of_id: 'PLT-7' });
+  assert.equal((await getIssue(owner, duplicate.id)).duplicate_of_id, 'PLT-7');
+  assert.equal((await getIssue(requester, duplicate.id)).duplicate_of_id, null);
+  assert.equal((await requester.request(`/api/issues/${duplicate.id}`, 'PATCH', { title: 'Edited duplicate report' })).duplicate_of_id, null);
+  const declined = await requester.request('/api/issues', 'POST', { title: 'Declined request', team_id: 'studio' }, 201);
+  await owner.request(`/api/issues/${declined.id}/triage`, 'PATCH', { action: 'decline', comment: 'This does not fit the release scope.' });
+  assert.equal((await getIssue(requester, declined.id)).status_id, 'studio-canceled');
+  assert.ok((await requester.request('/api/workspace')).activity.some(entry => entry.issue_id === declined.id && entry.kind === 'comment'));
+
+  const queued = await owner.request('/api/issues', 'POST', { title: 'Submitted from the queue', team_id: 'studio', intake: true }, 201);
+  await owner.request(`/api/issues/${queued.id}/triage`, 'PATCH', { action: 'snooze', hours: 1 });
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: false, require_priority: false });
+  const migrated = await getIssue(owner, queued.id);
+  assert.equal(migrated.identifier, queued.identifier);
+  assert.equal(migrated.status_id, 'studio-backlog');
+  assert.equal(migrated.triage_snoozed_until, null);
+  const normal = await requester.request('/api/issues', 'POST', { title: 'Outside request without triage', team_id: 'studio' }, 201);
+  assert.equal(normal.status_id, 'studio-backlog');
+});
+
+test('Inbox is personal, keeps unread and snoozed state, and respects revoked access', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Inbox Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Guest', password });
+  const person = (await guest.request('/api/workspace')).viewer;
+  const issue = await owner.request('/api/issues', 'POST', { title: 'Follow up on the report', team_id: 'studio', assignee_id: person }, 201);
+  const path = `/api/issues/${issue.id}`;
+  const inboxPath = `/api/inbox/${issue.id}`;
+  const find = async user => (await user.request('/api/workspace')).inbox.find(item => item.issue_id === issue.id);
+
+  assert.equal(await find(owner), undefined);
+  assert.equal((await find(guest)).kind, 'assigned');
+  assert.equal((await find(guest)).read_at, null);
+  await owner.request(inboxPath, 'PATCH', { read: true }, 404);
+  await guest.request(`${path}/activity`, 'POST', { body: 'I started the work.' }, 201);
+  assert.equal((await find(owner)).kind, 'comment');
+  assert.equal((await find(guest)).kind, 'assigned');
+  await guest.request(inboxPath, 'PATCH', { read: true, snooze_hours: 1 });
+  await owner.request(`${path}/activity`, 'POST', { body: 'Thanks for picking this up.' }, 201);
+  assert.equal((await find(guest)).kind, 'comment');
+  assert.ok((await find(guest)).snoozed_until > Date.now());
+  await guest.request('/api/inbox/read-all', 'PATCH', {});
+  assert.equal((await find(guest)).read_at, null);
+  await guest.request(inboxPath, 'PATCH', { snooze_hours: null });
+  await guest.request('/api/inbox/read-all', 'PATCH', {});
+  assert.ok((await find(guest)).read_at);
+
+  await guest.request(`${path}/subscription`, 'PATCH', { subscribed: false });
+  await owner.request(path, 'PATCH', { status_id: 'studio-done' });
+  assert.equal((await find(guest)).kind, 'comment');
+  await guest.request(`${path}/subscription`, 'PATCH', { subscribed: true });
+  await owner.request(path, 'PATCH', { status_id: 'studio-progress' });
+  await owner.request(path, 'PATCH', { status_id: 'studio-done' });
+  assert.equal((await find(guest)).kind, 'completed');
+  assert.equal((await find(guest)).read_at, null);
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'workspace', member_ids: [] });
+  assert.equal(await find(guest), undefined);
+  await guest.request(inboxPath, 'PATCH', { read: false }, 404);
+  await guest.request(`${path}/subscription`, 'PATCH', { subscribed: true }, 404);
+});
+
+test('milestone assignment stays within its project and deletion preserves issues', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Planning Studio', password });
+  const invitation = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token: invitation.token, name: 'Guest', password });
+  const milestoneInput = { name: 'Pilot launch', description: 'Deliver the first release', target_date: '2040-05-03' };
+  const url = '/api/projects/onboarding/milestones';
+  const milestone = await owner.request(url, 'POST', milestoneInput, 201);
+  const other = await owner.request('/api/projects/reliability/milestones', 'POST', { name: 'Internal milestone' }, 201);
+  await guest.request(url, 'POST', milestoneInput, 404);
+  await guest.request(`${url}/${milestone.id}`, 'PATCH', milestoneInput, 404);
+  await owner.request(url, 'POST', { name: 'Invalid date', target_date: '2040-02-30' }, 400);
+  assert.equal((await guest.request('/api/workspace')).milestones.some(row => row.id === other.id), false);
+
+  const created = await owner.request('/api/issues', 'POST', { title: 'Build pilot flow', team_id: 'studio', project_id: 'onboarding', milestone_id: milestone.id }, 201);
+  assert.equal(created.milestone_id, milestone.id);
+  const path = `/api/issues/${created.id}`;
+  await owner.request(path, 'PATCH', { milestone_id: other.id }, 400);
+  assert.equal((await owner.request(path, 'PATCH', { project_id: 'library' })).milestone_id, null);
+  await owner.request(path, 'PATCH', { project_id: 'onboarding', milestone_id: milestone.id, status_id: 'studio-done' });
+  await owner.request(`${url}/${milestone.id}`, 'PATCH', { ...milestoneInput, name: 'Pilot ready' });
+  assert.ok((await guest.request('/api/workspace')).milestones.some(item => item.name === 'Pilot ready'));
+  await owner.request(`${url}/${milestone.id}`, 'DELETE', {});
+  const result = await owner.request('/api/workspace');
+  const preserved = result.issues.find(issue => issue.id === created.id);
+  assert.equal(preserved.project_id, 'onboarding');
+  assert.equal(preserved.milestone_id, null);
+  assert.equal(preserved.identifier, created.identifier);
+  assert.ok(result.activity.some(item => item.issue_id === created.id && item.body.includes('milestone when it was removed')));
+  await owner.request('/api/settings/teams/studio/rollover', 'PATCH', { enabled: true });
+  assert.equal((await owner.request('/api/workspace')).teams.find(team => team.id === 'studio').rollover_enabled, 1);
+  await guest.request('/api/settings/teams/studio/rollover', 'PATCH', { enabled: false }, 403);
+});
+
+test('project updates preserve history and follow project access and authorship', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Updates Studio', password });
+  for (const [user, role] of [[member, 'member'], [guest, 'guest']]) {
+    const invitation = await owner.request('/api/settings/invitations', 'POST', { email: `${role}@example.test`, role, team_ids: ['studio'] }, 201);
+    await user.request('/api/invitations/accept', 'POST', { token: invitation.token, name: role, password });
+  }
+  const path = '/api/projects/onboarding/updates';
+  const draft = { health: 'on_track', body: 'Initial plan is on track.' };
+  await member.request(path, 'POST', draft, 403);
+  await owner.request(path, 'POST', { ...draft, health: 'unknown' }, 400);
+  const first = await owner.request(path, 'POST', draft, 201);
+  const second = await member.request(path, 'POST', { health: 'at_risk', body: 'Waiting for review.' }, 201);
+  await member.request(`${path}/${first.id}`, 'PATCH', draft, 404);
+  await guest.request(path, 'POST', draft, 404);
+  const guestState = await guest.request('/api/workspace');
+  assert.deepEqual(guestState.projectUpdates.map(update => update.id), [second.id, first.id]);
+  const before = guestState.projectUpdates[0];
+  await member.request(`${path}/${second.id}`, 'PATCH', { ...draft, if_updated_at: before.updated_at });
+  await member.request(`${path}/${second.id}`, 'PATCH', { ...draft, if_updated_at: before.updated_at }, 409);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const hidden = await owner.request('/api/projects/reliability/updates', 'POST', { health: 'off_track', body: 'Private planning information.' }, 201);
+  assert.equal((await member.request('/api/workspace')).projectUpdates.some(update => update.id === hidden.id), false);
+  assert.equal((await guest.request('/api/workspace')).projectUpdates.some(update => update.id === hidden.id), false);
+  await member.request(path, 'POST', draft, 404);
+});
+
+test('saving recurring cycle settings creates upcoming cycles and rolls back invalid settings', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Cycle Studio', password });
+  const path = '/api/settings/teams/studio/rollover';
+  const schedule = { duration_weeks: 2, cooldown_weeks: 1, upcoming_count: 3 };
+  await owner.request(path, 'PATCH', { enabled: true, schedule: { ...schedule, upcoming_count: 16 } }, 400);
+  const initial = await owner.request('/api/workspace');
+  assert.equal(initial.teams.find(team => team.id === 'studio').rollover_enabled, 0);
+  const original = initial.cycles.filter(cycle => cycle.team_id === 'studio');
+  await owner.request(path, 'PATCH', { enabled: true, schedule });
+  const updated = (await owner.request('/api/workspace')).cycles.filter(cycle => cycle.team_id === 'studio');
+  assert.equal(updated.length, original.length + 2);
+  assert.ok(original.every(cycle => updated.some(item => item.id === cycle.id && item.start_date === cycle.start_date && item.end_date === cycle.end_date)));
+  await owner.request(path, 'PATCH', { enabled: false, schedule: null });
+  assert.equal((await owner.request('/api/workspace')).cycles.filter(cycle => cycle.team_id === 'studio').length, updated.length);
+  assert.equal((await owner.request('/api/settings')).teams.find(team => team.id === 'studio').duration_weeks, null);
+});
