@@ -43,6 +43,10 @@ This release hosts one workspace per SQLite database on the local machine. Invit
 5. Press **/** or **⌘/Ctrl K** to search issues, projects, cycles, teams, and saved views. Use **J** and **K** to move through the issue list.
 6. Open **Projects** or **Cycles** to create or edit them and track progress on linked issues.
 
+In an issue, use **Issue actions → Move to team** or **⌘/Ctrl Shift M** to hand it off. The destination gets a new issue ID. Old links resolve when the viewer can access both the original and destination teams. Relay retains comments and activity and carries over project and cycle assignments that fit the destination.
+
+In the issue list, press **J/K** or the arrow keys to navigate, **Space** to open the selected issue, and **X** to select it. Use the group header to collapse a section or add an issue to that status. The profile control switches between light and dark themes.
+
 ## Verify
 
 Run `npm test` to check invitations, live updates, access rules, triage, Inbox, milestones, project updates, and cycle schedules with temporary databases.

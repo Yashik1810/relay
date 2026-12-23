@@ -333,3 +333,136 @@ test('saving recurring cycle settings creates upcoming cycles and rolls back inv
   assert.equal((await owner.request('/api/workspace')).cycles.filter(cycle => cycle.team_id === 'studio').length, updated.length);
   assert.equal((await owner.request('/api/settings')).teams.find(team => team.id === 'studio').duration_weeks, null);
 });
+
+test('team moves remap workflow data and preserve only accessible aliases and related issues', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Handoff Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: true, require_priority: false });
+  const report = await owner.request('/api/issues', 'POST', { title: 'Support handoff', team_id: 'platform', status_id: 'platform-review' }, 201);
+  const sent = await member.request(`/api/issues/${report.id}/move`, 'PATCH', { team_id: 'studio', if_updated_at: report.updated_at });
+  assert.equal(sent.id, report.id);
+  assert.equal(sent.status_id, 'studio-triage');
+  await member.request(`/api/issues/${report.id}/move`, 'PATCH', { team_id: 'platform', if_updated_at: report.updated_at }, 409);
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: false, require_priority: false });
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await member.request('/api/issues/PRD-18/move', 'PATCH', { team_id: 'platform' }, 400);
+  const before = await owner.request('/api/workspace');
+  const original = before.issues.find(issue => issue.identifier === 'PRD-18');
+  const moved = await owner.request('/api/issues/PRD-18/move', 'PATCH', { team_id: 'platform' });
+  assert.match(moved.identifier, /^PLT-/);
+  assert.equal(moved.status_id, 'platform-progress');
+  assert.equal(moved.project_id, original.project_id);
+  assert.equal(moved.cycle_id, 'platform-7');
+  assert.equal(moved.priority, original.priority);
+  const ownerState = await owner.request('/api/workspace');
+  assert.ok(ownerState.issueAliases.some(alias => alias.identifier === 'PRD-18' && alias.issue_id === moved.id));
+  assert.equal(ownerState.issues.find(issue => issue.identifier === 'PRD-11').parent_id, moved.id);
+  assert.ok(ownerState.issueLabels.some(link => link.issue_id === moved.id));
+  assert.ok(ownerState.activity.some(entry => entry.issue_id === moved.id && entry.kind === 'comment'));
+  assert.ok(ownerState.subscriptions.includes(moved.id));
+  const memberState = await member.request('/api/workspace');
+  assert.equal(memberState.issues.find(issue => issue.identifier === 'PRD-11').parent_id, null);
+  assert.equal(memberState.issueAliases.some(alias => alias.identifier === 'PRD-18'), false);
+  await member.request('/api/issues/PRD-18', 'PATCH', { priority: 3 }, 404);
+  await owner.request('/api/issues/prd-18/activity', 'POST', { body: 'Worked through an old link.' }, 201);
+
+  const publicIssue = await owner.request('/api/issues/PLT-6/move', 'PATCH', { team_id: 'studio' });
+  assert.equal(publicIssue.status_id, 'studio-progress');
+  assert.equal(publicIssue.project_id, null);
+  assert.equal(publicIssue.assignee_id, null);
+  const publicState = await member.request('/api/workspace');
+  assert.ok(publicState.issues.some(issue => issue.id === publicIssue.id));
+  assert.equal(publicState.issueAliases.some(alias => alias.identifier === 'PLT-6'), false);
+  const movedBack = await owner.request(`/api/issues/${moved.id}/move`, 'PATCH', { team_id: 'studio' });
+  assert.equal(movedBack.id, moved.id);
+  const returned = await member.request('/api/workspace');
+  assert.ok(returned.issueAliases.some(alias => alias.identifier === 'PRD-18' && alias.issue_id === moved.id));
+  assert.equal(returned.issueAliases.some(alias => alias.identifier === moved.identifier), false);
+});
+
+test('issue relationships are reciprocal, survive team moves, and respect access to both endpoints', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delivery Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const events = await member.events(t);
+
+  const blockers = '/api/issues/PRD-18/relations';
+  const created = await owner.request(blockers, 'POST', { kind: 'blocked-by', target_id: 'PLT-7' }, 201);
+  await waitFor(() => events.messages.includes('workspace'));
+  assert.deepEqual((await member.request('/api/workspace')).issueRelations, [
+    { id: created.id, source_id: 'PLT-7', target_id: 'PRD-18', kind: 'blocks' },
+  ]);
+  const reversed = await owner.request('/api/issues/PLT-7/relations', 'POST', { kind: 'blocks', target_id: 'PRD-18' });
+  assert.equal(reversed.id, created.id);
+  await owner.request(blockers, 'POST', { kind: 'blocks', target_id: 'PLT-7' }, 409);
+  await owner.request(blockers, 'POST', { kind: 'related', target_id: 'PRD-18' }, 400);
+  await owner.request('/api/views', 'POST', { name: 'Waiting on work', config: { scope: 'issues', tab: 'all', layout: 'list', filters: { dependency: 'blocked' } } }, 201);
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.deepEqual((await member.request('/api/workspace')).issueRelations, []);
+  assert.deepEqual(await member.request(`${blockers}/${created.id}`, 'DELETE', {}), { removed: false });
+  await member.request(blockers, 'POST', { kind: 'related', target_id: 'PLT-7' }, 404);
+  await member.request('/api/issues/PRD-17/activity', 'POST', { body: 'See PLT-7 and PRD-17.' }, 201);
+  assert.equal((await owner.request('/api/workspace')).issueRelations.length, 1);
+
+  const moved = await owner.request('/api/issues/PLT-7/move', 'PATCH', { team_id: 'studio' });
+  assert.notEqual(moved.id, 'PLT-7');
+  assert.deepEqual((await member.request('/api/workspace')).issueRelations, [
+    { id: created.id, source_id: moved.id, target_id: 'PRD-18', kind: 'blocks' },
+  ]);
+  const mentioned = await owner.request('/api/issues', 'POST', { title: 'Coordinate rollout', team_id: 'studio', description: 'Follow up on PLT-7.' }, 201);
+  const mentioning = `/api/issues/${mentioned.id}`;
+  const fromDescription = (await owner.request('/api/workspace')).issueRelations.find(relation => relation.source_id === mentioned.id);
+  assert.equal(fromDescription.kind, 'related');
+  assert.equal(fromDescription.target_id, moved.id);
+  await owner.request(`${mentioning}/relations/${fromDescription.id}`, 'DELETE', {});
+  await owner.request(mentioning, 'PATCH', { description: 'Follow up on PLT-7 tomorrow and check PRD-16.' });
+  await owner.request(`${mentioning}/activity`, 'POST', { body: 'Compare prd-16 with PRD-17.' }, 201);
+  const related = (await owner.request('/api/workspace')).issueRelations.filter(relation => relation.source_id === mentioned.id);
+  assert.deepEqual(related.map(relation => relation.target_id).sort(), ['PRD-16', 'PRD-17']);
+  assert.ok(related.every(relation => relation.kind === 'related'));
+
+  await owner.request(`/api/issues/${moved.id}/archive`, 'PATCH', { archived: true });
+  await owner.request(blockers, 'POST', { kind: 'related', target_id: moved.id }, 409);
+  assert.deepEqual(await member.request(`${blockers}/${created.id}`, 'DELETE', {}), { removed: true });
+  assert.deepEqual(await member.request(`${blockers}/${created.id}`, 'DELETE', {}), { removed: false });
+  assert.equal((await owner.request('/api/workspace')).issueRelations.some(relation => relation.id === created.id), false);
+});
+
+test('favorites are personal and follow issue moves and resource access', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delivery Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const star = (person, kind, resourceId, favorite = true, expected = 200) =>
+    person.request('/api/favorites', 'PATCH', { kind, resource_id: resourceId, favorite }, expected);
+  await star(member, 'view', 'high-priority', true, 404);
+
+  const view = await member.request('/api/views', 'POST', { name: 'My view', config: { scope: 'issues', layout: 'list', tab: 'all', filters: {} } }, 201);
+  const items = [['issue', 'PLT-7'], ['team', 'platform'], ['project', 'reliability'], ['cycle', 'platform-7'], ['view', view.id]];
+  for (const [kind, id] of items) await star(member, kind, id);
+  await star(member, 'issue', 'plt-7');
+  assert.deepEqual((await member.request('/api/workspace')).favorites, items.map(([kind, resource_id]) => ({ kind, resource_id })));
+  assert.deepEqual((await owner.request('/api/workspace')).favorites, []);
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.deepEqual((await member.request('/api/workspace')).favorites, [{ kind: 'view', resource_id: view.id }]);
+  await star(member, 'issue', 'PLT-7', true, 404);
+  const moved = await owner.request('/api/issues/PLT-7/move', 'PATCH', { team_id: 'studio' });
+  assert.deepEqual((await member.request('/api/workspace')).favorites, [{ kind: 'issue', resource_id: moved.id }, { kind: 'view', resource_id: view.id }]);
+  await member.request(`/api/views/${view.id}`, 'DELETE', {});
+  await star(member, 'issue', moved.id, false);
+  await star(member, 'issue', moved.id, false);
+  assert.deepEqual((await member.request('/api/workspace')).favorites, []);
+});
