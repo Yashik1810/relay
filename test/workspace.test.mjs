@@ -598,3 +598,56 @@ test('team estimates enforce scales, retain existing values, and carry compatibl
   const updated = await member.request('/api/workspace');
   assert.ok(updated.activity.some(entry => entry.issue_id === issue.id && entry.body === 'cleared the estimate after a team move'));
 });
+
+test('issue templates apply scoped defaults and retain provenance without leaking private templates', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delivery Studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+
+  const settings = '/api/settings/templates';
+  const standard = { name: 'Bug report', title: 'Report a problem', description: 'Steps to reproduce', priority: 2, label_ids: ['bug'] };
+  await member.request(settings, 'POST', standard, 403);
+  await owner.request(settings, 'POST', { ...standard, status_id: 'studio-todo' }, 400);
+  const workspaceTemplate = await owner.request(settings, 'POST', standard, 201);
+  const teamTemplate = await owner.request(settings, 'POST', { ...standard, name: 'Review request', team_id: 'studio', status_id: 'studio-todo', project_id: 'onboarding' }, 201);
+  const defaultPath = '/api/settings/teams/studio/template-defaults';
+  await owner.request(defaultPath, 'PATCH', { member: teamTemplate.id, intake: workspaceTemplate.id });
+  const defaults = (await member.request('/api/workspace')).issueTemplateDefaults;
+  assert.deepEqual(defaults.map(row => [row.audience, row.template_id]).sort(), [['intake', workspaceTemplate.id], ['member', teamTemplate.id]]);
+  await owner.request('/api/settings/teams/platform/template-defaults', 'PATCH', { member: teamTemplate.id }, 404);
+  await member.request('/api/issues', 'POST', { team_id: 'platform', template_id: teamTemplate.id }, 404);
+
+  const manual = await owner.request('/api/issues', 'POST', { team_id: 'studio', title: 'Manual issue' }, 201);
+  assert.equal(manual.template_id, null);
+  assert.equal(manual.status_id, 'studio-backlog');
+  const issue = await owner.request('/api/issues', 'POST', { team_id: 'studio', template_id: teamTemplate.id, title: 'Review signup', priority: 0 }, 201);
+  assert.equal(issue.title, 'Review signup');
+  assert.equal(issue.description, standard.description);
+  assert.equal(issue.priority, 0);
+  assert.equal(issue.project_id, 'onboarding');
+  assert.equal(issue.status_id, 'studio-todo');
+  assert.equal(issue.template_id, teamTemplate.id);
+  assert.ok((await owner.request('/api/workspace')).issueLabels.some(link => link.issue_id === issue.id && link.label_id === 'bug'));
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: true, require_priority: false });
+  const intake = await member.request('/api/issues', 'POST', { team_id: 'studio', template_id: teamTemplate.id }, 201);
+  assert.equal(intake.status_id, 'studio-triage');
+
+  await owner.request(`${settings}/${teamTemplate.id}`, 'PATCH', { archived: true });
+  const archived = await owner.request('/api/workspace');
+  assert.ok(archived.issueTemplates.find(item => item.id === teamTemplate.id).archived_at);
+  assert.equal(archived.issues.find(item => item.id === issue.id).template_id, teamTemplate.id);
+  assert.ok(!archived.issueTemplateDefaults.some(item => item.template_id === teamTemplate.id));
+  await owner.request('/api/issues', 'POST', { team_id: 'studio', template_id: teamTemplate.id }, 404);
+  await owner.request(`${settings}/${teamTemplate.id}`, 'PATCH', { archived: false });
+
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  const moved = await owner.request(`/api/issues/${issue.id}/move`, 'PATCH', { team_id: 'platform' });
+  assert.equal(moved.template_id, teamTemplate.id);
+  const visible = await member.request('/api/workspace');
+  assert.ok(!visible.issueTemplates.some(item => item.id === teamTemplate.id));
+  assert.equal(visible.issues.find(item => item.id === issue.id).template_id, null);
+  assert.equal((await member.request(`/api/issues/${issue.id}`, 'PATCH', { priority: 3 })).template_id, null);
+});

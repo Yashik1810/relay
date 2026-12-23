@@ -11,6 +11,7 @@ import { assert, date, string } from './validation.mjs';
 import { defaultIssueStatus, removeWorkflowStatus, reorderWorkflowStatus, saveWorkflowStatus, setWorkflowDefault } from './workflow.mjs';
 import { moveTeamLabels, saveLabel, validateIssueLabels } from './labels.mjs';
 import { configureEstimates, estimateSettings, supportsEstimate } from './estimates.mjs';
+import { issueTemplateInput, saveIssueTemplate, setIssueTemplateDefaults } from './templates.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -142,13 +143,14 @@ function issueValues(actor, input, current) {
 
 function createIssue(actor, input) {
   return transaction(() => {
-    const { team, fields } = issueValues(actor, input);
-    const labels = validateIssueLabels(input.label_ids ?? [], team.id);
+    const draft = issueTemplateInput(actor, input);
+    const { team, fields } = issueValues(actor, draft);
+    const labels = validateIssueLabels(draft.label_ids ?? [], team.id);
     const { sequence } = one('UPDATE teams SET sequence = sequence + 1 WHERE id = ? RETURNING sequence', team.id);
     const id = randomUUID();
     const timestamp = now();
-    run(`INSERT INTO issues(id, identifier, team_id, ${issueFields.join(', ')}, creator_id, created_at, updated_at)
-      VALUES (${Array(6 + issueFields.length).fill('?').join(', ')})`, id, `${team.code}-${sequence}`, team.id, ...fields, actor.id, timestamp, timestamp);
+    run(`INSERT INTO issues(id, identifier, team_id, ${issueFields.join(', ')}, creator_id, created_at, updated_at, template_id)
+      VALUES (${Array(7 + issueFields.length).fill('?').join(', ')})`, id, `${team.code}-${sequence}`, team.id, ...fields, actor.id, timestamp, timestamp, draft.template_id ?? null);
     writeLabels(id, labels);
     recordActivity(id, actor.id, 'created this issue');
     const issue = findIssue(actor, id);
@@ -349,7 +351,7 @@ function saveView(actor, input, id = randomUUID()) {
   const { scope, layout, tab, filters } = input.config ?? {};
   assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created', 'subscribed'].includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'sort', 'group'];
+  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'sort', 'group'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
   assert(!filters.group || ['status', 'assignee', 'priority', 'team', 'none'].includes(filters.group), 'Choose a valid grouping.');
   assert(!filters.dependency || ['blocked', 'blocking'].includes(filters.dependency), 'Choose a valid dependency filter.');
@@ -491,6 +493,8 @@ const server = createServer(async (req, res) => {
       const estimates = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/estimates$/i);
       const status = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/statuses(?:\/([a-z0-9-]+))?$/i);
       const label = path.match(/^\/api\/settings\/labels(?:\/([a-z0-9-]+))?$/i);
+      const template = path.match(/^\/api\/settings\/templates(?:\/([a-z0-9-]+))?$/i);
+      const templateDefaults = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/template-defaults$/i);
       if (method === 'DELETE' && invitation) {
         revokeInvitation(invitation[1]);
         publish({ people: [actor.id] });
@@ -527,6 +531,17 @@ const server = createServer(async (req, res) => {
         if (result.teamId) publish({ teams: [result.teamId] });
         else publish({ people: all('SELECT person_id FROM workspace_members').map(row => row.person_id) });
         return json(res, label[1] ? 200 : 201, { id: result.id });
+      }
+      if (template && (method === 'POST' && !template[1] || method === 'PATCH' && template[1])) {
+        const result = saveIssueTemplate(actor, input, template[1]);
+        if (result.teamId) publish({ teams: [result.teamId] });
+        else publish({ people: all('SELECT person_id FROM workspace_members').map(row => row.person_id) });
+        return json(res, template[1] ? 200 : 201, { id: result.id });
+      }
+      if (method === 'PATCH' && templateDefaults) {
+        setIssueTemplateDefaults(actor, templateDefaults[1], input);
+        publish({ teams: [templateDefaults[1]] });
+        return json(res, 200, { updated: true });
       }
       if (status) {
         const [, teamId, id] = status;

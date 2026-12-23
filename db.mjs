@@ -312,3 +312,26 @@ transaction(() => {
     estimate_include_unestimated INTEGER NOT NULL CHECK(estimate_include_unestimated IN (0, 1))
   )`);
 });
+
+transaction(() => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS issue_templates (
+      id TEXT PRIMARY KEY,
+      team_id TEXT REFERENCES teams(id),
+      name TEXT NOT NULL,
+      config TEXT NOT NULL CHECK(json_valid(config)),
+      archived_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS issue_templates_active_name
+      ON issue_templates(COALESCE(team_id, ''), name COLLATE NOCASE) WHERE archived_at IS NULL;
+    CREATE TABLE IF NOT EXISTS issue_template_defaults (
+      team_id TEXT NOT NULL REFERENCES teams(id),
+      audience TEXT NOT NULL CHECK(audience IN ('member', 'intake')),
+      template_id TEXT NOT NULL REFERENCES issue_templates(id),
+      PRIMARY KEY(team_id, audience)
+    );
+  `);
+  if (!all('PRAGMA table_info(issues)').some(column => column.name === 'template_id')) {
+    db.exec('ALTER TABLE issues ADD COLUMN template_id TEXT REFERENCES issue_templates(id)');
+  }
+});
