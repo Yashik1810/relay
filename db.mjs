@@ -64,7 +64,7 @@ export const all = (sql, ...args) => db.prepare(sql).all(...args);
 export const one = (sql, ...args) => db.prepare(sql).get(...args);
 export const run = (sql, ...args) => db.prepare(sql).run(...args);
 export const now = () => new Date().toISOString();
-export const viewer = 'mira';
+export const legacyOwner = 'mira';
 
 export function transaction(callback) {
   db.exec('BEGIN IMMEDIATE');
@@ -90,7 +90,7 @@ transaction(() => {
   ]) run('INSERT INTO people VALUES (?, ?, ?, ?)', ...person);
 
   for (const team of [['studio', 'Product Studio', 'PRD', 'green', 18], ['platform', 'Platform', 'PLT', 'gold', 7]]) {
-    run('INSERT INTO teams VALUES (?, ?, ?, ?, ?)', ...team);
+    run('INSERT INTO teams(id, name, code, color, sequence) VALUES (?, ?, ?, ?, ?)', ...team);
     const workflow = [
       ['backlog', 'Backlog', 'backlog'], ['todo', 'Todo', 'unstarted'],
       ['progress', 'In progress', 'started'],
@@ -139,29 +139,55 @@ transaction(() => {
   for (const [identifier, team, title, status, priority, assignee, project, cycle, label, description, due = null] of issues) {
     const date = `${day(-6)}T09:00:00.000Z`;
     run(`INSERT INTO issues VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-      identifier, identifier, team, title, description, `${team}-${status}`, priority, assignee, project, cycle, null, due, viewer, date, date);
+      identifier, identifier, team, title, description, `${team}-${status}`, priority, assignee, project, cycle, null, due, legacyOwner, date, date);
     run('INSERT INTO issue_labels VALUES (?, ?)', identifier, label);
-    run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)', identifier, viewer, 'event', 'created this issue', date);
+    run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)', identifier, legacyOwner, 'event', 'created this issue', date);
   }
   run('UPDATE issues SET parent_id = ? WHERE id = ?', 'PRD-18', 'PRD-11');
   run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)',
     'PRD-18', 'imani', 'comment', 'The checklist should stay accessible after dismissal so teams can return to it later.', `${day(-2)}T11:00:00.000Z`);
-  run('INSERT INTO views VALUES (?, ?, ?)', 'high-priority', 'High priority', JSON.stringify({ scope: 'issues', tab: 'all', layout: 'list', filters: { priority: 'high' } }));
+  run('INSERT INTO views(id, name, config) VALUES (?, ?, ?)', 'high-priority', 'High priority', JSON.stringify({ scope: 'issues', tab: 'all', layout: 'list', filters: { priority: 'high' } }));
 });
 
-export function snapshot() {
-  return {
-    viewer,
-    people: all('SELECT * FROM people ORDER BY name'),
-    teams: all('SELECT id, name, code, color FROM teams ORDER BY rowid'),
-    statuses: all('SELECT * FROM statuses ORDER BY position, rowid'),
-    projects: all('SELECT * FROM projects ORDER BY rowid'),
-    projectTeams: all('SELECT * FROM project_teams'),
-    cycles: all('SELECT * FROM cycles ORDER BY start_date DESC, rowid'),
-    labels: all('SELECT * FROM labels ORDER BY name'),
-    issues: all('SELECT * FROM issues ORDER BY rowid DESC'),
-    issueLabels: all('SELECT * FROM issue_labels'),
-    activity: all('SELECT * FROM activity ORDER BY id'),
-    views: all('SELECT * FROM views ORDER BY rowid').map(view => ({ ...view, config: JSON.parse(view.config) })),
-  };
-}
+transaction(() => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspace (
+      id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO workspace (id, name) VALUES (1, 'Fieldwork Studio');
+    CREATE TABLE IF NOT EXISTS accounts (
+      person_id TEXT PRIMARY KEY REFERENCES people(id), email TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL, password_hash TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workspace_members (
+      workspace_id INTEGER NOT NULL REFERENCES workspace(id), person_id TEXT PRIMARY KEY REFERENCES accounts(person_id),
+      role TEXT NOT NULL CHECK(role IN ('owner', 'member', 'guest'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS workspace_owner ON workspace_members(workspace_id) WHERE role = 'owner';
+    CREATE TABLE IF NOT EXISTS team_members (
+      team_id TEXT NOT NULL REFERENCES teams(id), person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      PRIMARY KEY(team_id, person_id)
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES accounts(person_id),
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at);
+    CREATE TABLE IF NOT EXISTS invitations (
+      id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, workspace_id INTEGER NOT NULL REFERENCES workspace(id),
+      email TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('member', 'guest')),
+      expires_at INTEGER NOT NULL, accepted_at INTEGER, revoked_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS invitation_teams (
+      invitation_id TEXT NOT NULL REFERENCES invitations(id), team_id TEXT NOT NULL REFERENCES teams(id),
+      PRIMARY KEY(invitation_id, team_id)
+    );
+  `);
+  if (!all('PRAGMA table_info(teams)').some(column => column.name === 'visibility')) {
+    db.exec("ALTER TABLE teams ADD COLUMN visibility TEXT NOT NULL DEFAULT 'workspace' CHECK(visibility IN ('workspace', 'private'))");
+  }
+  if (!all('PRAGMA table_info(views)').some(column => column.name === 'owner_id')) {
+    db.exec('ALTER TABLE views ADD COLUMN owner_id TEXT REFERENCES people(id)');
+    run('UPDATE views SET owner_id = ?', legacyOwner);
+  }
+});

@@ -1,25 +1,19 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { all, one, run, now, viewer, snapshot, transaction } from './db.mjs';
+import { all, one, run, now, transaction } from './db.mjs';
+import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
+import { canAssign, canEditProject, canSeeTeam, canSeeViewScope, nextIssueTimestamp, projectTeamIds, recordActivity, snapshot, updateTeamAccess, workspaceSettings } from './workspace.mjs';
+import { assert, string } from './validation.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/accounts.js': ['accounts.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 const issueFields = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'cycle_id', 'parent_id', 'due_date'];
 const fieldNames = ['title', 'description', 'status', 'priority', 'assignee', 'project', 'cycle', 'parent issue', 'due date'];
-
-function assert(condition, message, status = 400) {
-  if (!condition) throw Object.assign(new Error(message), { status });
-}
-
-function string(value, limit, field, required = true) {
-  assert(typeof value === 'string' && value.trim().length <= limit, `${field} must be at most ${limit} characters.`);
-  assert(!required || value.trim(), `${field} is required.`);
-  return value.trim();
-}
 
 function date(value, field) {
   if (value === null || value === '') return null;
@@ -28,18 +22,14 @@ function date(value, field) {
   return value;
 }
 
-function event(issueId, body, kind = 'event') {
-  run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)', issueId, viewer, kind, body, now());
-}
-
-function findIssue(id) {
+function findIssue(actor, id) {
   const issue = one('SELECT * FROM issues WHERE id = ? OR identifier = ?', id, id);
-  assert(issue, 'Issue not found.', 404);
+  assert(issue && canSeeTeam(actor, issue.team_id), 'Issue not found.', 404);
   return issue;
 }
 
-function activeIssue(id) {
-  const issue = findIssue(id);
+function activeIssue(actor, id) {
+  const issue = findIssue(actor, id);
   assert(!issue.archived_at, 'Restore the issue before making changes.', 409);
   return issue;
 }
@@ -54,9 +44,9 @@ function writeLabels(issueId, labels) {
   for (const label of labels) run('INSERT INTO issue_labels VALUES (?, ?)', issueId, label);
 }
 
-function issueValues(input, current) {
+function issueValues(actor, input, current) {
   const team = one('SELECT * FROM teams WHERE id = ?', current?.team_id || String(input.team_id ?? ''));
-  assert(team, 'Choose a team.');
+  assert(team && canSeeTeam(actor, team.id), 'Choose an accessible team.');
   const chosen = field => Object.hasOwn(input, field) ? input[field] : current?.[field];
   const title = string(chosen('title'), 200, 'Title');
   const description = string(chosen('description') ?? '', 20_000, 'Description', false);
@@ -70,7 +60,7 @@ function issueValues(input, current) {
   const due = date(chosen('due_date') ?? null, 'Due date');
   assert(one('SELECT id FROM statuses WHERE id = ? AND team_id = ?', status, team.id), 'Choose a status from this team.');
   assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid priority.');
-  assert(!assignee || typeof assignee === 'string' && one('SELECT id FROM people WHERE id = ?', assignee), 'Choose an assignee from this workspace.');
+  assert(!assignee || assignee === current?.assignee_id || typeof assignee === 'string' && canAssign(actor, team, assignee), 'Choose an assignee with access to this team.');
   assert(!project || typeof project === 'string' && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', project, team.id), 'Choose a project that includes this team.');
   assert(!cycle || typeof cycle === 'string' && one('SELECT id FROM cycles WHERE id = ? AND team_id = ?', cycle, team.id), 'Choose a cycle from this team.');
   if (parent && parent !== current?.parent_id) {
@@ -84,103 +74,109 @@ function issueValues(input, current) {
   return { team, fields: [title, description, status, priority, assignee, project, cycle, parent, due] };
 }
 
-function createIssue(input) {
+function createIssue(actor, input) {
   return transaction(() => {
-    const { team, fields } = issueValues(input);
+    const { team, fields } = issueValues(actor, input);
     const labels = validateLabels(input.label_ids ?? []);
     const { sequence } = one('UPDATE teams SET sequence = sequence + 1 WHERE id = ? RETURNING sequence', team.id);
     const id = randomUUID();
     const timestamp = now();
     run(`INSERT INTO issues(id, identifier, team_id, ${issueFields.join(', ')}, creator_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, `${team.code}-${sequence}`, team.id, ...fields, viewer, timestamp, timestamp);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, `${team.code}-${sequence}`, team.id, ...fields, actor.id, timestamp, timestamp);
     writeLabels(id, labels);
-    event(id, 'created this issue');
-    return findIssue(id);
+    recordActivity(id, actor.id, 'created this issue');
+    return findIssue(actor, id);
   });
 }
 
-function editIssue(id, input) {
-  return transaction(() => applyIssueEdit(activeIssue(id), input));
+function editIssue(actor, id, input) {
+  return transaction(() => {
+    const issue = activeIssue(actor, id);
+    assert(!Object.hasOwn(input, 'if_updated_at') || input.if_updated_at === issue.updated_at,
+      'This issue changed while you were editing. Copy your changes, then reopen the issue to review the latest version.', 409);
+    return applyIssueEdit(actor, issue, input);
+  });
 }
 
-function applyIssueEdit(issue, input) {
+function applyIssueEdit(actor, issue, input) {
   assert(!Object.hasOwn(input, 'team_id') || input.team_id === issue.team_id, 'Issue team changes are not supported.');
-  const { fields } = issueValues(input, issue);
+  const { fields } = issueValues(actor, input, issue);
   const changed = issueFields.filter((field, index) => issue[field] !== fields[index]);
   const labels = Object.hasOwn(input, 'label_ids') ? validateLabels(input.label_ids) : null;
   const previousLabels = all('SELECT label_id FROM issue_labels WHERE issue_id = ? ORDER BY label_id', issue.id).map(row => row.label_id);
   const labelsChanged = labels && JSON.stringify(previousLabels) !== JSON.stringify(labels);
   if (!changed.length && !labelsChanged) return issue;
-  run(`UPDATE issues SET ${issueFields.map(field => `${field} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...fields, now(), issue.id);
+  run(`UPDATE issues SET ${issueFields.map(field => `${field} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...fields, nextIssueTimestamp(issue), issue.id);
   if (labelsChanged) writeLabels(issue.id, labels);
   if (changed.includes('status_id')) {
     const next = one('SELECT name FROM statuses WHERE id = ?', fields[2]);
-    event(issue.id, `moved this issue to ${next.name}`);
+    recordActivity(issue.id, actor.id, `moved this issue to ${next.name}`);
   }
   const properties = changed.filter(field => field !== 'status_id').map(field => fieldNames[issueFields.indexOf(field)]);
   if (labelsChanged) properties.push('labels');
-  if (properties.length) event(issue.id, `updated ${new Intl.ListFormat('en').format(properties)}`);
-  return findIssue(issue.id);
+  if (properties.length) recordActivity(issue.id, actor.id, `updated ${new Intl.ListFormat('en').format(properties)}`);
+  return findIssue(actor, issue.id);
 }
 
-function archiveIssue(id, input) {
+function archiveIssue(actor, id, input) {
   assert(typeof input.archived === 'boolean', 'Specify whether to archive or restore the issue.');
-  return transaction(() => setArchived(findIssue(id), input.archived));
+  return transaction(() => setArchived(actor, findIssue(actor, id), input.archived));
 }
 
-function setArchived(issue, archived) {
+function setArchived(actor, issue, archived) {
   if (Boolean(issue.archived_at) === archived) return issue;
-  run('UPDATE issues SET archived_at = ?, updated_at = ? WHERE id = ?', archived ? now() : null, now(), issue.id);
-  event(issue.id, archived ? 'archived this issue' : 'restored this issue');
-  return findIssue(issue.id);
+  run('UPDATE issues SET archived_at = ?, updated_at = ? WHERE id = ?', archived ? now() : null, nextIssueTimestamp(issue), issue.id);
+  recordActivity(issue.id, actor.id, archived ? 'archived this issue' : 'restored this issue');
+  return findIssue(actor, issue.id);
 }
 
-function updateIssues({ ids, property, value }) {
+function updateIssues(actor, { ids, property, value }) {
   assert(Array.isArray(ids) && ids.length > 0 && ids.length <= 500 && ids.every(id => typeof id === 'string'), 'Select up to 500 issues.');
   assert(['status', 'priority', 'assignee_id', 'archived'].includes(property), 'Choose a supported issue property.');
   return transaction(() => {
-    const resolved = ids.map(property === 'archived' ? findIssue : activeIssue);
+    const resolved = ids.map(id => (property === 'archived' ? findIssue : activeIssue)(actor, id));
     const issues = [...new Map(resolved.map(issue => [issue.id, issue])).values()];
     if (property === 'archived') assert(typeof value === 'boolean', 'Choose to archive or restore the selection.');
     for (const issue of issues) {
       if (property === 'archived') {
-        setArchived(issue, value);
+        setArchived(actor, issue, value);
       } else if (property === 'status') {
         const status = typeof value === 'string' && one('SELECT id FROM statuses WHERE team_id = ? AND name = ?', issue.team_id, value);
         assert(status, `${issue.identifier} does not have that status.`);
-        applyIssueEdit(issue, { status_id: status.id });
+        applyIssueEdit(actor, issue, { status_id: status.id });
       } else {
-        applyIssueEdit(issue, { [property]: value });
+        applyIssueEdit(actor, issue, { [property]: value });
       }
     }
-    return { count: issues.length };
+    return { count: issues.length, teamIds: [...new Set(issues.map(issue => issue.team_id))] };
   });
 }
 
-function comment(id, input) {
+function comment(actor, id, input) {
   const body = string(input.body, 5_000, 'Comment');
   return transaction(() => {
-    const issue = activeIssue(id);
-    event(issue.id, body, 'comment');
-    run('UPDATE issues SET updated_at = ? WHERE id = ?', now(), issue.id);
-    return findIssue(issue.id);
+    const issue = activeIssue(actor, id);
+    recordActivity(issue.id, actor.id, body, 'comment');
+    run('UPDATE issues SET updated_at = ? WHERE id = ?', nextIssueTimestamp(issue), issue.id);
+    return findIssue(actor, issue.id);
   });
 }
 
-function saveProject(input, id) {
+function saveProject(actor, input, id) {
+  assert(actor.role !== 'guest', 'Project administration is available to members.', 403);
   const name = string(input.name, 100, 'Name');
   const description = string(input.description ?? '', 5_000, 'Description', false);
   const teamIds = input.team_ids;
   const lead = input.lead_id || null;
   const status = input.status || 'Planned';
   const target = date(input.target_date ?? null, 'Target date');
-  assert(Array.isArray(teamIds) && teamIds.length && teamIds.every(id => typeof id === 'string' && one('SELECT id FROM teams WHERE id = ?', id)), 'Choose at least one team.');
-  assert(!lead || typeof lead === 'string' && one('SELECT id FROM people WHERE id = ?', lead), 'Choose a valid lead.');
+  assert(Array.isArray(teamIds) && teamIds.length && teamIds.every(id => typeof id === 'string' && canSeeTeam(actor, id)), 'Choose at least one accessible team.');
+  assert(!lead || typeof lead === 'string' && teamIds.some(id => canAssign(actor, one('SELECT id, visibility FROM teams WHERE id = ?', id), lead)), 'Choose a lead who can access a project team.');
   assert(['Planned', 'In progress', 'Done'].includes(status), 'Choose a valid project status.');
   return transaction(() => {
     const projectId = id || randomUUID();
     if (id) {
-      assert(one('SELECT id FROM projects WHERE id = ?', id), 'Project not found.', 404);
+      assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
       for (const { team_id: team } of all('SELECT team_id FROM project_teams WHERE project_id = ?', id)) {
         if (teamIds.includes(team)) continue;
         const linked = one('SELECT identifier FROM issues WHERE project_id = ? AND team_id = ? LIMIT 1', id, team);
@@ -196,17 +192,18 @@ function saveProject(input, id) {
   });
 }
 
-function saveCycle(input, id) {
+function saveCycle(actor, input, id) {
+  assert(actor.role !== 'guest', 'Cycle administration is available to members.', 403);
   const name = string(input.name, 100, 'Name');
   const team = String(input.team_id ?? '');
   const start = date(input.start_date ?? null, 'Start date');
   const end = date(input.end_date ?? null, 'End date');
-  assert(one('SELECT id FROM teams WHERE id = ?', team), 'Choose a team.');
+  assert(canSeeTeam(actor, team), 'Choose an accessible team.');
   assert(start && end && start <= end, 'Choose a valid date range.');
   return transaction(() => {
     if (id) {
       const cycle = one('SELECT team_id FROM cycles WHERE id = ?', id);
-      assert(cycle, 'Cycle not found.', 404);
+      assert(cycle && canSeeTeam(actor, cycle.team_id), 'Cycle not found.', 404);
       assert(cycle.team_id === team, 'Choose the existing team for this cycle.');
     }
     const cycleId = id || randomUUID();
@@ -217,23 +214,16 @@ function saveCycle(input, id) {
   });
 }
 
-function saveView(input, id = randomUUID()) {
+function saveView(actor, input, id = randomUUID()) {
   const name = string(input.name, 60, 'Name');
   const { scope, layout, tab, filters } = input.config ?? {};
-  const context = String(scope ?? '').split('/');
-  const [kind, reference] = context;
-  const validContext = context.length === 1 && ['issues', 'mine', 'archive'].includes(kind)
-    || context.length === 2 && typeof reference === 'string' && (
-      kind === 'team' && one('SELECT id FROM teams WHERE id = ?', reference)
-      || kind === 'projects' && one('SELECT id FROM projects WHERE id = ?', reference)
-      || kind === 'cycles' && one('SELECT id FROM cycles WHERE id = ?', reference)
-    );
-  assert(validContext && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created'].includes(tab), 'Invalid view settings.');
+  assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created'].includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
   const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'cycle', 'due', 'sort', 'group'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
   assert(!filters.group || ['status', 'assignee', 'priority', 'team', 'none'].includes(filters.group), 'Choose a valid grouping.');
-  run('INSERT INTO views VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, config = excluded.config', id, name, JSON.stringify({ scope, layout, tab, filters }));
+  run(`INSERT INTO views(id, name, config, owner_id) VALUES (?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET name = excluded.name, config = excluded.config WHERE views.owner_id = excluded.owner_id`, id, name, JSON.stringify({ scope, layout, tab, filters }), actor.id);
   return { id };
 }
 
@@ -258,9 +248,40 @@ function json(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+const listeners = new Set();
+
+function publish({ teams = [], people = [] }) {
+  for (const listener of listeners) {
+    const actor = sessionActor(listener.req);
+    if (!actor) {
+      listener.res.end('event: signed-out\ndata: {}\n\n');
+    } else if (people.includes(actor.id) || teams.some(team => canSeeTeam(actor, team))) {
+      listener.res.write('event: workspace\ndata: {}\n\n');
+    }
+  }
+}
+
+function stream(req, res) {
+  assert(!req.headers.origin || req.headers.origin === `http://${req.headers.host}`, 'Origin is not allowed.', 403);
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+  res.write('event: ready\ndata: {}\n\n');
+  const listener = { req, res };
+  listeners.add(listener);
+  const heartbeat = setInterval(() => {
+    if (!sessionActor(req)) res.end('event: signed-out\ndata: {}\n\n');
+    else res.write(': heartbeat\n\n');
+  }, 15_000);
+  heartbeat.unref();
+  res.once('close', () => {
+    listeners.delete(listener);
+    clearInterval(heartbeat);
+  });
+}
+
 const server = createServer(async (req, res) => {
   res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   try {
     const host = req.headers.host || '';
     assert(/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host), 'Use localhost to access this workspace.', 403);
@@ -272,29 +293,110 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
       return res.end(method === 'HEAD' ? undefined : await readFile(new URL(`./public/${file}`, import.meta.url)));
     }
-    if (method === 'GET' && path === '/api/workspace') return json(res, 200, snapshot());
+    if (method === 'GET' && path === '/api/session') {
+      const actor = sessionActor(req);
+      return json(res, 200, actor ? { signedIn: true } : { signedIn: false, needsSetup: needsSetup(), workspace: workspace().name });
+    }
+    const input = ['POST', 'PATCH', 'DELETE'].includes(method) ? await jsonBody(req) : null;
+    if (method === 'POST' && ['/api/setup', '/api/sign-in', '/api/invitations/accept'].includes(path)) {
+      allowAuthentication(req.socket.remoteAddress);
+      const authorize = path === '/api/setup' ? setupOwner : path === '/api/sign-in' ? signIn : acceptInvitation;
+      const person = await authorize(input);
+      startSession(req, res, person);
+      if (path === '/api/invitations/accept') {
+        const owner = one("SELECT person_id FROM workspace_members WHERE role = 'owner'");
+        publish({ people: [owner.person_id] });
+      }
+      return json(res, 200, { signedIn: true });
+    }
+    if (method === 'POST' && path === '/api/sign-out') {
+      endSession(req, res);
+      publish({});
+      return json(res, 200, { signedIn: false });
+    }
+    const actor = sessionActor(req);
+    assert(actor, 'Sign in to access this workspace.', 401);
+    if (method === 'GET' && path === '/api/workspace') return json(res, 200, snapshot(actor));
+    if (method === 'GET' && path === '/api/events') return stream(req, res);
+    if (path.startsWith('/api/settings')) {
+      assert(actor.role === 'owner', 'Workspace settings are available to the owner.', 403);
+      if (method === 'GET' && path === '/api/settings') return json(res, 200, workspaceSettings());
+      if (method === 'POST' && path === '/api/settings/invitations') {
+        const invite = createInvitation(input);
+        publish({ people: [actor.id] });
+        return json(res, 201, invite);
+      }
+      const invitation = path.match(/^\/api\/settings\/invitations\/([a-z0-9-]+)$/i);
+      const team = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)$/i);
+      if (method === 'DELETE' && invitation) {
+        revokeInvitation(invitation[1]);
+        publish({ people: [actor.id] });
+        return json(res, 200, { revoked: true });
+      }
+      if (method === 'PATCH' && team) {
+        const people = updateTeamAccess(actor, team[1], input);
+        publish({ people });
+        return json(res, 200, { updated: true });
+      }
+    }
     const issueRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)(?:\/(activity|archive))?$/i);
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
-    if (method === 'POST' && path === '/api/issues') return json(res, 201, createIssue(await jsonBody(req)));
-    if (method === 'PATCH' && path === '/api/issues/bulk') return json(res, 200, updateIssues(await jsonBody(req)));
-    if (method === 'PATCH' && issueRoute && !issueRoute[2]) return json(res, 200, editIssue(issueRoute[1], await jsonBody(req)));
-    if (method === 'PATCH' && issueRoute?.[2] === 'archive') return json(res, 200, archiveIssue(issueRoute[1], await jsonBody(req)));
-    if (method === 'POST' && issueRoute?.[2] === 'activity') return json(res, 201, comment(issueRoute[1], await jsonBody(req)));
-    if (method === 'POST' && path === '/api/projects') return json(res, 201, saveProject(await jsonBody(req)));
-    if (method === 'POST' && path === '/api/cycles') return json(res, 201, saveCycle(await jsonBody(req)));
-    if (method === 'PATCH' && planningRoute) {
-      const save = planningRoute[1] === 'projects' ? saveProject : saveCycle;
-      return json(res, 200, save(await jsonBody(req), planningRoute[2]));
+    if (method === 'PATCH' && path === '/api/issues/bulk') {
+      const { count, teamIds } = updateIssues(actor, input);
+      publish({ teams: teamIds });
+      return json(res, 200, { count });
     }
-    if (method === 'POST' && path === '/api/views') return json(res, 201, saveView(await jsonBody(req)));
+    if (method === 'POST' && path === '/api/issues') {
+      const issue = createIssue(actor, input);
+      publish({ teams: [issue.team_id] });
+      return json(res, 201, issue);
+    }
+    if (method === 'PATCH' && issueRoute && issueRoute[2] !== 'activity') {
+      const edit = issueRoute[2] === 'archive' ? archiveIssue : editIssue;
+      const issue = edit(actor, issueRoute[1], input);
+      publish({ teams: [issue.team_id] });
+      return json(res, 200, issue);
+    }
+    if (method === 'POST' && issueRoute?.[2] === 'activity') {
+      const issue = comment(actor, issueRoute[1], input);
+      publish({ teams: [issue.team_id] });
+      return json(res, 201, issue);
+    }
+    if (method === 'POST' && path === '/api/projects') {
+      const project = saveProject(actor, input);
+      publish({ teams: input.team_ids });
+      return json(res, 201, project);
+    }
+    if (method === 'POST' && path === '/api/cycles') {
+      const cycle = saveCycle(actor, input);
+      publish({ teams: [input.team_id] });
+      return json(res, 201, cycle);
+    }
+    if (method === 'PATCH' && planningRoute) {
+      const [, kind, id] = planningRoute;
+      const project = kind === 'projects';
+      const previous = project ? projectTeamIds(id) : [];
+      const save = project ? saveProject : saveCycle;
+      const result = save(actor, input, id);
+      publish({ teams: project ? [...new Set([...previous, ...input.team_ids])] : [input.team_id] });
+      return json(res, 200, result);
+    }
+    if (method === 'POST' && path === '/api/views') {
+      const view = saveView(actor, input);
+      publish({ people: [actor.id] });
+      return json(res, 201, view);
+    }
     if (method === 'PATCH' && viewRoute) {
-      assert(one('SELECT id FROM views WHERE id = ?', viewRoute[1]), 'View not found.', 404);
-      return json(res, 200, saveView(await jsonBody(req), viewRoute[1]));
+      assert(one('SELECT id FROM views WHERE id = ? AND owner_id = ?', viewRoute[1], actor.id), 'View not found.', 404);
+      const view = saveView(actor, input, viewRoute[1]);
+      publish({ people: [actor.id] });
+      return json(res, 200, view);
     }
     if (method === 'DELETE' && viewRoute) {
-      await jsonBody(req);
-      return json(res, 200, { removed: Boolean(run('DELETE FROM views WHERE id = ?', viewRoute[1]).changes) });
+      const removed = Boolean(run('DELETE FROM views WHERE id = ? AND owner_id = ?', viewRoute[1], actor.id).changes);
+      if (removed) publish({ people: [actor.id] });
+      return json(res, 200, { removed });
     }
     json(res, 404, { error: 'Not found.' });
   } catch (error) {

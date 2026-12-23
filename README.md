@@ -10,15 +10,27 @@ Use Node.js 24 or later. Relay uses the built-in HTTP server and SQLite, so it s
 npm start
 ```
 
-Open `http://127.0.0.1:4173`. The first launch seeds `data/relay.sqlite` and subsequent launches reuse it. Set `PORT` to change the port or `RELAY_DB` to use a different database. `RELAY_DB=:memory:` starts with fresh sample data on each launch.
+Open `http://127.0.0.1:4173` and create the workspace owner account. The first launch seeds `data/relay.sqlite` and subsequent launches reuse it. An existing database upgrades in place and retains its issue identifiers, activity, views, and links. The owner account takes over the existing local profile.
+
+Set `PORT` to change the port or `RELAY_DB` to use a different database. `RELAY_DB=:memory:` starts with fresh sample data on each launch.
+
+## Work together locally
+
+1. Open **Workspace settings** as the owner and choose **Invite someone**. Copy the single-use link and open it in a separate browser profile to create a second account.
+2. Choose **Member** for access to workspace-visible teams or **Guest** for access limited to selected teams. Use **Manage access** to make a team private and select who can see it.
+3. In the owner’s browser, create an issue and assign it to the second account. It appears under **My issues** in that account’s browser. Status changes and comments appear for both accounts without a reload.
+
+This release hosts one workspace per SQLite database on the local machine. Invitation links use the current server address and can be copied for someone who can reach that instance. Descriptions and comments use plain text.
 
 ## Try the core workflow
 
 1. Open **Product Studio** and press **C** to create an issue. Choose a status, priority, and assignee.
-2. Open the issue to change its properties in place, add a sub-issue, or post a comment. The activity feed records each change. Use **Copy link** to return to the issue directly.
+2. Open the issue to edit its title, description, and properties in place, add a sub-issue, or post a comment. The activity feed records each change. Use **Copy link** to return to the issue directly.
 3. Select several issues to set their status, priority, or assignee together. Archive selected issues and restore them from **Archive**.
 4. Use **Filters** and **Display** to narrow, group, and sort work, then choose **Save view** to reuse that setup. Switch to **Board** and drag cards between status, assignee, or priority columns to update their properties.
 5. Press **/** or **⌘/Ctrl K** to search issues, projects, cycles, teams, and saved views. Use **J** and **K** to move through the issue list.
 6. Open **Projects** or **Cycles** to create or edit them and track progress on linked issues.
 
-Relay runs as a single-user local workspace. Sample people can be assigned issues. Descriptions and comments use plain text, and changes are saved to SQLite on the machine running Relay.
+## Verify
+
+Run `npm test` to check invitation redemption, activity attribution, live updates, and access rules with a temporary database.
