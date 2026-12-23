@@ -50,6 +50,14 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS issue_labels (
     issue_id TEXT REFERENCES issues(id), label_id TEXT REFERENCES labels(id), PRIMARY KEY(issue_id, label_id)
   );
+  CREATE TABLE IF NOT EXISTS issue_relations (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('blocks', 'related')),
+    CHECK(source_id <> target_id)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS issue_relations_pair ON issue_relations(min(source_id, target_id), max(source_id, target_id));
   CREATE TABLE IF NOT EXISTS activity (
     id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), actor_id TEXT NOT NULL REFERENCES people(id),
     kind TEXT NOT NULL CHECK(kind IN ('event', 'comment')), body TEXT NOT NULL, created_at TEXT NOT NULL
@@ -170,6 +178,12 @@ transaction(() => {
       team_id TEXT NOT NULL REFERENCES teams(id), person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
       PRIMARY KEY(team_id, person_id)
     );
+    CREATE TABLE IF NOT EXISTS favorites (
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      kind TEXT NOT NULL CHECK(kind IN ('issue', 'team', 'project', 'cycle', 'view')),
+      resource_id TEXT NOT NULL,
+      PRIMARY KEY(person_id, kind, resource_id)
+    );
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES accounts(person_id),
       expires_at INTEGER NOT NULL
@@ -250,6 +264,11 @@ transaction(() => {
       body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS project_updates_project ON project_updates(project_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS issue_aliases (
+      identifier TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id),
+      team_id TEXT NOT NULL REFERENCES teams(id)
+    );
+    CREATE INDEX IF NOT EXISTS issue_aliases_issue ON issue_aliases(issue_id);
     INSERT OR IGNORE INTO people VALUES ('cycle-rollover', 'Cycle automation', 'CA', 'blue');
   `);
   if (!all('PRAGMA table_info(issues)').some(column => column.name === 'milestone_id')) {

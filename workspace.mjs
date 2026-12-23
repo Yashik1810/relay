@@ -60,9 +60,11 @@ export function nextIssueTimestamp(issue) {
 }
 
 export function visibleIssue(actor, issue) {
-  if (!issue.duplicate_of_id) return issue;
-  const target = one('SELECT team_id FROM issues WHERE id = ?', issue.duplicate_of_id);
-  return target && canSeeTeam(actor, target.team_id) ? issue : { ...issue, duplicate_of_id: null };
+  const canSeeRelation = id => {
+    const target = id && one('SELECT team_id FROM issues WHERE id = ?', id);
+    return target && canSeeTeam(actor, target.team_id) ? id : null;
+  };
+  return { ...issue, duplicate_of_id: canSeeRelation(issue.duplicate_of_id), parent_id: canSeeRelation(issue.parent_id) };
 }
 
 export function snapshot(actor) {
@@ -72,7 +74,11 @@ export function snapshot(actor) {
   const byTeams = sql => all(sql.replaceAll(':teams', placeholders), ...ids);
   const rawIssues = byTeams('SELECT * FROM issues WHERE team_id IN (:teams) ORDER BY rowid DESC');
   const visibleIds = new Set(rawIssues.map(issue => issue.id));
-  const issues = rawIssues.map(issue => issue.duplicate_of_id && !visibleIds.has(issue.duplicate_of_id) ? { ...issue, duplicate_of_id: null } : issue);
+  const issues = rawIssues.map(issue => ({ ...issue,
+    duplicate_of_id: visibleIds.has(issue.duplicate_of_id) ? issue.duplicate_of_id : null,
+    parent_id: visibleIds.has(issue.parent_id) ? issue.parent_id : null,
+  }));
+  const issueAliases = byTeams('SELECT identifier, issue_id FROM issue_aliases WHERE team_id IN (:teams)').filter(alias => visibleIds.has(alias.issue_id));
   const inbox = all(`SELECT notice.issue_id, notice.actor_id, notice.kind, notice.updated_at, notice.read_at, notice.snoozed_until
     FROM inbox_notifications AS notice JOIN issues AS issue ON issue.id = notice.issue_id
     WHERE notice.person_id = ? AND issue.team_id IN (${placeholders}) ORDER BY notice.updated_at DESC, notice.issue_id`, actor.id, ...ids);
@@ -84,6 +90,16 @@ export function snapshot(actor) {
     SELECT 1 FROM project_teams WHERE project_id = projects.id AND team_id IN (:teams)
   ) ORDER BY projects.rowid`);
   const projects = allowedProjects.map(project => ({ ...project, can_edit: canEditProject(actor, project.id) }));
+  const cycles = byTeams('SELECT * FROM cycles WHERE team_id IN (:teams) ORDER BY start_date DESC, rowid');
+  const views = all('SELECT id, name, config FROM views WHERE owner_id = ? ORDER BY rowid', actor.id)
+    .map(view => ({ ...view, config: JSON.parse(view.config) }))
+    .filter(view => canSeeViewScope(actor, view.config.scope));
+  const visibleFavoriteIds = {
+    issue: visibleIds, team: new Set(ids), project: new Set(projects.map(project => project.id)),
+    cycle: new Set(cycles.map(cycle => cycle.id)), view: new Set(views.map(view => view.id)),
+  };
+  const favorites = all('SELECT kind, resource_id FROM favorites WHERE person_id = ? ORDER BY rowid', actor.id)
+    .filter(favorite => visibleFavoriteIds[favorite.kind].has(favorite.resource_id));
   const projectUpdates = byTeams(`SELECT update_entry.* FROM project_updates AS update_entry WHERE EXISTS (
     SELECT 1 FROM project_teams WHERE project_id = update_entry.project_id AND team_id IN (:teams)
   ) ORDER BY update_entry.created_at DESC, update_entry.rowid DESC`);
@@ -112,17 +128,20 @@ export function snapshot(actor) {
     projectUpdates,
     milestones: all('SELECT * FROM milestones ORDER BY target_date IS NULL, target_date, rowid').filter(milestone => projects.some(project => project.id === milestone.project_id)),
     projectTeams: byTeams('SELECT * FROM project_teams WHERE team_id IN (:teams)'),
-    cycles: byTeams('SELECT * FROM cycles WHERE team_id IN (:teams) ORDER BY start_date DESC, rowid'),
+    cycles,
     cycleRollovers: byTeams('SELECT rollover.* FROM cycle_rollovers AS rollover JOIN cycles ON cycles.id = rollover.cycle_id WHERE cycles.team_id IN (:teams)'),
     labels: all('SELECT * FROM labels ORDER BY name'),
     issues,
+    issueAliases,
+    issueRelations: byTeams(`SELECT relation.* FROM issue_relations AS relation
+      JOIN issues AS source ON source.id = relation.source_id WHERE source.team_id IN (:teams)`)
+      .filter(relation => visibleIds.has(relation.target_id)),
     issueLabels: byTeams('SELECT issue_labels.* FROM issue_labels JOIN issues ON issues.id = issue_labels.issue_id WHERE issues.team_id IN (:teams)'),
     activity,
     inbox,
     subscriptions,
-    views: all('SELECT id, name, config FROM views WHERE owner_id = ? ORDER BY rowid', actor.id)
-      .map(view => ({ ...view, config: JSON.parse(view.config) }))
-      .filter(view => canSeeViewScope(actor, view.config.scope)),
+    views,
+    favorites,
   };
 }
 
