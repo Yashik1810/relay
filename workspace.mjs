@@ -1,6 +1,7 @@
 import { all, one, run, now, transaction } from './db.mjs';
 import { listInvitations, workspace } from './auth.mjs';
 import { assert } from './validation.mjs';
+import { initiativeSnapshot } from './initiatives.mjs';
 
 const visibleTeam = `(
   (team.visibility = 'workspace' AND ? <> 'guest')
@@ -102,6 +103,7 @@ export function snapshot(actor) {
     SELECT 1 FROM project_teams WHERE project_id = projects.id AND team_id IN (:teams)
   ) ORDER BY projects.rowid`);
   const projects = allowedProjects.map(project => ({ ...project, can_edit: canEditProject(actor, project.id) }));
+  const initiativeData = initiativeSnapshot(actor, teams, projects);
   const cycles = byTeams('SELECT * FROM cycles WHERE team_id IN (:teams) ORDER BY start_date DESC, rowid');
   const views = all('SELECT id, name, config FROM views WHERE owner_id = ? ORDER BY rowid', actor.id)
     .map(view => ({ ...view, config: JSON.parse(view.config) }))
@@ -109,6 +111,7 @@ export function snapshot(actor) {
   const visibleFavoriteIds = {
     issue: visibleIds, team: new Set(ids), project: new Set(projects.map(project => project.id)),
     cycle: new Set(cycles.map(cycle => cycle.id)), view: new Set(views.map(view => view.id)),
+    initiative: new Set(initiativeData.initiatives.map(initiative => initiative.id)),
   };
   const favorites = all('SELECT kind, resource_id FROM favorites WHERE person_id = ? ORDER BY rowid', actor.id)
     .filter(favorite => visibleFavoriteIds[favorite.kind].has(favorite.resource_id));
@@ -125,6 +128,8 @@ export function snapshot(actor) {
   for (const entry of activity) people.add(entry.actor_id);
   for (const entry of inbox) people.add(entry.actor_id);
   for (const entry of projectUpdates) people.add(entry.author_id);
+  const initiativeOwners = actor.role === 'guest' ? [] : all("SELECT person_id FROM workspace_members WHERE role <> 'guest'").map(row => row.person_id);
+  for (const id of initiativeOwners) people.add(id);
   for (const project of projects) {
     if (project.lead_id) people.add(project.lead_id);
   }
@@ -137,6 +142,8 @@ export function snapshot(actor) {
     teams,
     statuses: byTeams('SELECT * FROM statuses WHERE team_id IN (:teams) ORDER BY position, rowid'),
     projects,
+    projectDependencies: all('SELECT blocking_id, blocked_id FROM project_dependencies')
+      .filter(dependency => visibleFavoriteIds.project.has(dependency.blocking_id) && visibleFavoriteIds.project.has(dependency.blocked_id)),
     projectUpdates,
     milestones: all('SELECT * FROM milestones ORDER BY target_date IS NULL, target_date, rowid').filter(milestone => projects.some(project => project.id === milestone.project_id)),
     projectTeams: byTeams('SELECT * FROM project_teams WHERE team_id IN (:teams)'),
@@ -156,6 +163,8 @@ export function snapshot(actor) {
     subscriptions,
     views,
     favorites,
+    ...initiativeData,
+    initiativeOwners,
   };
 }
 

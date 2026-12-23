@@ -12,12 +12,15 @@ import { defaultIssueStatus, removeWorkflowStatus, reorderWorkflowStatus, saveWo
 import { moveTeamLabels, saveLabel, validateIssueLabels } from './labels.mjs';
 import { configureEstimates, estimateSettings, supportsEstimate } from './estimates.mjs';
 import { issueTemplateInput, saveIssueTemplate, setIssueTemplateDefaults } from './templates.mjs';
+import { canSeeInitiative, postInitiativeUpdate, saveInitiative, setInitiativeProjects } from './initiatives.mjs';
+import { setProjectDependency, setProjectSchedule } from './project-schedule.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/accounts.js': ['accounts.js', 'text/javascript; charset=utf-8'],
   '/estimation.js': ['estimation.js', 'text/javascript; charset=utf-8'],
+  '/initiatives.js': ['initiatives.js', 'text/javascript; charset=utf-8'],
   '/queues.js': ['queues.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
@@ -306,17 +309,24 @@ function saveProject(actor, input, id) {
   assert(['Planned', 'In progress', 'Done'].includes(status), 'Choose a valid project status.');
   return transaction(() => {
     const projectId = id || randomUUID();
+    const current = id ? one('SELECT start_date, priority FROM projects WHERE id = ?', id) : null;
+    if (id) assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
+    let start = Object.hasOwn(input, 'start_date') ? date(input.start_date, 'Start date') : current?.start_date ?? null;
+    const today = now().slice(0, 10);
+    if (!start && status === 'In progress' && (!target || today <= target)) start = today;
+    const priority = input.priority ?? current?.priority ?? 0;
+    assert(!start || !target || start <= target, 'The target date must be on or after the start date.');
+    assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid project priority.');
     if (id) {
-      assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
       for (const { team_id: team } of all('SELECT team_id FROM project_teams WHERE project_id = ?', id)) {
         if (teamIds.includes(team)) continue;
         const linked = one('SELECT identifier FROM issues WHERE project_id = ? AND team_id = ? LIMIT 1', id, team);
         assert(!linked, linked && `Remove this project from ${linked.identifier} and the team’s other linked issues before removing the team.`, 409);
         run('DELETE FROM project_teams WHERE project_id = ? AND team_id = ?', id, team);
       }
-      run('UPDATE projects SET name = ?, description = ?, status = ?, lead_id = ?, target_date = ? WHERE id = ?', name, description, status, lead, target, id);
+      run('UPDATE projects SET name = ?, description = ?, status = ?, lead_id = ?, target_date = ?, start_date = ?, priority = ? WHERE id = ?', name, description, status, lead, target, start, priority, id);
     } else {
-      run('INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?)', projectId, name, description, status, lead, target, 'green');
+      run('INSERT INTO projects(id, name, description, status, lead_id, target_date, color, start_date, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', projectId, name, description, status, lead, target, 'green', start, priority);
     }
     for (const team of new Set(teamIds)) run('INSERT OR IGNORE INTO project_teams VALUES (?, ?)', projectId, team);
     return { id: projectId };
@@ -362,13 +372,14 @@ function saveView(actor, input, id = randomUUID()) {
 }
 
 function setFavorite(actor, { kind, resource_id: resourceId, favorite }) {
-  assert(['issue', 'team', 'project', 'cycle', 'view'].includes(kind) && typeof favorite === 'boolean', 'Choose what to favorite.');
+  assert(['issue', 'team', 'project', 'cycle', 'view', 'initiative'].includes(kind) && typeof favorite === 'boolean', 'Choose what to favorite.');
   const id = string(resourceId, 128, 'Item');
   return transaction(() => {
     let resolved = id;
     if (kind === 'issue') resolved = findIssue(actor, id).id;
     if (kind === 'team') assert(canSeeTeam(actor, id), 'Item not found.', 404);
     if (kind === 'project') assert(canSeeProject(actor, id), 'Item not found.', 404);
+    if (kind === 'initiative') assert(canSeeInitiative(actor, one('SELECT team_id FROM initiatives WHERE id = ?', id)), 'Item not found.', 404);
     if (kind === 'cycle') assert(canSeeViewScope(actor, `cycles/${id}`), 'Item not found.', 404);
     if (kind === 'view') {
       const view = one('SELECT config FROM views WHERE id = ? AND owner_id = ?', id, actor.id);
@@ -413,6 +424,12 @@ function publish({ teams = [], people = [], requireAllTeams = false }) {
       listener.res.write('event: workspace\ndata: {}\n\n');
     }
   }
+}
+
+function publishInitiative(teamId, projectIds) {
+  const recipients = all("SELECT person_id AS id, role FROM workspace_members WHERE role <> 'guest'")
+    .filter(actor => (!teamId || canSeeTeam(actor, teamId)) && (!projectIds || projectIds.some(id => canSeeProject(actor, id))));
+  publish({ people: recipients.map(actor => actor.id) });
 }
 
 function stream(req, res) {
@@ -565,9 +582,28 @@ const server = createServer(async (req, res) => {
     const relationRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)\/relations(?:\/([a-z0-9-]+))?$/i);
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
+    const initiativeRoute = path.match(/^\/api\/initiatives(?:\/([a-z0-9-]+)(?:\/(projects|updates))?)?$/i);
     const milestone = path.match(/^\/api\/projects\/([a-z0-9-]+)\/milestones(?:\/([a-z0-9-]+))?$/i);
     const projectUpdate = path.match(/^\/api\/projects\/([a-z0-9-]+)\/updates(?:\/([a-z0-9-]+))?$/i);
+    const projectSchedule = path.match(/^\/api\/projects\/([a-z0-9-]+)\/schedule$/i);
+    const projectDependency = path.match(/^\/api\/projects\/([a-z0-9-]+)\/dependencies\/([a-z0-9-]+)$/i);
     const inboxRoute = path.match(/^\/api\/inbox\/([a-z0-9-]+)$/i);
+    if (projectSchedule && method === 'PATCH') {
+      const id = projectSchedule[1];
+      const updated = setProjectSchedule(actor, id, input);
+      if (updated) publish({ teams: projectTeamIds(id) });
+      return json(res, 200, { updated });
+    }
+    if (projectDependency && (method === 'PATCH' || method === 'DELETE')) {
+      const [, blocking, blocked] = projectDependency;
+      const updated = setProjectDependency(actor, blocking, blocked, method === 'PATCH');
+      if (updated) {
+        const people = all('SELECT person_id AS id, role FROM workspace_members')
+          .filter(member => canSeeProject(member, blocking) && canSeeProject(member, blocked)).map(member => member.id);
+        publish({ people });
+      }
+      return json(res, 200, { updated });
+    }
     if (projectUpdate) {
       const [, projectId, id] = projectUpdate;
       if (!id && method === 'POST' || id && method === 'PATCH') {
@@ -647,6 +683,24 @@ const server = createServer(async (req, res) => {
       const project = saveProject(actor, input);
       publish({ teams: input.team_ids });
       return json(res, 201, project);
+    }
+    if (initiativeRoute) {
+      const [, id, section] = initiativeRoute;
+      if (!section && (!id && method === 'POST' || id && method === 'PATCH')) {
+        const result = saveInitiative(actor, input, id);
+        publishInitiative(result.teamId);
+        return json(res, id ? 200 : 201, { id: result.id });
+      }
+      if (section === 'projects' && method === 'PATCH') {
+        const result = setInitiativeProjects(actor, id, input);
+        if (result.changed.length) publishInitiative(result.teamId, result.changed);
+        return json(res, 200, { updated: Boolean(result.changed.length) });
+      }
+      if (section === 'updates' && method === 'POST') {
+        const result = postInitiativeUpdate(actor, id, input);
+        publishInitiative(result.teamId);
+        return json(res, 201, { id });
+      }
     }
     if (method === 'POST' && path === '/api/cycles') {
       const cycle = saveCycle(actor, input);

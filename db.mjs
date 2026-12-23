@@ -24,12 +24,20 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
-    status TEXT NOT NULL, lead_id TEXT REFERENCES people(id), target_date TEXT, color TEXT NOT NULL
+    status TEXT NOT NULL, lead_id TEXT REFERENCES people(id), target_date TEXT, color TEXT NOT NULL,
+    start_date TEXT, priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN 0 AND 4)
   );
   CREATE TABLE IF NOT EXISTS project_teams (
     project_id TEXT REFERENCES projects(id), team_id TEXT REFERENCES teams(id),
     PRIMARY KEY(project_id, team_id)
   );
+  CREATE TABLE IF NOT EXISTS project_dependencies (
+    blocking_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    blocked_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    PRIMARY KEY(blocking_id, blocked_id),
+    CHECK(blocking_id <> blocked_id)
+  );
+  CREATE INDEX IF NOT EXISTS dependencies_by_blocked ON project_dependencies(blocked_id);
   CREATE TABLE IF NOT EXISTS cycles (
     id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), name TEXT NOT NULL,
     start_date TEXT NOT NULL, end_date TEXT NOT NULL, UNIQUE(team_id, id)
@@ -119,7 +127,8 @@ transaction(() => {
     ['reliability', 'Platform reliability', 'Give the team a clearer picture of service health and make incidents easier to resolve.', 'In progress', 'leo', day(29), 'gold', ['platform']],
     ['library', 'Component library', 'Bring shared patterns into one maintained component library.', 'Planned', 'imani', day(43), 'purple', ['studio']],
   ]) {
-    run('INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?)', id, name, description, status, lead, target, color);
+    run('INSERT INTO projects(id, name, description, status, lead_id, target_date, color, start_date, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      id, name, description, status, lead, target, color, status === 'In progress' ? day(-10) : day(5), status === 'In progress' ? 2 : 3);
     for (const team of teams) run('INSERT INTO project_teams VALUES (?, ?)', id, team);
   }
 
@@ -180,7 +189,7 @@ transaction(() => {
     );
     CREATE TABLE IF NOT EXISTS favorites (
       person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
-      kind TEXT NOT NULL CHECK(kind IN ('issue', 'team', 'project', 'cycle', 'view')),
+      kind TEXT NOT NULL CHECK(kind IN ('issue', 'team', 'project', 'cycle', 'view', 'initiative')),
       resource_id TEXT NOT NULL,
       PRIMARY KEY(person_id, kind, resource_id)
     );
@@ -334,4 +343,40 @@ transaction(() => {
   if (!all('PRAGMA table_info(issues)').some(column => column.name === 'template_id')) {
     db.exec('ALTER TABLE issues ADD COLUMN template_id TEXT REFERENCES issue_templates(id)');
   }
+});
+
+transaction(() => {
+  const projectColumns = new Set(all('PRAGMA table_info(projects)').map(column => column.name));
+  if (!projectColumns.has('start_date')) db.exec('ALTER TABLE projects ADD COLUMN start_date TEXT');
+  if (!projectColumns.has('priority')) db.exec('ALTER TABLE projects ADD COLUMN priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN 0 AND 4)');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS initiatives (
+      id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, name TEXT NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('Proposed', 'Planned', 'Active', 'Completed', 'Canceled')),
+      priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 4), owner_id TEXT REFERENCES workspace_members(person_id),
+      team_id TEXT REFERENCES teams(id), target_date TEXT, creator_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS initiative_projects (
+      initiative_id TEXT NOT NULL REFERENCES initiatives(id), project_id TEXT NOT NULL REFERENCES projects(id),
+      PRIMARY KEY(initiative_id, project_id)
+    );
+    CREATE TABLE IF NOT EXISTS initiative_activity (
+      id INTEGER PRIMARY KEY, initiative_id TEXT NOT NULL REFERENCES initiatives(id), author_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      health TEXT CHECK(health IN ('on_track', 'at_risk', 'off_track')), body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS initiative_activity_index ON initiative_activity(initiative_id, id DESC);
+  `);
+  if (!all('PRAGMA table_info(initiative_activity)').some(column => column.name === 'project_id')) db.exec('ALTER TABLE initiative_activity ADD COLUMN project_id TEXT REFERENCES projects(id)');
+  const favorites = one("SELECT sql FROM sqlite_schema WHERE name = 'favorites'");
+  if (!favorites.sql.includes("'initiative'")) db.exec(`
+    CREATE TABLE favorites_with_initiatives (
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      kind TEXT NOT NULL CHECK(kind IN ('issue', 'team', 'project', 'cycle', 'view', 'initiative')),
+      resource_id TEXT NOT NULL, PRIMARY KEY(person_id, kind, resource_id)
+    );
+    INSERT INTO favorites_with_initiatives SELECT * FROM favorites ORDER BY rowid;
+    DROP TABLE favorites;
+    ALTER TABLE favorites_with_initiatives RENAME TO favorites;
+  `);
 });
