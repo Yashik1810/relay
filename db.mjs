@@ -1,0 +1,167 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const filename = process.env.RELAY_DB || fileURLToPath(new URL('./data/relay.sqlite', import.meta.url));
+if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true });
+export const db = new DatabaseSync(filename);
+db.exec(`
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA journal_mode = WAL;
+
+  CREATE TABLE IF NOT EXISTS people (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, initials TEXT NOT NULL, color TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS teams (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
+    color TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS statuses (
+    id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), name TEXT NOT NULL,
+    category TEXT NOT NULL, position INTEGER NOT NULL, UNIQUE(team_id, name), UNIQUE(team_id, id)
+  );
+  CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+    status TEXT NOT NULL, lead_id TEXT REFERENCES people(id), target_date TEXT, color TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS project_teams (
+    project_id TEXT REFERENCES projects(id), team_id TEXT REFERENCES teams(id),
+    PRIMARY KEY(project_id, team_id)
+  );
+  CREATE TABLE IF NOT EXISTS cycles (
+    id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), name TEXT NOT NULL,
+    start_date TEXT NOT NULL, end_date TEXT NOT NULL, UNIQUE(team_id, id)
+  );
+  CREATE TABLE IF NOT EXISTS labels (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS issues (
+    id TEXT PRIMARY KEY, identifier TEXT NOT NULL UNIQUE, team_id TEXT NOT NULL REFERENCES teams(id),
+    title TEXT NOT NULL, description TEXT NOT NULL, status_id TEXT NOT NULL,
+    priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 4), assignee_id TEXT REFERENCES people(id),
+    project_id TEXT, cycle_id TEXT, parent_id TEXT REFERENCES issues(id), due_date TEXT,
+    creator_id TEXT NOT NULL REFERENCES people(id), archived_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    FOREIGN KEY(team_id, status_id) REFERENCES statuses(team_id, id),
+    FOREIGN KEY(project_id, team_id) REFERENCES project_teams(project_id, team_id),
+    FOREIGN KEY(team_id, cycle_id) REFERENCES cycles(team_id, id)
+  );
+  CREATE TABLE IF NOT EXISTS issue_labels (
+    issue_id TEXT REFERENCES issues(id), label_id TEXT REFERENCES labels(id), PRIMARY KEY(issue_id, label_id)
+  );
+  CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), actor_id TEXT NOT NULL REFERENCES people(id),
+    kind TEXT NOT NULL CHECK(kind IN ('event', 'comment')), body TEXT NOT NULL, created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS activity_issue ON activity(issue_id, id);
+  CREATE TABLE IF NOT EXISTS views (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL
+  );
+`);
+
+export const all = (sql, ...args) => db.prepare(sql).all(...args);
+export const one = (sql, ...args) => db.prepare(sql).get(...args);
+export const run = (sql, ...args) => db.prepare(sql).run(...args);
+export const now = () => new Date().toISOString();
+export const viewer = 'mira';
+
+export function transaction(callback) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = callback();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function day(offset) {
+  return new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+}
+
+transaction(() => {
+  if (one('SELECT id FROM teams LIMIT 1')) return;
+  for (const person of [
+    ['mira', 'Mira Shah', 'MS', 'rose'], ['leo', 'Leo Morgan', 'LM', 'blue'],
+    ['imani', 'Imani Brooks', 'IB', 'green'], ['theo', 'Theo Kim', 'TK', 'gold'],
+  ]) run('INSERT INTO people VALUES (?, ?, ?, ?)', ...person);
+
+  for (const team of [['studio', 'Product Studio', 'PRD', 'green', 18], ['platform', 'Platform', 'PLT', 'gold', 7]]) {
+    run('INSERT INTO teams VALUES (?, ?, ?, ?, ?)', ...team);
+    const workflow = [
+      ['backlog', 'Backlog', 'backlog'], ['todo', 'Todo', 'unstarted'],
+      ['progress', 'In progress', 'started'],
+      ...(team[0] === 'platform' ? [['review', 'In review', 'started']] : []),
+      ['done', 'Done', 'completed'], ['canceled', 'Canceled', 'canceled'],
+    ];
+    for (const [position, [key, name, category]] of workflow.entries()) {
+      run('INSERT INTO statuses VALUES (?, ?, ?, ?, ?)', `${team[0]}-${key}`, team[0], name, category, position);
+    }
+  }
+
+  for (const label of [['design', 'Design', 'rose'], ['bug', 'Bug', 'gold'], ['feature', 'Feature', 'green'], ['infra', 'Infrastructure', 'blue'], ['research', 'Research', 'purple']]) {
+    run('INSERT INTO labels VALUES (?, ?, ?)', ...label);
+  }
+
+  for (const [id, name, description, status, lead, target, color, teams] of [
+    ['onboarding', 'Better onboarding', 'Help new teams get to their first meaningful action sooner.', 'In progress', 'mira', day(16), 'green', ['studio', 'platform']],
+    ['reliability', 'Platform reliability', 'Give the team a clearer picture of service health and make incidents easier to resolve.', 'In progress', 'leo', day(29), 'gold', ['platform']],
+    ['library', 'Component library', 'Bring shared patterns into one maintained component library.', 'Planned', 'imani', day(43), 'purple', ['studio']],
+  ]) {
+    run('INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?)', id, name, description, status, lead, target, color);
+    for (const team of teams) run('INSERT INTO project_teams VALUES (?, ?)', id, team);
+  }
+
+  for (const cycle of [
+    ['studio-12', 'studio', 'Cycle 12', day(-17), day(-4)], ['studio-13', 'studio', 'Cycle 13', day(-3), day(10)],
+    ['studio-14', 'studio', 'Cycle 14', day(11), day(24)], ['platform-7', 'platform', 'Cycle 7', day(-3), day(10)],
+    ['platform-8', 'platform', 'Cycle 8', day(11), day(24)],
+  ]) run('INSERT INTO cycles VALUES (?, ?, ?, ?, ?)', ...cycle);
+
+  const issues = [
+    ['PRD-18', 'studio', 'Design the welcome checklist', 'progress', 2, 'mira', 'onboarding', 'studio-13', 'design', 'Define the steps a new workspace needs to get started. Include a way to skip steps that are optional.', day(4)],
+    ['PRD-17', 'studio', 'Clarify the invitation flow', 'todo', 2, 'imani', 'onboarding', 'studio-13', 'design', 'Make it easier to understand who will receive an invitation and what happens after it’s sent.'],
+    ['PRD-16', 'studio', 'Document empty states for new teams', 'progress', 3, 'imani', 'library', 'studio-13', 'design', 'Collect examples for a new issue list, a project with no work, and an empty search result.'],
+    ['PRD-15', 'studio', 'Interview teams after their first week', 'backlog', 3, 'mira', 'onboarding', null, 'research', 'Find the moments where teams slow down or lose context in their first week.'],
+    ['PRD-14', 'studio', 'Publish the first-run copy guide', 'done', 3, 'mira', 'onboarding', 'studio-12', 'design', 'The copy guide covers invitations, initial setup, and the first team issue.'],
+    ['PRD-13', 'studio', 'Add a reusable activity timeline', 'backlog', 4, 'theo', 'library', null, 'feature', 'Create a common timeline pattern for events and notes across the product.'],
+    ['PRD-12', 'studio', 'Prototype team switching', 'todo', 3, null, null, null, 'design', 'Explore how users switch between teams on small screens.'],
+    ['PRD-11', 'studio', 'Collect welcome checklist examples', 'done', 4, 'theo', 'onboarding', 'studio-13', 'research', 'Compile examples of onboarding steps with clear completion criteria.'],
+    ['PLT-7', 'platform', 'Fix duplicate welcome emails', 'progress', 1, 'leo', 'onboarding', 'platform-7', 'bug', 'A delivery retry can send the welcome email twice. Record the send once per signup.', day(2)],
+    ['PLT-6', 'platform', 'Add queue latency to the dashboard', 'review', 2, 'theo', 'reliability', 'platform-7', 'infra', 'Show median and p95 queue latency alongside job throughput.'],
+    ['PLT-5', 'platform', 'Write the worker recovery checklist', 'todo', 3, 'leo', 'reliability', 'platform-7', 'infra', 'Capture the steps for inspecting and restarting a stalled worker.'],
+    ['PLT-4', 'platform', 'Measure retries during signup', 'backlog', 0, null, 'onboarding', null, 'research', 'Establish a baseline for retry frequency before changing the signup process.'],
+    ['PLT-3', 'platform', 'Tag worker logs by environment', 'done', 3, 'theo', 'reliability', 'platform-7', 'infra', 'Add a common environment tag to logs for all worker services.'],
+  ];
+  for (const [identifier, team, title, status, priority, assignee, project, cycle, label, description, due = null] of issues) {
+    const date = `${day(-6)}T09:00:00.000Z`;
+    run(`INSERT INTO issues VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      identifier, identifier, team, title, description, `${team}-${status}`, priority, assignee, project, cycle, null, due, viewer, date, date);
+    run('INSERT INTO issue_labels VALUES (?, ?)', identifier, label);
+    run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)', identifier, viewer, 'event', 'created this issue', date);
+  }
+  run('UPDATE issues SET parent_id = ? WHERE id = ?', 'PRD-18', 'PRD-11');
+  run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)',
+    'PRD-18', 'imani', 'comment', 'The checklist should stay accessible after dismissal so teams can return to it later.', `${day(-2)}T11:00:00.000Z`);
+  run('INSERT INTO views VALUES (?, ?, ?)', 'high-priority', 'High priority', JSON.stringify({ scope: 'issues', tab: 'all', layout: 'list', filters: { priority: 'high' } }));
+});
+
+export function snapshot() {
+  return {
+    viewer,
+    people: all('SELECT * FROM people ORDER BY name'),
+    teams: all('SELECT id, name, code, color FROM teams ORDER BY rowid'),
+    statuses: all('SELECT * FROM statuses ORDER BY position, rowid'),
+    projects: all('SELECT * FROM projects ORDER BY rowid'),
+    projectTeams: all('SELECT * FROM project_teams'),
+    cycles: all('SELECT * FROM cycles ORDER BY start_date DESC, rowid'),
+    labels: all('SELECT * FROM labels ORDER BY name'),
+    issues: all('SELECT * FROM issues ORDER BY rowid DESC'),
+    issueLabels: all('SELECT * FROM issue_labels'),
+    activity: all('SELECT * FROM activity ORDER BY id'),
+    views: all('SELECT * FROM views ORDER BY rowid').map(view => ({ ...view, config: JSON.parse(view.config) })),
+  };
+}

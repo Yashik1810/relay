@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#142238">
+    <title>Relay — Work tracker</title>
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <button class="skip-link" type="button" data-action="skip-to-workspace">Skip to workspace</button>
+    <div class="shell">
+      <aside id="sidebar" class="sidebar" aria-label="Workspace navigation"></aside>
+      <main id="main" class="main" aria-label="Workspace" tabindex="-1"><div class="loading">Loading workspace…</div></main>
+    </div>
+    <dialog id="issue-dialog" class="issue-dialog" aria-labelledby="issue-title"></dialog>
+    <dialog id="form-dialog" class="form-dialog" aria-labelledby="form-title"></dialog>
+    <dialog id="search-dialog" class="search-dialog" aria-label="Search and commands"></dialog>
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+  </body>
+</html>
