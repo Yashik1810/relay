@@ -22,6 +22,11 @@ Set `PORT` to change the port or `RELAY_DB` to use a different database. `RELAY_
 
 This release hosts one workspace per SQLite database on the local machine. Invitation links use the current server address and can be copied for someone who can reach that instance. Descriptions and comments use plain text.
 
+## Triage and Inbox
+
+- In **Workspace settings → Team access**, enable **Triage** for a team. Requests created by people outside that team go to its queue. The owner and team members can accept, decline, link a duplicate, or snooze a request. A comment or edit brings a snoozed issue back to the queue.
+- **Inbox** shows assignments, comments, and closures. Open an item to mark it read, or snooze it from the list. Follow or unfollow an issue in **Activity** and find followed issues under **My issues → Subscribed**.
+
 ## Try the core workflow
 
 1. Open **Product Studio** and press **C** to create an issue. Choose a status, priority, and assignee.

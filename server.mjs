@@ -3,13 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { all, one, run, now, transaction } from './db.mjs';
 import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
-import { canAssign, canEditProject, canSeeTeam, canSeeViewScope, nextIssueTimestamp, projectTeamIds, recordActivity, snapshot, updateTeamAccess, workspaceSettings } from './workspace.mjs';
+import { canAssign, canEditProject, canSeeTeam, canSeeViewScope, nextIssueTimestamp, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
+import { markInboxRead, notifyAssignment, notifySubscribers, setSubscription, subscribeAutomatically, updateNotification } from './notifications.mjs';
+import { configureTriage, intakeStatus, reviewTriage } from './triage.mjs';
 import { assert, string } from './validation.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/accounts.js': ['accounts.js', 'text/javascript; charset=utf-8'],
+  '/queues.js': ['queues.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 const issueFields = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'cycle_id', 'parent_id', 'due_date'];
@@ -51,14 +54,19 @@ function issueValues(actor, input, current) {
   const title = string(chosen('title'), 200, 'Title');
   const description = string(chosen('description') ?? '', 20_000, 'Description', false);
   const defaultStatus = one("SELECT id FROM statuses WHERE team_id = ? AND category = 'backlog' ORDER BY position LIMIT 1", team.id);
-  const status = String(chosen('status_id') ?? defaultStatus.id);
+  const intake = !current && intakeStatus(actor, team.id, input.intake);
+  const status = intake || String(chosen('status_id') ?? defaultStatus.id);
   const priority = chosen('priority') ?? 0;
   const assignee = chosen('assignee_id') || null;
   const project = chosen('project_id') || null;
   const cycle = chosen('cycle_id') || null;
   const parent = chosen('parent_id') || null;
   const due = date(chosen('due_date') ?? null, 'Due date');
-  assert(one('SELECT id FROM statuses WHERE id = ? AND team_id = ?', status, team.id), 'Choose a status from this team.');
+  const destination = one('SELECT category FROM statuses WHERE id = ? AND team_id = ?', status, team.id);
+  assert(destination && (destination.category !== 'triage' || intake || current?.status_id === status), 'Choose a status from this team.');
+  if (current && current.status_id !== status) {
+    assert(one('SELECT category FROM statuses WHERE id = ?', current.status_id).category !== 'triage', 'Accept or decline this issue from triage to change its status.', 409);
+  }
   assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid priority.');
   assert(!assignee || assignee === current?.assignee_id || typeof assignee === 'string' && canAssign(actor, team, assignee), 'Choose an assignee with access to this team.');
   assert(!project || typeof project === 'string' && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', project, team.id), 'Choose a project that includes this team.');
@@ -85,7 +93,10 @@ function createIssue(actor, input) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, `${team.code}-${sequence}`, team.id, ...fields, actor.id, timestamp, timestamp);
     writeLabels(id, labels);
     recordActivity(id, actor.id, 'created this issue');
-    return findIssue(actor, id);
+    const issue = findIssue(actor, id);
+    subscribeAutomatically(id, actor.id);
+    notifyAssignment(actor, issue);
+    return issue;
   });
 }
 
@@ -106,16 +117,23 @@ function applyIssueEdit(actor, issue, input) {
   const previousLabels = all('SELECT label_id FROM issue_labels WHERE issue_id = ? ORDER BY label_id', issue.id).map(row => row.label_id);
   const labelsChanged = labels && JSON.stringify(previousLabels) !== JSON.stringify(labels);
   if (!changed.length && !labelsChanged) return issue;
-  run(`UPDATE issues SET ${issueFields.map(field => `${field} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...fields, nextIssueTimestamp(issue), issue.id);
+  run(`UPDATE issues SET ${issueFields.map(field => `${field} = ?`).join(', ')}, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`, ...fields, nextIssueTimestamp(issue), issue.id);
   if (labelsChanged) writeLabels(issue.id, labels);
+  const updated = findIssue(actor, issue.id);
+  const reassigned = changed.includes('assignee_id');
+  if (reassigned) subscribeAutomatically(issue.id, updated.assignee_id);
   if (changed.includes('status_id')) {
-    const next = one('SELECT name FROM statuses WHERE id = ?', fields[2]);
+    const next = one('SELECT name, category FROM statuses WHERE id = ?', updated.status_id);
     recordActivity(issue.id, actor.id, `moved this issue to ${next.name}`);
+    if (['completed', 'canceled'].includes(next.category) && next.category !== one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category) {
+      notifySubscribers(actor, updated, next.category);
+    }
   }
   const properties = changed.filter(field => field !== 'status_id').map(field => fieldNames[issueFields.indexOf(field)]);
   if (labelsChanged) properties.push('labels');
   if (properties.length) recordActivity(issue.id, actor.id, `updated ${new Intl.ListFormat('en').format(properties)}`);
-  return findIssue(actor, issue.id);
+  if (reassigned) notifyAssignment(actor, updated);
+  return updated;
 }
 
 function archiveIssue(actor, id, input) {
@@ -157,7 +175,8 @@ function comment(actor, id, input) {
   return transaction(() => {
     const issue = activeIssue(actor, id);
     recordActivity(issue.id, actor.id, body, 'comment');
-    run('UPDATE issues SET updated_at = ? WHERE id = ?', nextIssueTimestamp(issue), issue.id);
+    run('UPDATE issues SET triage_snoozed_until = NULL, updated_at = ? WHERE id = ?', nextIssueTimestamp(issue), issue.id);
+    notifySubscribers(actor, issue, 'comment');
     return findIssue(actor, issue.id);
   });
 }
@@ -217,7 +236,7 @@ function saveCycle(actor, input, id) {
 function saveView(actor, input, id = randomUUID()) {
   const name = string(input.name, 60, 'Name');
   const { scope, layout, tab, filters } = input.config ?? {};
-  assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created'].includes(tab), 'Invalid view settings.');
+  assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && ['all', 'active', 'backlog', 'assigned', 'created', 'subscribed'].includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
   const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'cycle', 'due', 'sort', 'group'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
@@ -328,6 +347,7 @@ const server = createServer(async (req, res) => {
       }
       const invitation = path.match(/^\/api\/settings\/invitations\/([a-z0-9-]+)$/i);
       const team = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)$/i);
+      const triage = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/triage$/i);
       if (method === 'DELETE' && invitation) {
         revokeInvitation(invitation[1]);
         publish({ people: [actor.id] });
@@ -338,10 +358,22 @@ const server = createServer(async (req, res) => {
         publish({ people });
         return json(res, 200, { updated: true });
       }
+      if (method === 'PATCH' && triage) {
+        configureTriage(actor, triage[1], input);
+        publish({ teams: [triage[1]] });
+        return json(res, 200, { updated: true });
+      }
     }
-    const issueRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)(?:\/(activity|archive))?$/i);
+    const issueRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)(?:\/(activity|archive|triage|subscription))?$/i);
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
+    const inboxRoute = path.match(/^\/api\/inbox\/([a-z0-9-]+)$/i);
+    if (method === 'PATCH' && inboxRoute) {
+      if (inboxRoute[1] === 'read-all') markInboxRead(actor);
+      else updateNotification(actor, inboxRoute[1], input);
+      publish({ people: [actor.id] });
+      return json(res, 200, { updated: true });
+    }
     if (method === 'PATCH' && path === '/api/issues/bulk') {
       const { count, teamIds } = updateIssues(actor, input);
       publish({ teams: teamIds });
@@ -350,18 +382,28 @@ const server = createServer(async (req, res) => {
     if (method === 'POST' && path === '/api/issues') {
       const issue = createIssue(actor, input);
       publish({ teams: [issue.team_id] });
-      return json(res, 201, issue);
+      return json(res, 201, visibleIssue(actor, issue));
     }
-    if (method === 'PATCH' && issueRoute && issueRoute[2] !== 'activity') {
+    if (method === 'PATCH' && issueRoute && (!issueRoute[2] || issueRoute[2] === 'archive')) {
       const edit = issueRoute[2] === 'archive' ? archiveIssue : editIssue;
       const issue = edit(actor, issueRoute[1], input);
       publish({ teams: [issue.team_id] });
-      return json(res, 200, issue);
+      return json(res, 200, visibleIssue(actor, issue));
     }
     if (method === 'POST' && issueRoute?.[2] === 'activity') {
       const issue = comment(actor, issueRoute[1], input);
       publish({ teams: [issue.team_id] });
-      return json(res, 201, issue);
+      return json(res, 201, visibleIssue(actor, issue));
+    }
+    if (method === 'PATCH' && issueRoute?.[2] === 'triage') {
+      const team = reviewTriage(actor, issueRoute[1], input);
+      publish({ teams: [team] });
+      return json(res, 200, { updated: true });
+    }
+    if (method === 'PATCH' && issueRoute?.[2] === 'subscription') {
+      setSubscription(actor, findIssue(actor, issueRoute[1]), input.subscribed);
+      publish({ people: [actor.id] });
+      return json(res, 200, { subscribed: input.subscribed });
     }
     if (method === 'POST' && path === '/api/projects') {
       const project = saveProject(actor, input);

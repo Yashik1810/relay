@@ -7,3 +7,8 @@ export function string(value, limit, field, required = true) {
   assert(!required || value.trim(), `${field} is required.`);
   return value.trim();
 }
+
+export function snoozeUntil(hours) {
+  assert(Number.isInteger(hours) && hours > 0 && hours <= 720, 'Choose a snooze duration from 1 hour to 30 days.');
+  return Date.now() + hours * 3_600_000;
+}

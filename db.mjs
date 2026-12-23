@@ -138,7 +138,9 @@ transaction(() => {
   ];
   for (const [identifier, team, title, status, priority, assignee, project, cycle, label, description, due = null] of issues) {
     const date = `${day(-6)}T09:00:00.000Z`;
-    run(`INSERT INTO issues VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    run(`INSERT INTO issues(id, identifier, team_id, title, description, status_id, priority, assignee_id,
+      project_id, cycle_id, parent_id, due_date, creator_id, archived_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       identifier, identifier, team, title, description, `${team}-${status}`, priority, assignee, project, cycle, null, due, legacyOwner, date, date);
     run('INSERT INTO issue_labels VALUES (?, ?)', identifier, label);
     run('INSERT INTO activity(issue_id, actor_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)', identifier, legacyOwner, 'event', 'created this issue', date);
@@ -190,4 +192,33 @@ transaction(() => {
     db.exec('ALTER TABLE views ADD COLUMN owner_id TEXT REFERENCES people(id)');
     run('UPDATE views SET owner_id = ?', legacyOwner);
   }
+});
+
+transaction(() => {
+  const columns = new Set(all('PRAGMA table_info(issues)').map(column => column.name));
+  if (!columns.has('triage_snoozed_until')) db.exec('ALTER TABLE issues ADD COLUMN triage_snoozed_until INTEGER');
+  if (!columns.has('duplicate_of_id')) db.exec('ALTER TABLE issues ADD COLUMN duplicate_of_id TEXT REFERENCES issues(id)');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS team_triage (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id),
+      require_priority INTEGER NOT NULL CHECK(require_priority IN (0, 1))
+    );
+    CREATE TABLE IF NOT EXISTS issue_subscriptions (
+      issue_id TEXT NOT NULL REFERENCES issues(id), person_id TEXT NOT NULL REFERENCES people(id),
+      subscribed INTEGER NOT NULL CHECK(subscribed IN (0, 1)), PRIMARY KEY(issue_id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS issue_subscriptions_person ON issue_subscriptions(person_id, subscribed);
+    CREATE TABLE IF NOT EXISTS inbox_notifications (
+      issue_id TEXT NOT NULL REFERENCES issues(id), person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      actor_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      kind TEXT NOT NULL CHECK(kind IN ('assigned', 'comment', 'completed', 'canceled')),
+      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER,
+      PRIMARY KEY(issue_id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS inbox_notifications_person ON inbox_notifications(person_id, updated_at DESC);
+  `);
+  if (!columns.has('triage_snoozed_until')) db.exec(`
+    INSERT OR IGNORE INTO issue_subscriptions SELECT id, creator_id, 1 FROM issues;
+    INSERT OR IGNORE INTO issue_subscriptions SELECT id, assignee_id, 1 FROM issues WHERE assignee_id IS NOT NULL;
+  `);
 });

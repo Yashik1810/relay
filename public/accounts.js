@@ -42,7 +42,8 @@ export function settingsPage(settings) {
         <button type="button" class="text-button" data-action="revoke-invite" data-id="${invite.id}">Revoke</button></li>`).join('')}</ul></section>` : ''}
     <section class="settings-section" aria-labelledby="settings-teams"><header><h2 id="settings-teams">Team access</h2></header>
       <ul class="settings-list">${settings.teams.map(team => `<li><span class="team-badge ${team.color}" aria-hidden="true">${escape(team.code.slice(0, 2))}</span>
-        <div class="settings-identity"><strong>${escape(team.name)}</strong><span>${team.visibility === 'private' ? 'Private team' : 'Visible to workspace members'}</span></div>
-        <button type="button" class="button compact" data-action="team-access" data-id="${team.id}" aria-label="Manage access to ${escape(team.name)}">Manage access</button></li>`).join('')}</ul></section>
+        <div class="settings-identity"><strong>${escape(team.name)}</strong><span>${team.visibility === 'private' ? 'Private team' : 'Visible to workspace members'} · Triage ${team.triage_enabled ? 'on' : 'off'}</span></div>
+        <div class="settings-actions"><button type="button" class="button compact" data-action="team-triage" data-id="${team.id}" aria-label="Triage settings for ${escape(team.name)}">Triage</button>
+        <button type="button" class="button compact" data-action="team-access" data-id="${team.id}" aria-label="Manage access to ${escape(team.name)}">Manage access</button></div></li>`).join('')}</ul></section>
   </div>`;
 }
