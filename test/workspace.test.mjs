@@ -284,3 +284,52 @@ test('milestone assignment stays within its project and deletion preserves issue
   assert.equal((await owner.request('/api/workspace')).teams.find(team => team.id === 'studio').rollover_enabled, 1);
   await guest.request('/api/settings/teams/studio/rollover', 'PATCH', { enabled: false }, 403);
 });
+
+test('project updates preserve history and follow project access and authorship', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Updates Studio', password });
+  for (const [user, role] of [[member, 'member'], [guest, 'guest']]) {
+    const invitation = await owner.request('/api/settings/invitations', 'POST', { email: `${role}@example.test`, role, team_ids: ['studio'] }, 201);
+    await user.request('/api/invitations/accept', 'POST', { token: invitation.token, name: role, password });
+  }
+  const path = '/api/projects/onboarding/updates';
+  const draft = { health: 'on_track', body: 'Initial plan is on track.' };
+  await member.request(path, 'POST', draft, 403);
+  await owner.request(path, 'POST', { ...draft, health: 'unknown' }, 400);
+  const first = await owner.request(path, 'POST', draft, 201);
+  const second = await member.request(path, 'POST', { health: 'at_risk', body: 'Waiting for review.' }, 201);
+  await member.request(`${path}/${first.id}`, 'PATCH', draft, 404);
+  await guest.request(path, 'POST', draft, 404);
+  const guestState = await guest.request('/api/workspace');
+  assert.deepEqual(guestState.projectUpdates.map(update => update.id), [second.id, first.id]);
+  const before = guestState.projectUpdates[0];
+  await member.request(`${path}/${second.id}`, 'PATCH', { ...draft, if_updated_at: before.updated_at });
+  await member.request(`${path}/${second.id}`, 'PATCH', { ...draft, if_updated_at: before.updated_at }, 409);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const hidden = await owner.request('/api/projects/reliability/updates', 'POST', { health: 'off_track', body: 'Private planning information.' }, 201);
+  assert.equal((await member.request('/api/workspace')).projectUpdates.some(update => update.id === hidden.id), false);
+  assert.equal((await guest.request('/api/workspace')).projectUpdates.some(update => update.id === hidden.id), false);
+  await member.request(path, 'POST', draft, 404);
+});
+
+test('saving recurring cycle settings creates upcoming cycles and rolls back invalid settings', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Cycle Studio', password });
+  const path = '/api/settings/teams/studio/rollover';
+  const schedule = { duration_weeks: 2, cooldown_weeks: 1, upcoming_count: 3 };
+  await owner.request(path, 'PATCH', { enabled: true, schedule: { ...schedule, upcoming_count: 16 } }, 400);
+  const initial = await owner.request('/api/workspace');
+  assert.equal(initial.teams.find(team => team.id === 'studio').rollover_enabled, 0);
+  const original = initial.cycles.filter(cycle => cycle.team_id === 'studio');
+  await owner.request(path, 'PATCH', { enabled: true, schedule });
+  const updated = (await owner.request('/api/workspace')).cycles.filter(cycle => cycle.team_id === 'studio');
+  assert.equal(updated.length, original.length + 2);
+  assert.ok(original.every(cycle => updated.some(item => item.id === cycle.id && item.start_date === cycle.start_date && item.end_date === cycle.end_date)));
+  await owner.request(path, 'PATCH', { enabled: false, schedule: null });
+  assert.equal((await owner.request('/api/workspace')).cycles.filter(cycle => cycle.team_id === 'studio').length, updated.length);
+  assert.equal((await owner.request('/api/settings')).teams.find(team => team.id === 'studio').duration_weeks, null);
+});

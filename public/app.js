@@ -14,6 +14,7 @@ const dueOptions = [
   { id: 'overdue', name: 'Overdue' }, { id: 'week', name: 'Due within 7 days' }, { id: 'none', name: 'No due date' },
 ];
 const selection = new Set();
+const projectHealth = { on_track: { label: 'On track', color: 'green' }, at_risk: { label: 'At risk', color: 'gold' }, off_track: { label: 'Off track', color: 'rose' } };
 
 let data;
 let scope;
@@ -34,6 +35,7 @@ let queueTab = 'all';
 let queueQuery = '';
 let snoozeTimer;
 let navigationPrefix = 0;
+let showUpdateHistory = false;
 
 const get = (kind, id) => data[kind].find(item => item.id === id);
 const activeStatus = status => ['unstarted', 'started'].includes(status.category);
@@ -44,6 +46,7 @@ const statusesFor = team => data.statuses.filter(status => status.team_id === te
 const cyclesFor = team => data.cycles.filter(cycle => cycle.team_id === team);
 const projectsFor = team => data.projects.filter(project => data.projectTeams.some(link => link.project_id === project.id && link.team_id === team));
 const milestonesFor = project => data.milestones.filter(milestone => milestone.project_id === project);
+const updatesFor = project => data.projectUpdates.filter(update => update.project_id === project);
 const rolloverFor = cycle => data.cycleRollovers.find(rollover => rollover.cycle_id === cycle);
 const assigneesFor = (team, current) => data.people.filter(person => data.assignable[team]?.includes(person.id) || person.id === current);
 const labelsFor = issue => data.issueLabels.filter(link => link.issue_id === issue.id).map(link => get('labels', link.label_id));
@@ -89,6 +92,7 @@ function updateRoute() {
     filters = { ...config?.filters };
     queueTab = scope === 'inbox' ? 'all' : 'ready';
     queueQuery = '';
+    showUpdateHistory = false;
   }
   render();
   if (scope === 'settings' && data.role === 'owner') refreshSettings();
@@ -387,11 +391,34 @@ function cycleState(cycle) {
 function projectDirectory() {
   return `<div class="directory">${data.projects.map(project => {
     const issues = data.issues.filter(issue => !issue.archived_at && issue.project_id === project.id);
+    const latest = updatesFor(project.id)[0];
     return `<a href="#projects/${project.id}" class="directory-card">
-      <div class="card-heading"><span class="project-icon ${project.color}" aria-hidden="true">◇</span><span class="subtle-tag">${escape(project.status)}</span></div>
+      <div class="card-heading"><span class="project-icon ${project.color}" aria-hidden="true">◇</span><div class="project-badges">${latest ? healthBadge(latest.health) : ''}<span class="subtle-tag">${escape(project.status)}</span></div></div>
       <h2>${escape(project.name)}</h2><p>${escape(project.description)}</p>${progress(issues)}
       <div class="card-foot">${avatar(get('people', project.lead_id))}<span>${project.target_date ? `Target ${dateLabel(project.target_date)}` : 'No target date'}</span></div></a>`;
   }).join('')}</div>`;
+}
+
+function healthBadge(status) {
+  const health = projectHealth[status];
+  return `<span class="tag ${health.color}">${health.label}</span>`;
+}
+
+function projectUpdates(project) {
+  const entries = updatesFor(project.id);
+  const canPost = project.can_edit && (entries.length || !project.lead_id || project.lead_id === data.viewer || data.role === 'owner');
+  const visible = showUpdateHistory ? entries : entries.slice(0, 1);
+  return `<section class="settings-section project-updates" aria-labelledby="project-updates"><header><h2 id="project-updates">Project updates</h2>
+    <div class="project-badges">${entries.length > 1 ? `<button class="button compact" data-action="update-history" aria-expanded="${showUpdateHistory}">${showUpdateHistory ? 'Latest only' : `History (${entries.length})`}</button>` : ''}
+    ${canPost ? '<button class="button compact" data-action="new-project-update">+ Post update</button>' : ''}</div></header>
+    ${visible.length ? visible.map(update => {
+      const author = get('people', update.author_id);
+      const editable = project.can_edit && (update.author_id === data.viewer || data.role === 'owner');
+      return `<article class="project-update"><header class="project-update-head">
+        ${avatar(author)}<strong>${escape(author.name)}</strong>${healthBadge(update.health)}<time datetime="${update.created_at}">${dateLabel(update.created_at, true)}</time>
+        ${editable ? `<button class="text-button" data-action="edit-project-update" data-id="${update.id}">Edit update</button>` : ''}</header>
+        <p>${escape(update.body)}</p></article>`;
+    }).join('') : '<p class="milestone-empty">No updates yet.</p>'}</section>`;
 }
 
 function projectMilestones(project, issues) {
@@ -492,9 +519,10 @@ function renderIssuePage(container, title, view) {
     <span>${item.target_date ? `Target ${dateLabel(item.target_date, true)}` : 'No target date'}</span>
     ${data.projectTeams.filter(link => link.project_id === id).map(link => `<span class="tag blue">${escape(get('teams', link.team_id).name)}</span>`).join('')}</div>` : '';
   const milestones = !view && page === 'projects' && item ? projectMilestones(item, issues) : '';
+  const updates = !view && page === 'projects' && item ? projectUpdates(item) : '';
   const rollover = !view && page === 'cycles' && item && rolloverFor(item.id);
   const cycleHistory = rollover ? `<section class="cycle-history" aria-label="Cycle results">${progress(issues, rollover)}<span>${rollover.carried} carried to <a href="#cycles/${rollover.next_cycle_id}">${escape(get('cycles', rollover.next_cycle_id)?.name || 'the next cycle')}</a></span></section>` : '';
-  container.innerHTML = `${heading(title, subtitle, edit)}${metadata}${cycleHistory || (page === 'archive' ? '' : summary(issues))}${milestones}
+  container.innerHTML = `${heading(title, subtitle, edit)}${metadata}${cycleHistory || (page === 'archive' ? '' : summary(issues))}${updates}${milestones}
     <section class="tracker" aria-label="Issue tracker">
       <div class="tracker-bar">
         <div class="tabs" aria-label="Issue scope">${tabs.map(([value, label]) => `<button data-tab="${value}" class="tab ${tab === value ? 'current' : ''}" aria-pressed="${tab === value}">${label}</button>`).join('')}</div>
@@ -920,8 +948,32 @@ function triageSettingsForm(team) {
 
 function rolloverSettingsForm(team) {
   openForm('Cycle settings', 'rollover-settings', `<p class="form-context">${escape(team.name)}</p>
+    <label class="setting-check"><input type="checkbox" name="schedule_enabled" ${team.duration_weeks ? 'checked' : ''}> Create cycles automatically</label>
+    <fieldset class="cycle-schedule-fields" ${team.duration_weeks ? '' : 'disabled'}><legend>Schedule</legend><div class="form-grid">
+      ${input('duration_weeks', 'Duration (weeks)', team.duration_weeks ?? 2, 'number', 'min="1" max="8" required')}
+      ${input('cooldown_weeks', 'Break between cycles (weeks)', team.cooldown_weeks ?? 0, 'number', 'min="0" max="4" required')}
+      ${input('upcoming_count', 'Upcoming cycles', team.upcoming_count ?? 2, 'number', 'min="1" max="15" required')}</div>
+      <p class="field-hint">New cycles follow the latest scheduled cycle. Existing dates and assignments are preserved.</p></fieldset>
     <label class="setting-check"><input type="checkbox" name="enabled" ${team.rollover_enabled ? 'checked' : ''}> Carry active issues into the next cycle</label>
     <p class="field-hint">Rollover runs when the next scheduled cycle starts. It uses UTC dates and applies to cycles ending on or after the day you enable it.</p>`, 'Save cycle settings', team.id);
+}
+
+function projectUpdateForm(update) {
+  openForm(update ? 'Edit project update' : 'Post project update', 'project-update', `
+    ${update ? `<input type="hidden" name="if_updated_at" value="${escape(update.updated_at)}">` : ''}
+    ${field('health', 'Project health', Object.entries(projectHealth).map(([id, health]) => ({ id, name: health.label })), update?.health ?? 'on_track', null)}
+    ${textArea('body', 'Update', update?.body, 10_000)}
+    <p class="field-hint">This update is visible to people with access to the project.</p>`, update ? 'Save update' : 'Post update', update?.id);
+  formDialog.querySelector('[name="body"]').required = true;
+}
+
+async function submitProjectUpdate(form) {
+  const id = editing.id;
+  const project = context().item;
+  await api(`/api/projects/${project.id}/updates${id ? `/${id}` : ''}`, id ? 'PATCH' : 'POST', Object.fromEntries(new FormData(form)));
+  formDialog.close();
+  await refreshQueueState();
+  toast(id ? 'Update saved' : 'Update posted');
 }
 
 function milestoneForm(milestone) {
@@ -983,7 +1035,11 @@ async function submitQueueForm(form) {
     });
     await refreshSettings();
   } else if (kind === 'rollover-settings') {
-    await api(`/api/settings/teams/${id}/rollover`, 'PATCH', { enabled: values.has('enabled') });
+    const schedule = values.has('schedule_enabled') ? {
+      duration_weeks: Number(values.get('duration_weeks')), cooldown_weeks: Number(values.get('cooldown_weeks')),
+      upcoming_count: Number(values.get('upcoming_count')),
+    } : null;
+    await api(`/api/settings/teams/${id}/rollover`, 'PATCH', { enabled: values.has('enabled'), schedule });
     await refreshSettings();
   } else if (kind === 'inbox-snooze') {
     await api(`/api/inbox/${id}`, 'PATCH', { snooze_hours: Number(values.get('hours')) });
@@ -1173,6 +1229,18 @@ document.addEventListener('click', event => {
       break;
     }
     case 'new-milestone': milestoneForm(); break;
+    case 'new-project-update': projectUpdateForm(); break;
+    case 'edit-project-update': {
+      const update = data.projectUpdates.find(entry => entry.id === control.dataset.id);
+      if (update) projectUpdateForm(update);
+      break;
+    }
+    case 'update-history': {
+      showUpdateHistory = !showUpdateHistory;
+      render();
+      document.querySelector('[data-action="update-history"]')?.focus();
+      break;
+    }
     case 'edit-milestone': milestoneForm(get('milestones', control.dataset.id)); break;
     case 'remove-milestone': {
       const milestone = get('milestones', control.dataset.id);
@@ -1327,6 +1395,9 @@ document.addEventListener('input', event => {
 
 document.addEventListener('change', event => {
   const target = event.target;
+  if (target.name === 'schedule_enabled' && editing?.kind === 'rollover-settings') {
+    target.form.querySelector('.cycle-schedule-fields').disabled = !target.checked;
+  }
   if (target.matches('input[data-select-issue], #select-all')) {
     const issues = shownIssues();
     const ids = target.id === 'select-all' ? issues.map(issue => issue.id) : [target.value];
@@ -1423,6 +1494,7 @@ document.addEventListener('submit', event => {
       if (['invitation', 'team-access'].includes(editing.kind)) return submitSettings(form);
       if (['triage-settings', 'triage-action', 'inbox-snooze', 'rollover-settings'].includes(editing.kind)) return submitQueueForm(form);
       if (['milestone', 'remove-milestone'].includes(editing.kind)) return submitMilestone(form);
+      if (editing.kind === 'project-update') return submitProjectUpdate(form);
       if (editing.kind !== 'remove-view') return submitEditor(form);
       await api(`/api/views/${editing.id}`, 'DELETE', {});
       data = await api();

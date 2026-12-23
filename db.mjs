@@ -237,6 +237,19 @@ transaction(() => {
       cycle_id TEXT PRIMARY KEY REFERENCES cycles(id), next_cycle_id TEXT NOT NULL REFERENCES cycles(id),
       total INTEGER NOT NULL, completed INTEGER NOT NULL, carried INTEGER NOT NULL, recorded_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS cycle_schedules (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id), enabled_from TEXT NOT NULL,
+      duration_weeks INTEGER NOT NULL CHECK(duration_weeks BETWEEN 1 AND 8),
+      cooldown_weeks INTEGER NOT NULL CHECK(cooldown_weeks BETWEEN 0 AND 4),
+      upcoming_count INTEGER NOT NULL CHECK(upcoming_count BETWEEN 1 AND 15)
+    );
+    CREATE TABLE IF NOT EXISTS project_updates (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+      author_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+      health TEXT NOT NULL CHECK(health IN ('on_track', 'at_risk', 'off_track')),
+      body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS project_updates_project ON project_updates(project_id, created_at DESC);
     INSERT OR IGNORE INTO people VALUES ('cycle-rollover', 'Cycle automation', 'CA', 'blue');
   `);
   if (!all('PRAGMA table_info(issues)').some(column => column.name === 'milestone_id')) {

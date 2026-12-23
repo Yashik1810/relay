@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 process.env.RELAY_DB = ':memory:';
-const { one, run } = await import('../db.mjs');
-const { rollOverCycles } = await import('../planning.mjs');
+const { all, one, run } = await import('../db.mjs');
+const { generateCycles, rollOverCycles } = await import('../planning.mjs');
 
 test('rollover waits for the next cycle, preserves completion totals, and handles catch-up once', () => {
   run("INSERT INTO cycle_rollover_settings VALUES ('studio', '2040-05-01')");
@@ -29,4 +29,23 @@ test('rollover waits for the next cycle, preserves completion totals, and handle
   assert.equal(one("SELECT completed FROM cycle_rollovers WHERE cycle_id = 'first'").completed, 1);
   assert.deepEqual(rollOverCycles('2040-05-17'), []);
   assert.equal(one("SELECT count(*) AS count FROM activity WHERE actor_id = 'cycle-rollover'").count, 4);
+});
+
+test('recurring schedules respect pauses, maintain a future buffer, and preserve existing cycles', () => {
+  run("INSERT INTO cycle_schedules VALUES ('platform', '2041-06-01', 2, 1, 2)");
+  assert.deepEqual(generateCycles('2041-06-01'), ['platform']);
+  const generated = () => all(`SELECT start_date, end_date FROM cycles WHERE team_id = 'platform'
+    AND start_date >= '2041-06-01' ORDER BY start_date`);
+  const initial = generated();
+  assert.deepEqual(initial.map(row => [row.start_date, row.end_date]), [
+    ['2041-06-01', '2041-06-14'], ['2041-06-22', '2041-07-05'], ['2041-07-13', '2041-07-26'],
+  ]);
+  assert.deepEqual(generateCycles('2041-06-02'), []);
+  run("UPDATE cycle_schedules SET duration_weeks = 1, cooldown_weeks = 0 WHERE team_id = 'platform'");
+  assert.deepEqual(generateCycles('2041-06-22'), ['platform']);
+  assert.deepEqual(generated().slice(0, 3), initial.slice(0, 3));
+  assert.deepEqual({ ...generated()[3] }, { start_date: '2041-07-27', end_date: '2041-08-02' });
+  run("DELETE FROM cycle_schedules WHERE team_id = 'platform'");
+  assert.deepEqual(generateCycles('2041-08-03'), []);
+  assert.equal(one("SELECT count(*) AS count FROM cycles WHERE team_id = 'platform' AND start_date >= '2041-06-01'").count, 4);
 });

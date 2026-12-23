@@ -84,6 +84,9 @@ export function snapshot(actor) {
     SELECT 1 FROM project_teams WHERE project_id = projects.id AND team_id IN (:teams)
   ) ORDER BY projects.rowid`);
   const projects = allowedProjects.map(project => ({ ...project, can_edit: canEditProject(actor, project.id) }));
+  const projectUpdates = byTeams(`SELECT update_entry.* FROM project_updates AS update_entry WHERE EXISTS (
+    SELECT 1 FROM project_teams WHERE project_id = update_entry.project_id AND team_id IN (:teams)
+  ) ORDER BY update_entry.created_at DESC, update_entry.rowid DESC`);
   const assignable = Object.fromEntries(teams.map(team => [team.id, assignablePeople(team).filter(id =>
     actor.role !== 'guest' || id === actor.id || one('SELECT person_id FROM workspace_members WHERE person_id = ?', id))]));
   const people = new Set([actor.id, ...Object.values(assignable).flat()]);
@@ -93,6 +96,7 @@ export function snapshot(actor) {
   }
   for (const entry of activity) people.add(entry.actor_id);
   for (const entry of inbox) people.add(entry.actor_id);
+  for (const entry of projectUpdates) people.add(entry.author_id);
   for (const project of projects) {
     if (project.lead_id) people.add(project.lead_id);
   }
@@ -105,6 +109,7 @@ export function snapshot(actor) {
     teams,
     statuses: byTeams('SELECT * FROM statuses WHERE team_id IN (:teams) ORDER BY position, rowid'),
     projects,
+    projectUpdates,
     milestones: all('SELECT * FROM milestones ORDER BY target_date IS NULL, target_date, rowid').filter(milestone => projects.some(project => project.id === milestone.project_id)),
     projectTeams: byTeams('SELECT * FROM project_teams WHERE team_id IN (:teams)'),
     cycles: byTeams('SELECT * FROM cycles WHERE team_id IN (:teams) ORDER BY start_date DESC, rowid'),
@@ -142,8 +147,9 @@ export function workspaceSettings() {
       JOIN people AS person ON person.id = member.person_id ORDER BY person.name`),
     teams: all(`SELECT team.id, team.name, team.code, team.color, team.visibility,
       intake.team_id IS NOT NULL AS triage_enabled, COALESCE(intake.require_priority, 0) AS triage_requires_priority,
-      rollover.team_id IS NOT NULL AS rollover_enabled FROM teams AS team
+      rollover.team_id IS NOT NULL AS rollover_enabled, schedule.duration_weeks, schedule.cooldown_weeks, schedule.upcoming_count FROM teams AS team
       LEFT JOIN team_triage AS intake ON intake.team_id = team.id
+      LEFT JOIN cycle_schedules AS schedule ON schedule.team_id = team.id
       LEFT JOIN cycle_rollover_settings AS rollover ON rollover.team_id = team.id ORDER BY team.rowid`),
     teamMembers: all('SELECT team_id, person_id FROM team_members'),
     invitations: listInvitations(),

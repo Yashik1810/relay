@@ -30,7 +30,9 @@ This release hosts one workspace per SQLite database on the local machine. Invit
 ## Milestones and cycle rollover
 
 - Open a project and choose **Add milestone**. Set a target date, assign project issues to the milestone, and click the milestone name to filter the list. Removing a milestone keeps its issues in the project.
-- Enable rollover in **Workspace settings → Team access → Cycles**. When the next scheduled cycle begins, active issues carry forward and the prior cycle retains its closing totals. The job uses UTC dates, respects gaps between scheduled cycles, and starts with cycles ending on or after the day the setting was enabled.
+- Post an update on a project to report whether it is on track, at risk, or off track. The latest health appears in the project directory. Open **History** to see earlier updates.
+- In **Workspace settings → Team access → Cycles**, set the duration, break, and number of upcoming cycles to create automatically. The schedule uses UTC dates and appends to existing cycles. Turning generation off keeps cycles that are already on the calendar.
+- Enable rollover to carry active issues into the next scheduled cycle while keeping closing totals for the prior cycle. Rollover respects gaps and applies to cycles ending on or after the day the setting was enabled.
 
 ## Try the core workflow
 
@@ -43,4 +45,4 @@ This release hosts one workspace per SQLite database on the local machine. Invit
 
 ## Verify
 
-Run `npm test` to check invitations, live updates, access rules, triage, Inbox, milestones, and rollover with temporary databases.
+Run `npm test` to check invitations, live updates, access rules, triage, Inbox, milestones, project updates, and cycle schedules with temporary databases.

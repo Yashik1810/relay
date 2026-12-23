@@ -6,7 +6,7 @@ import { acceptInvitation, allowAuthentication, createInvitation, endSession, ne
 import { canAssign, canEditProject, canSeeTeam, canSeeViewScope, nextIssueTimestamp, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
 import { markInboxRead, notifyAssignment, notifySubscribers, setSubscription, subscribeAutomatically, updateNotification } from './notifications.mjs';
 import { configureTriage, intakeStatus, reviewTriage } from './triage.mjs';
-import { activeCycleStatus, configureRollover, hasRolledOver, removeMilestone, rollOverCycles, saveMilestone } from './planning.mjs';
+import { activeCycleStatus, configureRollover, generateCycles, hasRolledOver, removeMilestone, rollOverCycles, saveMilestone, saveProjectUpdate } from './planning.mjs';
 import { assert, date, string } from './validation.mjs';
 
 const assets = {
@@ -368,6 +368,7 @@ const server = createServer(async (req, res) => {
       }
       if (method === 'PATCH' && rollover) {
         configureRollover(rollover[1], input);
+        maintainCycles();
         publish({ teams: [rollover[1]] });
         return json(res, 200, { updated: true });
       }
@@ -376,7 +377,16 @@ const server = createServer(async (req, res) => {
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
     const milestone = path.match(/^\/api\/projects\/([a-z0-9-]+)\/milestones(?:\/([a-z0-9-]+))?$/i);
+    const projectUpdate = path.match(/^\/api\/projects\/([a-z0-9-]+)\/updates(?:\/([a-z0-9-]+))?$/i);
     const inboxRoute = path.match(/^\/api\/inbox\/([a-z0-9-]+)$/i);
+    if (projectUpdate) {
+      const [, projectId, id] = projectUpdate;
+      if (!id && method === 'POST' || id && method === 'PATCH') {
+        const result = saveProjectUpdate(actor, projectId, input, id);
+        publish({ teams: result.teams });
+        return json(res, id ? 200 : 201, { id: result.id });
+      }
+    }
     if (milestone) {
       const [, projectId, id] = milestone;
       if (id && method === 'DELETE') {
@@ -473,14 +483,14 @@ server.listen(Number(process.env.PORT || 4173), '127.0.0.1', () => {
   console.log(`Relay is running at http://127.0.0.1:${server.address().port}`);
 });
 
-function applyCycleRollover() {
+function maintainCycles() {
   try {
-    const teams = rollOverCycles();
+    const teams = [...new Set([...generateCycles(), ...rollOverCycles()])];
     if (teams.length) publish({ teams });
   } catch (error) {
-    console.error('Cycle rollover failed', error);
+    console.error('Cycle maintenance failed', error);
   }
 }
 
-applyCycleRollover();
-setInterval(applyCycleRollover, 60_000).unref();
+maintainCycles();
+setInterval(maintainCycles, 60_000).unref();
