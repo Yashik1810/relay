@@ -721,6 +721,27 @@ function stream(req, res) {
   });
 }
 
+let handleOAuthMcp;
+if (process.env.RELAY_MCP_RESOURCE_URL) {
+  const { createOAuthMcpHandler } = await import('./integrations/mcp/http.mjs');
+  const publishIssue = issue => {
+    publish({ teams: [issue.team_id] });
+    return issue;
+  };
+  handleOAuthMcp = createOAuthMcpHandler({
+    snapshot,
+    accountForEmail: email => one(`SELECT member.person_id AS id, member.role, member.workspace_id
+      FROM accounts AS account JOIN workspace_members AS member ON member.person_id = account.person_id
+      WHERE account.email = ?`, email),
+    mutations: {
+      create: (actor, input) => publishIssue(createIssue(actor, input)),
+      update: (actor, id, input) => publishIssue(editIssue(actor, id, input)),
+      archive: (actor, id, input) => publishIssue(archiveIssue(actor, id, input)),
+      comment: (actor, id, input) => publishIssue(comment(actor, id, input).issue),
+    },
+  });
+}
+
 const server = createServer(async (req, res) => {
   res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -730,6 +751,7 @@ const server = createServer(async (req, res) => {
     assert(/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host), 'Use localhost to access this workspace.', 403);
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
+    if (handleOAuthMcp && await handleOAuthMcp(req, res, path)) return;
     const method = req.method;
     if (path === '/rich-editor.js' && ['GET', 'HEAD'].includes(method)) {
       const bundle = await loadRichEditorBundle();
