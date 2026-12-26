@@ -11,7 +11,7 @@ test('rollover waits for the next cycle, preserves completion totals, and handle
   for (const [id, start, end] of [
     ['old', '2040-04-16', '2040-04-30'], ['first', '2040-05-01', '2040-05-07'],
     ['second', '2040-05-10', '2040-05-16'], ['third', '2040-05-17', '2040-05-23'],
-  ]) run("INSERT INTO cycles VALUES (?, 'studio', ?, ?, ?)", id, id, start, end);
+  ]) run("INSERT INTO cycles(id, team_id, name, start_date, end_date) VALUES (?, 'studio', ?, ?, ?)", id, id, start, end);
   run("UPDATE issues SET cycle_id = 'old' WHERE id = 'PRD-12'");
   run("UPDATE issues SET cycle_id = 'first' WHERE id IN ('PRD-18', 'PRD-17', 'PRD-16', 'PRD-15', 'PRD-11')");
   run("UPDATE issues SET archived_at = '2040-05-01T00:00:00Z' WHERE id = 'PRD-16'");

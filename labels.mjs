@@ -35,7 +35,7 @@ export function saveLabel(actor, input, id) {
   });
 }
 
-export function validateIssueLabels(value, teamId, previous = []) {
+export function validateLabels(value, teamId, previous = []) {
   assert(Array.isArray(value) && value.every(id => typeof id === 'string'), 'Choose valid labels.');
   const ids = [...new Set(value)].sort();
   for (const id of ids) {

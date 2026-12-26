@@ -8,9 +8,29 @@ export function string(value, limit, field, required = true) {
   return value.trim();
 }
 
+export function externalUrl(value) {
+  const url = URL.parse(string(value, 2048, 'URL'));
+  assert(url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && url.href.length <= 2048,
+    'Enter an HTTP or HTTPS link without embedded credentials.');
+  return url.href;
+}
+
 export function snoozeUntil(hours) {
   assert(Number.isInteger(hours) && hours > 0 && hours <= 720, 'Choose a snooze duration from 1 hour to 30 days.');
   return Date.now() + hours * 3_600_000;
+}
+
+export function snoozeDeadline(value) {
+  const now = Date.now();
+  assert(Number.isSafeInteger(value) && value > now && value <= now + 30 * 86_400_000, 'Choose a future date and time within 30 days.');
+  return value;
+}
+
+export function reactionEmoji(input) {
+  const emoji = typeof input.emoji === 'string' && input.emoji.trim();
+  assert(emoji && /^\p{RGI_Emoji}$/v.test(emoji), 'Enter one emoji.');
+  assert(typeof input.active === 'boolean', 'Choose whether to react.');
+  return emoji;
 }
 
 export function date(value, field) {

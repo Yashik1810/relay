@@ -1,19 +1,31 @@
 import { one, run, transaction } from './db.mjs';
 import { assert, date } from './validation.mjs';
-import { canEditProject } from './workspace.mjs';
+import { canEditProject, touchProject } from './workspace.mjs';
 
 export function setProjectDependency(actor, blocking, blocked, linked) {
   assert(typeof blocked === 'string' && blocked !== blocking, 'Choose a different project.');
   return transaction(() => {
     assert(canEditProject(actor, blocking) && canEditProject(actor, blocked), 'Project not found or access is limited.', 404);
-    if (!linked) return Boolean(run('DELETE FROM project_dependencies WHERE blocking_id = ? AND blocked_id = ?', blocking, blocked).changes);
+    if (!linked) {
+      const changed = Boolean(run('DELETE FROM project_dependencies WHERE blocking_id = ? AND blocked_id = ?', blocking, blocked).changes);
+      if (changed) {
+        touchProject(blocking);
+        touchProject(blocked);
+      }
+      return changed;
+    }
     const wouldCycle = one(`WITH RECURSIVE downstream(id) AS (
       SELECT ?
       UNION
       SELECT dependency.blocked_id FROM project_dependencies AS dependency JOIN downstream ON dependency.blocking_id = downstream.id
     ) SELECT 1 FROM downstream WHERE id = ?`, blocked, blocking);
     assert(!wouldCycle, 'This dependency would create a circular schedule.', 409);
-    return Boolean(run('INSERT OR IGNORE INTO project_dependencies VALUES (?, ?)', blocking, blocked).changes);
+    const changed = Boolean(run('INSERT OR IGNORE INTO project_dependencies VALUES (?, ?)', blocking, blocked).changes);
+    if (changed) {
+      touchProject(blocking);
+      touchProject(blocked);
+    }
+    return changed;
   });
 }
 
@@ -28,6 +40,7 @@ export function setProjectSchedule(actor, id, input) {
     assert(current.start_date === input.previous_start_date && current.target_date === input.previous_target_date,
       'These dates changed. Refresh the timeline and try again.', 409);
     run('UPDATE projects SET start_date = ?, target_date = ? WHERE id = ?', start, target, id);
+    touchProject(id);
     return true;
   });
 }

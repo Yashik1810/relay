@@ -46,11 +46,16 @@ export function settingsPage(settings) {
       <ul class="settings-list">${settings.teams.map(team => `<li><span class="team-badge ${team.color}" aria-hidden="true">${escape(team.code.slice(0, 2))}</span>
         <div class="settings-identity"><strong>${escape(team.name)}</strong><span>${team.visibility === 'private' ? 'Private team' : 'Visible to workspace members'} · Triage ${team.triage_enabled ? 'on' : 'off'}</span></div>
         <div class="settings-actions"><button type="button" class="button compact" data-action="team-triage" data-id="${team.id}" aria-label="Triage settings for ${escape(team.name)}">Triage</button>
+        <button type="button" class="button compact" data-action="team-triage-routing" data-id="${team.id}" aria-label="Triage routing for ${escape(team.name)}">Routing</button>
         <button type="button" class="button compact" data-action="team-rollover" data-id="${team.id}" aria-label="Cycle settings for ${escape(team.name)}">Cycles</button>
+        <button type="button" class="button compact" data-action="team-issue-rules" data-id="${team.id}" aria-label="Issue rules for ${escape(team.name)}">Issue rules</button>
+        <button type="button" class="button compact" data-action="team-response-target" data-id="${team.id}" aria-label="Request deadlines for ${escape(team.name)}">Request deadlines</button>
+        <a class="button compact" href="#team/${team.id}/recurrences" aria-label="Recurring issues for ${escape(team.name)}">Recurring issues</a>
         <button type="button" class="button compact" data-action="team-estimates" data-id="${team.id}" aria-label="Estimate settings for ${escape(team.name)}">Estimates</button>
         <a class="button compact" href="#settings/${team.id}" aria-label="Workflow settings for ${escape(team.name)}">Workflow</a>
         <a class="button compact" href="#settings/labels/${team.id}" aria-label="Labels for ${escape(team.name)}">Labels</a>
         <a class="button compact" href="#settings/templates/${team.id}" aria-label="Templates for ${escape(team.name)}">Templates</a>
+        <a class="button compact" href="#settings/intake/${team.id}" aria-label="Request forms for ${escape(team.name)}">Request forms</a>
         <button type="button" class="button compact" data-action="team-access" data-id="${team.id}" aria-label="Manage access to ${escape(team.name)}">Manage access</button></div></li>`).join('')}</ul></section>
   </div>`;
 }

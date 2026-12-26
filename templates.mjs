@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { now, one, run, transaction } from './db.mjs';
 import { estimateSettings, supportsEstimate } from './estimates.mjs';
-import { canAssign, canSeeTeam } from './workspace.mjs';
+import { activeProjectInTeam, canAssign, canSeeTeam } from './workspace.mjs';
 import { assert, string } from './validation.mjs';
 
 export function availableTemplate(actor, id, teamId) {
@@ -22,7 +22,7 @@ function normalizeConfig(actor, team, raw) {
   assert(priority === null || Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid priority.');
   assert(status === null || team && typeof status === 'string' && one("SELECT id FROM statuses WHERE id = ? AND team_id = ? AND category <> 'triage'", status, team.id), 'Choose a status in the template’s team.');
   assert(assignee === null || assignable(actor, team, assignee), 'Choose an assignee with access to the template’s team.');
-  assert(project === null || team && typeof project === 'string' && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', project, team.id), 'Choose a project in the template’s team.');
+  assert(project === null || team && typeof project === 'string' && activeProjectInTeam(project, team.id), 'Choose an active project in the template’s team.');
   assert(estimate === null || team && supportsEstimate(estimateSettings(team.id), estimate), 'Choose an estimate from the template team’s scale.');
   assert(Array.isArray(labels) && labels.length <= 200, 'Choose valid labels.');
   const labelIds = [...new Set(labels)];
@@ -86,7 +86,7 @@ export function issueTemplateInput(actor, input) {
   const defaults = { title: config.title, description: config.description, priority: config.priority };
   if (config.status_id && one("SELECT id FROM statuses WHERE id = ? AND team_id = ? AND category <> 'triage'", config.status_id, team.id)) defaults.status_id = config.status_id;
   if (assignable(actor, team, config.assignee_id)) defaults.assignee_id = config.assignee_id;
-  if (config.project_id && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', config.project_id, team.id)) defaults.project_id = config.project_id;
+  if (config.project_id && activeProjectInTeam(config.project_id, team.id)) defaults.project_id = config.project_id;
   if (supportsEstimate(estimateSettings(team.id), config.estimate)) defaults.estimate = config.estimate;
   defaults.label_ids = config.label_ids.filter(id => one('SELECT id FROM labels WHERE id = ? AND archived_at IS NULL AND (team_id IS NULL OR team_id = ?)', id, team.id));
   return { ...defaults, ...input };

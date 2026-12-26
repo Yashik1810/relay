@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { all, one, run, now, transaction } from './db.mjs';
 import { estimateSettings } from './estimates.mjs';
 import { effortPoints } from './public/estimation.js';
-import { canEditProject, nextIssueTimestamp, projectTeamIds, recordActivity } from './workspace.mjs';
+import { canEditProject, canSeeTeam, nextIssueTimestamp, projectTeamIds, recordActivity, touchProject } from './workspace.mjs';
 import { assert, date, string } from './validation.mjs';
+import { notifyProjectUpdate } from './notifications.mjs';
+import { clearProjectReminder } from './project-update-reminders.mjs';
+import { writeResourceLink } from './resource-links.mjs';
 
 export function saveMilestone(actor, projectId, input, id) {
   return transaction(() => {
@@ -19,6 +22,7 @@ export function saveMilestone(actor, projectId, input, id) {
     } else {
       run('INSERT INTO milestones VALUES (?, ?, ?, ?, ?)', milestone, projectId, name, description, target);
     }
+    touchProject(projectId);
     return { id: milestone, teams: projectTeamIds(projectId) };
   });
 }
@@ -32,6 +36,7 @@ export function removeMilestone(actor, projectId, id) {
       recordActivity(issue.id, actor.id, 'cleared the milestone when it was removed');
     }
     run('DELETE FROM milestones WHERE id = ?', id);
+    touchProject(projectId);
     return projectTeamIds(projectId);
   });
 }
@@ -55,14 +60,52 @@ export function saveProjectUpdate(actor, projectId, input, id) {
       id = randomUUID();
       const timestamp = now();
       run('INSERT INTO project_updates VALUES (?, ?, ?, ?, ?, ?, ?)', id, projectId, actor.id, health, body, timestamp, timestamp);
+      clearProjectReminder(projectId);
+      notifyProjectUpdate(actor, projectId, id);
     }
+    touchProject(projectId);
     return { id, teams: projectTeamIds(projectId) };
+  });
+}
+
+export function removeProjectUpdate(actor, projectId, id, input) {
+  return transaction(() => {
+    assert(canEditProject(actor, projectId), 'Project not found or access is limited.', 404);
+    const update = one('SELECT author_id, updated_at FROM project_updates WHERE id = ? AND project_id = ?', id, projectId);
+    assert(update && (actor.role === 'owner' || update.author_id === actor.id), 'Update not found or access is limited.', 404);
+    assert(input.if_updated_at === update.updated_at, 'This update changed. Reopen it before removing it.', 409);
+    run('DELETE FROM project_updates WHERE id = ?', id);
+    touchProject(projectId);
+    return projectTeamIds(projectId);
+  });
+}
+
+export function changeProjectResource(actor, projectId, input, id, remove = false) {
+  return transaction(() => {
+    assert(canEditProject(actor, projectId), 'Project not found or access is limited.', 404);
+    const resourceId = writeResourceLink('project', projectId, input, id, remove);
+    touchProject(projectId);
+    return { id: resourceId, teams: projectTeamIds(projectId) };
   });
 }
 
 export const cycleDay = () => now().slice(0, 10);
 export const hasRolledOver = id => Boolean(id && one('SELECT cycle_id FROM cycle_rollovers WHERE cycle_id = ?', id));
 export const activeCycleStatus = category => ['unstarted', 'started'].includes(category);
+
+export function changeCycleArchive(actor, id, input, day = cycleDay()) {
+  assert(actor.role !== 'guest', 'Only workspace members can archive or restore cycles.', 403);
+  assert(typeof input.archived === 'boolean' && Number.isInteger(input.version), 'Choose a cycle and its current version.');
+  return transaction(() => {
+    const cycle = one('SELECT * FROM cycles WHERE id = ?', id);
+    assert(cycle && canSeeTeam(actor, cycle.team_id), 'Cycle not found.', 404);
+    assert(cycle.version === input.version && Boolean(cycle.archived_at) !== input.archived, 'This cycle changed. Reopen it before trying again.', 409);
+    assert(!input.archived || cycle.end_date < day, 'Only past cycles can be archived.', 409);
+    const archivedAt = input.archived ? now() : null;
+    run('UPDATE cycles SET archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ?', archivedAt, now(), id);
+    return { ...cycle, archived_at: archivedAt, version: cycle.version + 1 };
+  });
+}
 
 export function configureRollover(teamId, input) {
   assert(typeof input.enabled === 'boolean', 'Choose whether cycle rollover is enabled.');
@@ -109,7 +152,8 @@ export function generateCycles(day = cycleDay()) {
       while (start && future < schedule.upcoming_count && created < 100) {
         const end = addDays(start, schedule.duration_weeks * 7 - 1);
         if (!end) break;
-        run('INSERT INTO cycles VALUES (?, ?, ?, ?, ?)', randomUUID(), team, `Cycle ${++number}`, start, end);
+        run('INSERT INTO cycles(id, team_id, name, start_date, end_date, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          randomUUID(), team, `Cycle ${++number}`, start, end, now());
         if (start > day) future += 1;
         start = addDays(end, 1 + schedule.cooldown_weeks * 7);
         created += 1;
@@ -123,18 +167,18 @@ export function generateCycles(day = cycleDay()) {
 export function rollOverCycles(day = cycleDay()) {
   return transaction(() => {
     const ready = all(`SELECT cycle.id, cycle.team_id, (
-       SELECT next.id FROM cycles AS next WHERE next.team_id = cycle.team_id AND next.start_date > cycle.end_date
+       SELECT next.id FROM cycles AS next WHERE next.team_id = cycle.team_id AND next.start_date > cycle.end_date AND next.archived_at IS NULL
        ORDER BY next.start_date LIMIT 1
       ) AS next_id FROM cycles AS cycle
       JOIN cycle_rollover_settings AS setting ON setting.team_id = cycle.team_id
-      WHERE cycle.end_date >= setting.enabled_from AND cycle.end_date < ?
+      WHERE cycle.end_date >= setting.enabled_from AND cycle.end_date < ? AND cycle.archived_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM cycle_rollovers WHERE cycle_id = cycle.id) ORDER BY cycle.end_date`, day);
     const affected = new Set();
     for (const cycle of ready) {
       const next = one('SELECT name FROM cycles WHERE id = ? AND start_date <= ?', cycle.next_id, day);
       if (!next) continue;
       const issues = all(`SELECT issue.id, issue.updated_at, issue.estimate, status.category FROM issues AS issue
-        JOIN statuses AS status ON status.id = issue.status_id WHERE issue.cycle_id = ? AND issue.archived_at IS NULL`, cycle.id);
+        JOIN statuses AS status ON status.id = issue.status_id WHERE issue.cycle_id = ? AND issue.archived_at IS NULL AND issue.deleted_at IS NULL`, cycle.id);
       const carry = issues.filter(issue => activeCycleStatus(issue.category));
       const completed = issues.filter(issue => issue.category === 'completed');
       const settings = estimateSettings(cycle.team_id);

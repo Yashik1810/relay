@@ -85,12 +85,13 @@ export function removeWorkflowStatus(actor, teamId, id, replacementId) {
       recordActivity(issue.id, actor.id, `moved this issue to ${replacement.name} after a workflow change`);
     }
     remapStatusFilters(status, replacement.id);
+    run('UPDATE team_issue_rules SET close_status_id = ?, version = version + 1 WHERE close_status_id = ?', replacement.id, id);
     run('DELETE FROM statuses WHERE id = ?', id);
   });
 }
 
 function remapStatusFilters(status, replacementId) {
-  run(`UPDATE views SET config = json_set(config, '$.filters.status', ?)
+  run(`UPDATE views SET config = json_set(config, '$.filters.status', ?), version = version + 1
     WHERE json_extract(config, '$.filters.status') = ? OR (
       json_extract(config, '$.filters.status') = ? AND (
         json_extract(config, '$.scope') = 'team/' || ? OR

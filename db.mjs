@@ -4,11 +4,11 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const filename = process.env.RELAY_DB || fileURLToPath(new URL('./data/relay.sqlite', import.meta.url));
-if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true });
-export const db = new DatabaseSync(filename);
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  PRAGMA busy_timeout = 5000;
+const readOnly = process.env.RELAY_DB_READ_ONLY === '1';
+if (!readOnly && filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true });
+export const db = new DatabaseSync(filename, { readOnly });
+db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+if (!readOnly) db.exec(`
   PRAGMA journal_mode = WAL;
 
   CREATE TABLE IF NOT EXISTS people (
@@ -38,6 +38,11 @@ db.exec(`
     CHECK(blocking_id <> blocked_id)
   );
   CREATE INDEX IF NOT EXISTS dependencies_by_blocked ON project_dependencies(blocked_id);
+  CREATE TABLE IF NOT EXISTS project_resources (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, url TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS resources_by_project ON project_resources(project_id);
   CREATE TABLE IF NOT EXISTS cycles (
     id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), name TEXT NOT NULL,
     start_date TEXT NOT NULL, end_date TEXT NOT NULL, UNIQUE(team_id, id)
@@ -55,6 +60,16 @@ db.exec(`
     FOREIGN KEY(project_id, team_id) REFERENCES project_teams(project_id, team_id),
     FOREIGN KEY(team_id, cycle_id) REFERENCES cycles(team_id, id)
   );
+  CREATE TABLE IF NOT EXISTS home_resources (
+    id TEXT PRIMARY KEY, team_id TEXT REFERENCES teams(id) ON DELETE CASCADE,
+    issue_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, url TEXT, name TEXT,
+    pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned IN (0, 1)), updated_at TEXT NOT NULL,
+    CHECK((issue_id IS NOT NULL) + (project_id IS NOT NULL) + (url IS NOT NULL) = 1)
+  );
+  CREATE INDEX IF NOT EXISTS home_resources_by_team ON home_resources(team_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS home_resources_issue ON home_resources(COALESCE(team_id, ''), issue_id) WHERE issue_id IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS home_resources_project ON home_resources(COALESCE(team_id, ''), project_id) WHERE project_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS issue_labels (
     issue_id TEXT REFERENCES issues(id), label_id TEXT REFERENCES labels(id), PRIMARY KEY(issue_id, label_id)
   );
@@ -98,7 +113,7 @@ function day(offset) {
   return new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
 }
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   if (one('SELECT id FROM teams LIMIT 1')) return;
   for (const person of [
     ['mira', 'Mira Shah', 'MS', 'rose'], ['leo', 'Leo Morgan', 'LM', 'blue'],
@@ -136,7 +151,7 @@ transaction(() => {
     ['studio-12', 'studio', 'Cycle 12', day(-17), day(-4)], ['studio-13', 'studio', 'Cycle 13', day(-3), day(10)],
     ['studio-14', 'studio', 'Cycle 14', day(11), day(24)], ['platform-7', 'platform', 'Cycle 7', day(-3), day(10)],
     ['platform-8', 'platform', 'Cycle 8', day(11), day(24)],
-  ]) run('INSERT INTO cycles VALUES (?, ?, ?, ?, ?)', ...cycle);
+  ]) run('INSERT INTO cycles(id, team_id, name, start_date, end_date) VALUES (?, ?, ?, ?, ?)', ...cycle);
 
   const issues = [
     ['PRD-18', 'studio', 'Design the welcome checklist', 'progress', 2, 'mira', 'onboarding', 'studio-13', 'design', 'Define the steps a new workspace needs to get started. Include a way to skip steps that are optional.', day(4)],
@@ -168,7 +183,7 @@ transaction(() => {
   run('INSERT INTO views(id, name, config) VALUES (?, ?, ?)', 'high-priority', 'High priority', JSON.stringify({ scope: 'issues', tab: 'all', layout: 'list', filters: { priority: 'high' } }));
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS workspace (
       id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL
@@ -187,6 +202,17 @@ transaction(() => {
       team_id TEXT NOT NULL REFERENCES teams(id), person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
       PRIMARY KEY(team_id, person_id)
     );
+    CREATE TABLE IF NOT EXISTS issue_drafts (
+      owner_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      id TEXT NOT NULL,
+      team_id TEXT NOT NULL REFERENCES teams(id),
+      values_json TEXT,
+      version INTEGER NOT NULL,
+      updated_at TEXT NOT NULL,
+      submitted_issue_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE SET NULL,
+      PRIMARY KEY(owner_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS issue_drafts_active ON issue_drafts(owner_id, updated_at DESC) WHERE values_json IS NOT NULL;
     CREATE TABLE IF NOT EXISTS favorites (
       person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
       kind TEXT NOT NULL CHECK(kind IN ('issue', 'team', 'project', 'cycle', 'view', 'initiative')),
@@ -211,33 +237,91 @@ transaction(() => {
   if (!all('PRAGMA table_info(teams)').some(column => column.name === 'visibility')) {
     db.exec("ALTER TABLE teams ADD COLUMN visibility TEXT NOT NULL DEFAULT 'workspace' CHECK(visibility IN ('workspace', 'private'))");
   }
-  if (!all('PRAGMA table_info(views)').some(column => column.name === 'owner_id')) {
+  const viewColumns = new Set(all('PRAGMA table_info(views)').map(column => column.name));
+  if (!viewColumns.has('owner_id')) {
     db.exec('ALTER TABLE views ADD COLUMN owner_id TEXT REFERENCES people(id)');
     run('UPDATE views SET owner_id = ?', legacyOwner);
   }
+  if (!viewColumns.has('visibility')) db.exec("ALTER TABLE views ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'workspace', 'team'))");
+  if (!viewColumns.has('share_team_id')) db.exec('ALTER TABLE views ADD COLUMN share_team_id TEXT REFERENCES teams(id)');
+  if (!viewColumns.has('version')) db.exec('ALTER TABLE views ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   const columns = new Set(all('PRAGMA table_info(issues)').map(column => column.name));
   if (!columns.has('triage_snoozed_until')) db.exec('ALTER TABLE issues ADD COLUMN triage_snoozed_until INTEGER');
   if (!columns.has('duplicate_of_id')) db.exec('ALTER TABLE issues ADD COLUMN duplicate_of_id TEXT REFERENCES issues(id)');
+  if (!columns.has('duplicate_previous_status_id')) db.exec('ALTER TABLE issues ADD COLUMN duplicate_previous_status_id TEXT');
+  if (!columns.has('deleted_at')) db.exec('ALTER TABLE issues ADD COLUMN deleted_at INTEGER');
+  db.exec('CREATE INDEX IF NOT EXISTS issues_deleted_at ON issues(deleted_at) WHERE deleted_at IS NOT NULL');
+  const activityColumns = new Set(all('PRAGMA table_info(activity)').map(column => column.name));
+  if (!activityColumns.has('revision')) db.exec('ALTER TABLE activity ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
+  if (!activityColumns.has('edited_at')) db.exec('ALTER TABLE activity ADD COLUMN edited_at TEXT');
+  if (!activityColumns.has('deleted_at')) db.exec('ALTER TABLE activity ADD COLUMN deleted_at TEXT');
+  if (!activityColumns.has('reply_to_id')) db.exec('ALTER TABLE activity ADD COLUMN reply_to_id INTEGER REFERENCES activity(id)');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS activity_replies ON activity(reply_to_id) WHERE reply_to_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS comment_versions (
+      activity_id INTEGER NOT NULL REFERENCES activity(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(activity_id, revision)
+    );
+    CREATE TABLE IF NOT EXISTS comment_reactions (
+      activity_id INTEGER NOT NULL REFERENCES activity(id) ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      emoji TEXT NOT NULL,
+      PRIMARY KEY(activity_id, person_id, emoji)
+    );
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS team_triage (
       team_id TEXT PRIMARY KEY REFERENCES teams(id),
       require_priority INTEGER NOT NULL CHECK(require_priority IN (0, 1))
     );
+    CREATE TABLE IF NOT EXISTS team_triage_routing (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+      rules_json TEXT NOT NULL,
+      cursors_json TEXT NOT NULL DEFAULT '{}',
+      version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS triage_coverage_assignments (
+      issue_id TEXT PRIMARY KEY REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      team_id TEXT NOT NULL REFERENCES team_triage_routing(team_id) ON DELETE CASCADE,
+      rule_id TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS triage_coverage_by_team ON triage_coverage_assignments(team_id, rule_id);
+    CREATE TRIGGER IF NOT EXISTS triage_coverage_released AFTER UPDATE OF assignee_id, status_id, team_id, archived_at, deleted_at ON issues
+    WHEN OLD.assignee_id IS NOT NEW.assignee_id OR OLD.status_id IS NOT NEW.status_id OR OLD.team_id IS NOT NEW.team_id
+      OR OLD.archived_at IS NOT NEW.archived_at OR OLD.deleted_at IS NOT NEW.deleted_at BEGIN
+      DELETE FROM triage_coverage_assignments WHERE issue_id = NEW.id;
+    END;
     CREATE TABLE IF NOT EXISTS issue_subscriptions (
       issue_id TEXT NOT NULL REFERENCES issues(id), person_id TEXT NOT NULL REFERENCES people(id),
       subscribed INTEGER NOT NULL CHECK(subscribed IN (0, 1)), PRIMARY KEY(issue_id, person_id)
     );
     CREATE INDEX IF NOT EXISTS issue_subscriptions_person ON issue_subscriptions(person_id, subscribed);
+  `);
+  const inboxColumns = all('PRAGMA table_info(inbox_notifications)');
+  const inboxHasSource = inboxColumns.some(column => column.name === 'activity_id');
+  const upgradeInbox = inboxColumns.length && !one("SELECT sql FROM sqlite_schema WHERE name = 'inbox_notifications'").sql.includes("'auto_archived'");
+  if (upgradeInbox) db.exec('ALTER TABLE inbox_notifications RENAME TO inbox_notifications_legacy');
+  db.exec(`
     CREATE TABLE IF NOT EXISTS inbox_notifications (
       issue_id TEXT NOT NULL REFERENCES issues(id), person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
-      actor_id TEXT NOT NULL REFERENCES workspace_members(person_id),
-      kind TEXT NOT NULL CHECK(kind IN ('assigned', 'comment', 'completed', 'canceled')),
-      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER,
+      actor_id TEXT NOT NULL REFERENCES people(id),
+      kind TEXT NOT NULL CHECK(kind IN ('assigned', 'comment', 'completed', 'canceled', 'mention', 'reply', 'auto_closed', 'auto_archived')),
+      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER, activity_id INTEGER REFERENCES activity(id),
       PRIMARY KEY(issue_id, person_id)
     );
+  `);
+  if (upgradeInbox) db.exec(`
+    INSERT INTO inbox_notifications(issue_id, person_id, actor_id, kind, updated_at, read_at, snoozed_until, activity_id)
+      SELECT issue_id, person_id, actor_id, kind, updated_at, read_at, snoozed_until, ${inboxHasSource ? 'activity_id' : 'NULL'} FROM inbox_notifications_legacy;
+    DROP TABLE inbox_notifications_legacy;
+  `);
+  db.exec(`
     CREATE INDEX IF NOT EXISTS inbox_notifications_person ON inbox_notifications(person_id, updated_at DESC);
   `);
   if (!columns.has('triage_snoozed_until')) db.exec(`
@@ -246,7 +330,7 @@ transaction(() => {
   `);
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   const columns = new Set(all('PRAGMA table_info(statuses)').map(column => column.name));
   if (!columns.has('color')) db.exec("ALTER TABLE statuses ADD COLUMN color TEXT NOT NULL DEFAULT 'default'");
   if (!columns.has('description')) db.exec("ALTER TABLE statuses ADD COLUMN description TEXT NOT NULL DEFAULT ''");
@@ -264,7 +348,7 @@ transaction(() => {
   `);
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS milestones (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL,
@@ -304,7 +388,7 @@ transaction(() => {
   db.exec('CREATE INDEX IF NOT EXISTS issues_milestone ON issues(milestone_id)');
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   if (!all('PRAGMA table_info(issues)').some(column => column.name === 'estimate')) {
     db.exec('ALTER TABLE issues ADD COLUMN estimate INTEGER CHECK(estimate BETWEEN 0 AND 64)');
   }
@@ -322,7 +406,7 @@ transaction(() => {
   )`);
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS issue_templates (
       id TEXT PRIMARY KEY,
@@ -345,10 +429,22 @@ transaction(() => {
   }
 });
 
-transaction(() => {
+if (!readOnly) transaction(() => {
   const projectColumns = new Set(all('PRAGMA table_info(projects)').map(column => column.name));
   if (!projectColumns.has('start_date')) db.exec('ALTER TABLE projects ADD COLUMN start_date TEXT');
   if (!projectColumns.has('priority')) db.exec('ALTER TABLE projects ADD COLUMN priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN 0 AND 4)');
+  if (!projectColumns.has('archived_at')) db.exec('ALTER TABLE projects ADD COLUMN archived_at TEXT');
+  if (!projectColumns.has('deleted_at')) db.exec('ALTER TABLE projects ADD COLUMN deleted_at INTEGER');
+  if (!projectColumns.has('version')) db.exec('ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+  if (!projectColumns.has('updated_at')) {
+    db.exec('ALTER TABLE projects ADD COLUMN updated_at TEXT');
+    run('UPDATE projects SET updated_at = ?', now());
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS projects_deleted_at ON projects(deleted_at) WHERE deleted_at IS NOT NULL');
+  const cycleColumns = new Set(all('PRAGMA table_info(cycles)').map(column => column.name));
+  if (!cycleColumns.has('archived_at')) db.exec('ALTER TABLE cycles ADD COLUMN archived_at TEXT');
+  if (!cycleColumns.has('updated_at')) db.exec('ALTER TABLE cycles ADD COLUMN updated_at TEXT');
+  if (!cycleColumns.has('version')) db.exec('ALTER TABLE cycles ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
   db.exec(`
     CREATE TABLE IF NOT EXISTS initiatives (
       id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, name TEXT NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL,
@@ -368,6 +464,14 @@ transaction(() => {
     CREATE INDEX IF NOT EXISTS initiative_activity_index ON initiative_activity(initiative_id, id DESC);
   `);
   if (!all('PRAGMA table_info(initiative_activity)').some(column => column.name === 'project_id')) db.exec('ALTER TABLE initiative_activity ADD COLUMN project_id TEXT REFERENCES projects(id)');
+  const initiativeColumns = new Set(all('PRAGMA table_info(initiatives)').map(column => column.name));
+  if (!initiativeColumns.has('deleted_at')) db.exec('ALTER TABLE initiatives ADD COLUMN deleted_at INTEGER');
+  if (!initiativeColumns.has('version')) db.exec('ALTER TABLE initiatives ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+  db.exec('CREATE INDEX IF NOT EXISTS initiatives_deleted_at ON initiatives(deleted_at) WHERE deleted_at IS NOT NULL');
+  if (!all('PRAGMA table_info(workspace)').some(column => column.name === 'last_initiative_number')) {
+    db.exec('ALTER TABLE workspace ADD COLUMN last_initiative_number INTEGER NOT NULL DEFAULT 0');
+    db.exec('UPDATE workspace SET last_initiative_number = (SELECT COALESCE(MAX(number), 0) FROM initiatives) WHERE id = 1');
+  }
   const favorites = one("SELECT sql FROM sqlite_schema WHERE name = 'favorites'");
   if (!favorites.sql.includes("'initiative'")) db.exec(`
     CREATE TABLE favorites_with_initiatives (
@@ -379,4 +483,421 @@ transaction(() => {
     DROP TABLE favorites;
     ALTER TABLE favorites_with_initiatives RENAME TO favorites;
   `);
+});
+
+if (!readOnly) db.exec(`
+  INSERT OR IGNORE INTO people VALUES ('issue-rules', 'Issue automation', 'IA', 'blue');
+  CREATE TABLE IF NOT EXISTS team_issue_rules (
+    team_id TEXT PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+    close_days INTEGER CHECK(close_days BETWEEN 1 AND 3650),
+    close_status_id TEXT REFERENCES statuses(id) ON DELETE SET NULL,
+    archive_days INTEGER CHECK(archive_days BETWEEN 1 AND 3650),
+    version INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    uploader_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+    name TEXT NOT NULL,
+    preview_type TEXT,
+    contents BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    staged INTEGER NOT NULL DEFAULT 1 CHECK(staged IN (0, 1))
+  );
+  CREATE INDEX IF NOT EXISTS attachments_pending ON attachments(uploader_id, created_at) WHERE staged = 1;
+  CREATE TABLE IF NOT EXISTS description_attachments (
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    PRIMARY KEY(issue_id, attachment_id)
+  );
+  CREATE INDEX IF NOT EXISTS description_attachment_sources ON description_attachments(attachment_id);
+  CREATE TABLE IF NOT EXISTS comment_attachments (
+    activity_id INTEGER NOT NULL REFERENCES activity(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    PRIMARY KEY(activity_id, revision, attachment_id)
+  );
+  CREATE INDEX IF NOT EXISTS comment_attachment_sources ON comment_attachments(attachment_id);
+  CREATE TABLE IF NOT EXISTS draft_attachments (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+    FOREIGN KEY(owner_id, draft_id) REFERENCES issue_drafts(owner_id, id) ON DELETE CASCADE,
+    PRIMARY KEY(owner_id, draft_id, attachment_id)
+  );
+  CREATE INDEX IF NOT EXISTS draft_attachment_sources ON draft_attachments(attachment_id);
+  CREATE TABLE IF NOT EXISTS issue_recurrences (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL UNIQUE REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+    rule_json TEXT NOT NULL,
+    next_index INTEGER NOT NULL,
+    next_run INTEGER,
+    generated_count INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT,
+    version INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX IF NOT EXISTS issue_recurrences_due ON issue_recurrences(next_run) WHERE paused = 0;
+  CREATE TABLE IF NOT EXISTS issue_occurrences (
+    schedule_id TEXT NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    issue_id TEXT UNIQUE REFERENCES issues(id) ON UPDATE CASCADE ON DELETE SET NULL,
+    source_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE SET NULL,
+    PRIMARY KEY(schedule_id, scheduled_at)
+  );
+`);
+
+if (!readOnly) db.exec(`
+  CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY, parent_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+    scope_kind TEXT CHECK(scope_kind IN ('workspace', 'team', 'project', 'initiative')), scope_id TEXT,
+    audience TEXT NOT NULL CHECK(audience IN ('private', 'scope')),
+    title TEXT NOT NULL, icon TEXT NOT NULL, body TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    published_at TEXT, archived_at TEXT, deleted_at INTEGER,
+    CHECK ((parent_id IS NULL) = (scope_kind IS NOT NULL)),
+    CHECK ((scope_kind IS NULL OR scope_kind = 'workspace') = (scope_id IS NULL))
+  );
+  CREATE INDEX IF NOT EXISTS documents_by_parent ON documents(parent_id);
+  CREATE INDEX IF NOT EXISTS documents_by_scope ON documents(scope_kind, scope_id);
+  CREATE INDEX IF NOT EXISTS documents_deleted_at ON documents(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS document_shares (
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('viewer', 'editor')), PRIMARY KEY(document_id, person_id)
+  );
+  CREATE TABLE IF NOT EXISTS document_visits (
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    visited_at TEXT NOT NULL, PRIMARY KEY(document_id, person_id)
+  );
+  CREATE TABLE IF NOT EXISTS document_favorites (
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    PRIMARY KEY(document_id, person_id)
+  );
+  CREATE TABLE IF NOT EXISTS document_revisions (
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL,
+    author_id TEXT NOT NULL REFERENCES workspace_members(person_id), title TEXT NOT NULL, icon TEXT NOT NULL,
+    body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(document_id, version)
+  );
+  CREATE TABLE IF NOT EXISTS document_revision_attachments (
+    document_id TEXT NOT NULL, version INTEGER NOT NULL, attachment_id TEXT NOT NULL REFERENCES attachments(id),
+    FOREIGN KEY(document_id, version) REFERENCES document_revisions(document_id, version) ON DELETE CASCADE,
+    PRIMARY KEY(document_id, version, attachment_id)
+  );
+  CREATE INDEX IF NOT EXISTS document_attachment_sources ON document_revision_attachments(attachment_id);
+  CREATE TABLE IF NOT EXISTS document_comments (
+    id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    author_id TEXT NOT NULL REFERENCES workspace_members(person_id), body TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX IF NOT EXISTS document_comment_sources ON document_comments(document_id, created_at);
+  CREATE TABLE IF NOT EXISTS document_comment_reactions (
+    comment_id TEXT NOT NULL REFERENCES document_comments(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL, PRIMARY KEY(comment_id, person_id, emoji)
+  );
+  CREATE TABLE IF NOT EXISTS document_notifications (
+    id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    comment_id TEXT REFERENCES document_comments(id) ON DELETE CASCADE,
+    actor_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+    updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER,
+    PRIMARY KEY(id, person_id)
+  );
+  CREATE INDEX IF NOT EXISTS document_notifications_person ON document_notifications(person_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS document_notifications_document ON document_notifications(document_id);
+  CREATE INDEX IF NOT EXISTS document_notifications_comment ON document_notifications(comment_id);
+`);
+
+if (!readOnly) db.exec(`
+  INSERT OR IGNORE INTO people VALUES ('intake-forms', 'Request form', 'RF', 'purple');
+  CREATE TABLE IF NOT EXISTS intake_forms (
+    id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES workspace_members(person_id),
+    draft_json TEXT NOT NULL, published_json TEXT, version INTEGER NOT NULL DEFAULT 1, published_version INTEGER,
+    link_token TEXT UNIQUE, archived_at TEXT, updated_at TEXT NOT NULL,
+    CHECK((published_json IS NULL) = (published_version IS NULL))
+  );
+  CREATE INDEX IF NOT EXISTS intake_forms_team ON intake_forms(team_id, updated_at DESC);
+  CREATE TABLE IF NOT EXISTS intake_submissions (
+    form_id TEXT NOT NULL REFERENCES intake_forms(id) ON DELETE RESTRICT,
+    request_id TEXT NOT NULL, channel TEXT NOT NULL CHECK(channel IN ('workspace', 'shared_link')),
+    submitter_id TEXT REFERENCES workspace_members(person_id), submitted_at TEXT NOT NULL,
+    issue_id TEXT UNIQUE REFERENCES issues(id) ON UPDATE CASCADE ON DELETE SET NULL,
+    form_version INTEGER NOT NULL, form_name TEXT NOT NULL, answers_json TEXT NOT NULL,
+    contact_name TEXT, contact_email TEXT, PRIMARY KEY(form_id, request_id)
+  );
+  CREATE TRIGGER IF NOT EXISTS intake_submission_forget_contact AFTER UPDATE OF issue_id ON intake_submissions
+  WHEN NEW.issue_id IS NULL BEGIN
+    UPDATE intake_submissions SET answers_json = '[]', contact_name = NULL, contact_email = NULL
+      WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+  END;
+  CREATE TABLE IF NOT EXISTS customer_accounts (
+    id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, website TEXT, notes TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(team_id, name COLLATE NOCASE)
+  );
+  CREATE TABLE IF NOT EXISTS customer_request_links (
+    form_id TEXT NOT NULL, request_id TEXT NOT NULL, customer_id TEXT REFERENCES customer_accounts(id) ON DELETE SET NULL,
+    target_issue_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE SET NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (form_id, request_id),
+    FOREIGN KEY (form_id, request_id) REFERENCES intake_submissions(form_id, request_id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS customer_requests_by_target ON customer_request_links(target_issue_id);
+  CREATE INDEX IF NOT EXISTS customer_requests_by_account ON customer_request_links(customer_id);
+  CREATE TRIGGER IF NOT EXISTS customer_request_target_removed AFTER UPDATE OF target_issue_id ON customer_request_links
+  WHEN NEW.target_issue_id IS NULL AND OLD.target_issue_id IS NOT NULL AND OLD.version = NEW.version BEGIN
+    UPDATE customer_request_links SET version = version + 1 WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS customer_request_forget_links AFTER UPDATE OF issue_id ON intake_submissions
+  WHEN NEW.issue_id IS NULL BEGIN
+    DELETE FROM customer_request_links WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+  END;
+`);
+
+if (!readOnly && !all('PRAGMA table_info(intake_submissions)').some(column => column.name === 'submitted_title')) transaction(() => {
+  db.exec('ALTER TABLE intake_submissions ADD COLUMN submitted_title TEXT');
+  db.exec('UPDATE intake_submissions SET submitted_title = (SELECT title FROM issues WHERE id = intake_submissions.issue_id)');
+  db.exec(`CREATE TRIGGER intake_submission_forget_title AFTER UPDATE OF issue_id ON intake_submissions
+    WHEN NEW.issue_id IS NULL BEGIN
+      UPDATE intake_submissions SET submitted_title = NULL WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+    END;`);
+});
+
+if (!readOnly && !all('PRAGMA table_info(customer_accounts)').some(column => column.name === 'archived_at')) {
+  db.exec('ALTER TABLE customer_accounts ADD COLUMN archived_at TEXT');
+}
+
+if (!readOnly) db.exec(`
+  CREATE TABLE IF NOT EXISTS customer_followup_links (
+    form_id TEXT NOT NULL, request_id TEXT NOT NULL, token TEXT UNIQUE, submission_proof TEXT, version INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(form_id, request_id),
+    FOREIGN KEY(form_id, request_id) REFERENCES intake_submissions(form_id, request_id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS customer_request_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, form_id TEXT NOT NULL, request_id TEXT NOT NULL,
+    message_key TEXT NOT NULL, author_id TEXT REFERENCES workspace_members(person_id),
+    author_role TEXT NOT NULL CHECK(author_role IN ('reviewer', 'requester')), body TEXT NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(form_id, request_id, message_key),
+    FOREIGN KEY(form_id, request_id) REFERENCES intake_submissions(form_id, request_id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS request_messages_by_request ON customer_request_messages(form_id, request_id, id);
+  CREATE TABLE IF NOT EXISTS customer_request_reads (
+    form_id TEXT NOT NULL, request_id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    seen_through INTEGER NOT NULL, PRIMARY KEY(form_id, request_id, person_id),
+    FOREIGN KEY(form_id, request_id) REFERENCES intake_submissions(form_id, request_id) ON DELETE CASCADE
+  );
+  CREATE TRIGGER IF NOT EXISTS customer_request_forget_followup AFTER UPDATE OF issue_id ON intake_submissions
+  WHEN NEW.issue_id IS NULL BEGIN
+    DELETE FROM customer_followup_links WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+    DELETE FROM customer_request_messages WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+    DELETE FROM customer_request_reads WHERE form_id = NEW.form_id AND request_id = NEW.request_id;
+  END;
+`);
+
+if (!readOnly && !all('PRAGMA table_info(customer_followup_links)').some(column => column.name === 'submission_proof')) {
+  db.exec('ALTER TABLE customer_followup_links ADD COLUMN submission_proof TEXT');
+}
+
+if (!readOnly) db.exec(`
+  CREATE TABLE IF NOT EXISTS team_response_rules (
+    team_id TEXT PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+    response_hours INTEGER CHECK(response_hours BETWEEN 1 AND 720),
+    reminder_hours INTEGER CHECK(reminder_hours BETWEEN 1 AND 719),
+    version INTEGER NOT NULL DEFAULT 1,
+    CHECK(reminder_hours IS NULL OR response_hours IS NOT NULL AND reminder_hours < response_hours)
+  );
+  CREATE TABLE IF NOT EXISTS request_response_targets (
+    issue_id TEXT PRIMARY KEY REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    due_at INTEGER NOT NULL, remind_at INTEGER, responded_at INTEGER,
+    reminder_sent_at INTEGER, breach_sent_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS request_response_pending ON request_response_targets(due_at) WHERE responded_at IS NULL;
+  CREATE TABLE IF NOT EXISTS request_response_alerts (
+    id TEXT NOT NULL, issue_id TEXT NOT NULL REFERENCES request_response_targets(issue_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('response_due_soon', 'response_overdue')),
+    updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER,
+    PRIMARY KEY(id, person_id), UNIQUE(issue_id, person_id, kind)
+  );
+  CREATE INDEX IF NOT EXISTS response_alerts_by_person ON request_response_alerts(person_id, updated_at DESC);
+`);
+
+if (!readOnly) transaction(() => {
+  const columns = new Set(all('PRAGMA table_info(team_response_rules)').map(column => column.name));
+  if (!columns.has('business_schedule')) db.exec('ALTER TABLE team_response_rules ADD COLUMN business_schedule TEXT');
+  if (!columns.has('resolution_hours')) db.exec('ALTER TABLE team_response_rules ADD COLUMN resolution_hours INTEGER');
+  if (!columns.has('resolution_reminder_hours')) db.exec('ALTER TABLE team_response_rules ADD COLUMN resolution_reminder_hours INTEGER');
+  if (!all('PRAGMA table_info(customer_request_links)').some(column => column.name === 'target_linked_at')) {
+    db.exec('ALTER TABLE customer_request_links ADD COLUMN target_linked_at INTEGER');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS request_resolution_targets (
+      issue_id TEXT PRIMARY KEY REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      due_at INTEGER NOT NULL, remind_at INTEGER, started_at INTEGER NOT NULL,
+      reminder_sent_at INTEGER, breach_sent_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS request_resolution_pending ON request_resolution_targets(due_at);
+    CREATE TABLE IF NOT EXISTS issue_resolution_times (
+      issue_id TEXT PRIMARY KEY REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      completed_at INTEGER, duplicate_linked_at INTEGER
+    );
+    CREATE TRIGGER IF NOT EXISTS issue_resolution_created AFTER INSERT ON issues
+    WHEN EXISTS (SELECT 1 FROM statuses WHERE id = NEW.status_id AND category = 'completed') OR NEW.duplicate_of_id IS NOT NULL BEGIN
+      INSERT INTO issue_resolution_times VALUES (NEW.id,
+        CASE WHEN EXISTS (SELECT 1 FROM statuses WHERE id = NEW.status_id AND category = 'completed') THEN CAST(ROUND(unixepoch(NEW.updated_at, 'subsec') * 1000) AS INTEGER) END,
+        CASE WHEN NEW.duplicate_of_id IS NOT NULL THEN CAST(ROUND(unixepoch(NEW.updated_at, 'subsec') * 1000) AS INTEGER) END);
+    END;
+    CREATE TRIGGER IF NOT EXISTS issue_resolution_changed AFTER UPDATE OF status_id, duplicate_of_id ON issues
+    WHEN OLD.status_id IS NOT NEW.status_id OR OLD.duplicate_of_id IS NOT NEW.duplicate_of_id BEGIN
+      INSERT INTO issue_resolution_times VALUES (NEW.id,
+        CASE WHEN EXISTS (SELECT 1 FROM statuses WHERE id = NEW.status_id AND category = 'completed') THEN CAST(ROUND(unixepoch(NEW.updated_at, 'subsec') * 1000) AS INTEGER) END,
+        CASE WHEN NEW.duplicate_of_id IS NOT NULL THEN CAST(ROUND(unixepoch(NEW.updated_at, 'subsec') * 1000) AS INTEGER) END)
+      ON CONFLICT(issue_id) DO UPDATE SET
+        completed_at = CASE WHEN excluded.completed_at IS NULL THEN NULL
+          WHEN EXISTS (SELECT 1 FROM statuses WHERE id = OLD.status_id AND category = 'completed') THEN COALESCE(completed_at, excluded.completed_at)
+          ELSE excluded.completed_at END,
+        duplicate_linked_at = CASE WHEN OLD.duplicate_of_id IS NEW.duplicate_of_id THEN duplicate_linked_at ELSE excluded.duplicate_linked_at END;
+    END;
+    INSERT OR IGNORE INTO issue_resolution_times
+      SELECT issue.id,
+        CASE WHEN status.category = 'completed' THEN CAST(ROUND(unixepoch(issue.updated_at, 'subsec') * 1000) AS INTEGER) END,
+        CASE WHEN issue.duplicate_of_id IS NOT NULL THEN CAST(ROUND(unixepoch(issue.updated_at, 'subsec') * 1000) AS INTEGER) END
+      FROM issues AS issue JOIN statuses AS status ON status.id = issue.status_id
+      WHERE status.category = 'completed' OR issue.duplicate_of_id IS NOT NULL;
+  `);
+  const alerts = one("SELECT sql FROM sqlite_schema WHERE name = 'request_response_alerts'");
+  if (!alerts.sql.includes("'resolution_overdue'")) db.exec(`
+    ALTER TABLE request_response_alerts RENAME TO previous_response_alerts;
+    CREATE TABLE request_response_alerts (
+      id TEXT NOT NULL, issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('response_due_soon', 'response_overdue', 'resolution_due_soon', 'resolution_overdue')),
+      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER,
+      PRIMARY KEY(id, person_id), UNIQUE(issue_id, person_id, kind)
+    );
+    INSERT INTO request_response_alerts SELECT * FROM previous_response_alerts;
+    DROP TABLE previous_response_alerts;
+    CREATE INDEX response_alerts_by_person ON request_response_alerts(person_id, updated_at DESC);
+  `);
+});
+
+if (!readOnly) db.exec(`
+  CREATE TABLE IF NOT EXISTS notification_preferences (
+    person_id TEXT PRIMARY KEY REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    muted_json TEXT NOT NULL DEFAULT '[]', pause_until INTEGER, quiet_json TEXT, version INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE IF NOT EXISTS pending_inbox_notices (
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    notice_key TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL,
+    issue_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+    document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+    actor_id TEXT REFERENCES people(id) ON DELETE CASCADE,
+    activity_id INTEGER REFERENCES activity(id) ON DELETE CASCADE,
+    comment_id TEXT REFERENCES document_comments(id) ON DELETE CASCADE,
+    available_at INTEGER NOT NULL,
+    PRIMARY KEY (person_id, notice_key)
+  );
+  CREATE INDEX IF NOT EXISTS pending_inbox_delivery ON pending_inbox_notices(available_at);
+  CREATE INDEX IF NOT EXISTS pending_inbox_issues ON pending_inbox_notices(issue_id);
+  CREATE INDEX IF NOT EXISTS pending_inbox_documents ON pending_inbox_notices(document_id);
+  CREATE TRIGGER IF NOT EXISTS pending_inbox_issue_id_changed AFTER UPDATE OF issue_id ON pending_inbox_notices
+    WHEN OLD.issue_id IS NOT NEW.issue_id BEGIN
+      UPDATE pending_inbox_notices SET notice_key = CASE WHEN id = OLD.issue_id THEN NEW.issue_id ELSE NEW.issue_id || '/' || kind END,
+        id = CASE WHEN id = OLD.issue_id THEN NEW.issue_id ELSE id END
+      WHERE person_id = NEW.person_id AND notice_key = NEW.notice_key;
+    END;
+`);
+
+if (!readOnly) transaction(() => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS project_subscriptions (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      PRIMARY KEY(project_id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS project_subscriptions_by_person ON project_subscriptions(person_id);
+    CREATE TABLE IF NOT EXISTS project_update_notifications (
+      id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      project_update_id TEXT NOT NULL REFERENCES project_updates(id) ON DELETE CASCADE,
+      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER, digest_at INTEGER, dismissed_at INTEGER,
+      PRIMARY KEY(id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS project_update_inbox_by_person ON project_update_notifications(person_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS project_update_inbox_by_update ON project_update_notifications(project_update_id);
+    CREATE TABLE IF NOT EXISTS project_update_cadences (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      schedule_json TEXT, enabled_at INTEGER, next_at INTEGER, version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS project_cadences_by_due ON project_update_cadences(next_at) WHERE next_at IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS project_update_reminders (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      due_at INTEGER NOT NULL, updated_at INTEGER, read_at INTEGER, snoozed_until INTEGER, digest_at INTEGER, dismissed_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS project_reminders_by_person ON project_update_reminders(person_id, updated_at);
+  `);
+  if (!all('PRAGMA table_info(pending_inbox_notices)').some(field => field.name === 'project_update_id')) {
+    db.exec('ALTER TABLE pending_inbox_notices ADD COLUMN project_update_id TEXT REFERENCES project_updates(id) ON DELETE CASCADE');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS pending_inbox_project_updates ON pending_inbox_notices(project_update_id)');
+  if (!all('PRAGMA table_info(pending_inbox_notices)').some(field => field.name === 'project_reminder_id')) {
+    db.exec('ALTER TABLE pending_inbox_notices ADD COLUMN project_reminder_id TEXT REFERENCES project_update_reminders(id) ON DELETE CASCADE');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS pending_inbox_project_reminders ON pending_inbox_notices(project_reminder_id)');
+  if (!all('PRAGMA table_info(initiative_activity)').some(field => field.name === 'update_key')) {
+    db.exec(`ALTER TABLE initiative_activity ADD COLUMN update_key TEXT;
+      UPDATE initiative_activity SET update_key = lower(hex(randomblob(16))) WHERE health IS NOT NULL;`);
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS initiative_update_key ON initiative_activity(update_key);
+    CREATE TABLE IF NOT EXISTS initiative_subscriptions (
+      initiative_id TEXT NOT NULL REFERENCES initiatives(id) ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      PRIMARY KEY(initiative_id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS initiative_subscriptions_by_person ON initiative_subscriptions(person_id);
+    CREATE TABLE IF NOT EXISTS initiative_hierarchy (
+      parent_id TEXT NOT NULL REFERENCES initiatives(id) ON DELETE CASCADE,
+      child_id TEXT NOT NULL REFERENCES initiatives(id) ON DELETE CASCADE,
+      CHECK(parent_id <> child_id), PRIMARY KEY(parent_id, child_id)
+    );
+    CREATE INDEX IF NOT EXISTS initiative_hierarchy_by_child ON initiative_hierarchy(child_id, parent_id);
+    CREATE TABLE IF NOT EXISTS initiative_labels (
+      initiative_id TEXT NOT NULL REFERENCES initiatives(id) ON DELETE CASCADE,
+      label_id TEXT NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+      PRIMARY KEY(initiative_id, label_id)
+    );
+    CREATE TABLE IF NOT EXISTS initiative_resources (
+      id TEXT PRIMARY KEY, initiative_id TEXT NOT NULL REFERENCES initiatives(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, url TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS resources_by_initiative ON initiative_resources(initiative_id);
+    CREATE TABLE IF NOT EXISTS initiative_update_notifications (
+      id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      initiative_update_key TEXT NOT NULL REFERENCES initiative_activity(update_key) ON DELETE CASCADE,
+      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER, digest_at INTEGER, dismissed_at INTEGER,
+      PRIMARY KEY(id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS initiative_update_notices_by_person ON initiative_update_notifications(person_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS initiative_update_notices_by_update ON initiative_update_notifications(initiative_update_key);
+  `);
+  if (!all('PRAGMA table_info(pending_inbox_notices)').some(field => field.name === 'initiative_update_key')) {
+    db.exec('ALTER TABLE pending_inbox_notices ADD COLUMN initiative_update_key TEXT REFERENCES initiative_activity(update_key) ON DELETE CASCADE');
+  }
+  if (!all('PRAGMA table_info(initiative_activity)').some(field => field.name === 'related_initiative_id')) {
+    db.exec('ALTER TABLE initiative_activity ADD COLUMN related_initiative_id TEXT REFERENCES initiatives(id) ON DELETE CASCADE');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS pending_inbox_initiative_updates ON pending_inbox_notices(initiative_update_key)');
+  for (const [table, column, type] of [
+    ['notification_preferences', 'digest_json', 'TEXT'],
+    ['pending_inbox_notices', 'queued_at', 'INTEGER'],
+    ...['inbox_notifications', 'document_notifications', 'request_response_alerts']
+      .flatMap(table => ['digest_at', 'dismissed_at'].map(column => [table, column, 'INTEGER'])),
+  ]) {
+    if (!all(`PRAGMA table_info(${table})`).some(field => field.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
 });

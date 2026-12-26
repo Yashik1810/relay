@@ -1,0 +1,15 @@
+export const notificationEvents = [
+  { id: 'project_updates', name: 'Updates on followed projects', kinds: ['project_update'] },
+  { id: 'project_reminders', name: 'Project update reminders', kinds: ['project_update_reminder'] },
+  { id: 'initiative_updates', name: 'Updates on followed initiatives', kinds: ['initiative_update'] },
+  { id: 'assignments', name: 'Assignments', kinds: ['assigned'] },
+  { id: 'comments', name: 'Comments on followed issues', kinds: ['comment'] },
+  { id: 'issue_mentions', name: 'Issue mentions', kinds: ['mention'] },
+  { id: 'thread_replies', name: 'Thread replies', kinds: ['reply'] },
+  { id: 'issue_status', name: 'Issue completion and cancellation', kinds: ['completed', 'canceled'] },
+  { id: 'automation', name: 'Automatic closure and archive', kinds: ['auto_closed', 'auto_archived'] },
+  { id: 'document_mentions', name: 'Document mentions', kinds: ['document_mention'] },
+  { id: 'document_comments', name: 'Document comment mentions', kinds: ['document_comment_mention'] },
+  { id: 'response_targets', name: 'First-response reminders and breaches', kinds: ['response_due_soon', 'response_overdue'] },
+  { id: 'resolution_targets', name: 'Resolution reminders and breaches', kinds: ['resolution_due_soon', 'resolution_overdue'] },
+];

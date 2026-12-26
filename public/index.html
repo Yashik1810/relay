@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#08080a">
     <title>Relay — Work tracker</title>
+    <link rel="stylesheet" href="/vendor/prosemirror.css">
     <link rel="stylesheet" href="/style.css">
     <script type="module" src="/app.js"></script>
   </head>
@@ -12,6 +13,7 @@
     <button class="skip-link" type="button" data-action="skip-to-workspace">Skip to workspace</button>
     <div class="shell">
       <aside id="sidebar" class="sidebar" aria-label="Workspace navigation"></aside>
+      <button class="nav-backdrop" type="button" data-action="close-nav" aria-label="Close workspace navigation" tabindex="-1" hidden></button>
       <main id="main" class="main" aria-label="Workspace" tabindex="-1"><div class="loading">Loading workspace…</div></main>
     </div>
     <dialog id="issue-dialog" class="issue-dialog" aria-labelledby="issue-title"></dialog>
