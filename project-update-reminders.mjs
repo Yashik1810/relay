@@ -15,7 +15,7 @@ function cadence(projectId) {
 function eligibleRecipients(projectId) {
   const project = one('SELECT lead_id FROM projects WHERE id = ?', projectId);
   const hasUpdates = one('SELECT 1 FROM project_updates WHERE project_id = ? LIMIT 1', projectId);
-  return all(`SELECT person.id, person.name, member.role FROM workspace_members AS member JOIN people AS person ON person.id = member.person_id
+  return all(`SELECT person.id, person.name, member.role FROM active_workspace_members AS member JOIN people AS person ON person.id = member.person_id
     ORDER BY person.name COLLATE NOCASE, person.id`).filter(person => (hasUpdates || person.role === 'owner' || project.lead_id === person.id)
     && canEditProject(person, projectId));
 }

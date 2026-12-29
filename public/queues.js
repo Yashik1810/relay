@@ -5,11 +5,12 @@ import { responseBadge } from './customer-requests.js';
 const noticeLabels = { assigned: 'assigned this issue to you', comment: 'commented', mention: 'mentioned you', reply: 'replied in your thread',
   completed: 'completed this issue', canceled: 'canceled this issue', auto_closed: 'closed this issue', auto_archived: 'archived this issue',
   document_mention: 'mentioned you in a document', document_comment_mention: 'mentioned you in a document comment', project_update: 'posted a project update',
-  initiative_update: 'posted an initiative update' };
+  initiative_update: 'posted an initiative update', saved_view_change: 'updated a saved view' };
 const noticeMarks = { assigned: 'external', comment: 'comment', reply: 'comment', completed: 'check', canceled: 'close', auto_closed: 'close',
-  auto_archived: 'archive', project_update: 'project', initiative_update: 'initiative' };
+  auto_archived: 'archive', project_update: 'project', initiative_update: 'initiative', saved_view_change: 'views' };
 const deadlineNotices = { response_due_soon: 'First response due soon', response_overdue: 'First response overdue',
   resolution_due_soon: 'Resolution due soon', resolution_overdue: 'Resolution overdue' };
+const viewChangeLabels = { name: 'renamed this view', settings: 'changed this view’s settings', name_and_settings: 'renamed this view and changed its settings' };
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'always', style: 'narrow' });
 
 export const isSnoozed = value => Boolean(value && value > Date.now());
@@ -78,7 +79,8 @@ export function connectQueueSplitter(splitter, onFinish) {
 export function inboxActivity(notice, actor) {
   if (notice.project_reminder_id) return 'Project update due';
   if (Object.hasOwn(deadlineNotices, notice.kind)) return deadlineNotices[notice.kind];
-  return `${actor?.name || 'A teammate'} ${noticeLabels[notice.kind]}`;
+  const action = notice.kind === 'saved_view_change' && viewChangeLabels[notice.view_change_reason];
+  return `${actor?.name || 'A teammate'} ${action || noticeLabels[notice.kind]}`;
 }
 
 export function inboxItems(items, query, resourceByNotice, personById) {
@@ -97,7 +99,7 @@ export function inboxDocumentActor(notice) {
   if (notice.actor_name) return { name: notice.actor_name, initials: notice.actor_initials, color: notice.actor_color };
 }
 
-function relativeAge(time) {
+export function relativeAge(time) {
   const minutes = Math.max(0, Math.floor((Date.now() - new Date(time).getTime()) / 60_000));
   if (minutes < 1) return 'Just now';
   if (minutes < 60) return relative.format(-minutes, 'minute');
@@ -118,7 +120,8 @@ export function inboxRows(items, { selected, checked, avatar, issueStatus }) {
   return items.map(({ notice, resource, actor, activity }, index) => {
     const id = inboxNoticeId(notice);
     const doc = Boolean(notice.document_id);
-    const planning = Boolean(notice.project_id || notice.initiative_id);
+    const view = Boolean(notice.view_id);
+    const planning = Boolean(notice.project_id || notice.initiative_id || view);
     const deadline = Boolean(notice.project_reminder_id) || Object.hasOwn(deadlineNotices, notice.kind);
     const label = planning ? resource.name : doc ? resource.title : resource.identifier;
     const unread = isUnread(notice);
@@ -132,7 +135,7 @@ export function inboxRows(items, { selected, checked, avatar, issueStatus }) {
       <button type="button" class="queue-link inbox-link" data-action="open-notification" data-id="${id}" ${active ? 'aria-current="true"' : ''}>
         <span class="inbox-person" aria-hidden="true">${deadline ? `<span class="avatar vacant">${icon('clock')}</span>` : avatar(actor)}<span class="inbox-event ${doc ? 'mention' : notice.kind}">${doc || notice.kind === 'mention' ? '@' : icon(deadline ? 'clock' : noticeMarks[notice.kind])}</span></span>
         <span class="inbox-copy"><strong>${doc || planning ? '' : `<span class="inbox-identifier">${escape(resource.identifier)}</span> `}${escape(resource.title || resource.name)}</strong><span>${escape(activity)}</span></span>
-        <span class="inbox-row-state">${planning ? icon(notice.initiative_id ? 'initiative' : 'project') : doc ? icon('document') : issueStatus(resource)}<time datetime="${new Date(time).toISOString()}" title="${escape(timestamp(time))}">${snoozed ? 'Snoozed' : escape(relativeAge(time))}</time></span>
+        <span class="inbox-row-state">${planning ? icon(view ? 'views' : notice.initiative_id ? 'initiative' : 'project') : doc ? icon('document') : issueStatus(resource)}<time datetime="${new Date(time).toISOString()}" title="${escape(timestamp(time))}">${snoozed ? 'Snoozed' : escape(relativeAge(time))}</time></span>
         <span class="inbox-unread" aria-hidden="true" data-unread="${unread}"></span>${unread ? '<span class="visually-hidden">Unread</span>' : ''}
       </button>
       <button type="button" class="icon-button inbox-row-menu" popovertarget="inbox-actions-${id}" aria-label="Actions for ${escape(label)}" title="Notification actions">${icon('overflow')}</button>

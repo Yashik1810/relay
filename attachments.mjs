@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import MarkdownIt from 'markdown-it';
 import { all, one, run, transaction } from './db.mjs';
 import { assert } from './validation.mjs';
-import { canSeeTeam } from './workspace.mjs';
+import { canEditProject, canSeeProject, canSeeTeam } from './workspace.mjs';
 import { canReadDocumentRevision } from './documents.mjs';
 import { attachmentId, attachmentLimit, attachmentPath, markdownEngine } from './public/markdown-config.js';
 
@@ -18,7 +18,8 @@ function previewType(contents) {
   return null;
 }
 
-export async function uploadAttachment(actor, req) {
+export async function uploadAttachment(actor, req, projectId) {
+  if (projectId) assert(canEditProject(actor, projectId), 'Project not found or access is limited.', 404);
   assert(req.headers['content-type'] === 'application/octet-stream', 'Upload a file as binary data.', 415);
   assert(!req.headers.origin || req.headers.origin === `http://${req.headers.host}`, 'Origin is not allowed.', 403);
   let name;
@@ -39,6 +40,13 @@ export async function uploadAttachment(actor, req) {
   const id = randomUUID();
   transaction(() => {
     const time = Date.now();
+    if (projectId) {
+      assert(canEditProject(actor, projectId), 'Project not found or access is limited.', 404);
+      run('INSERT INTO attachments(id, uploader_id, name, preview_type, contents, created_at, staged) VALUES (?, ?, ?, ?, ?, ?, 0)',
+        id, actor.id, name, type, contents, time);
+      run('INSERT INTO project_files (project_id, attachment_id) VALUES (?, ?)', projectId, id);
+      return;
+    }
     run(`DELETE FROM attachments WHERE uploader_id = ? AND staged = 1 AND created_at < ?
       AND NOT EXISTS (SELECT 1 FROM draft_attachments WHERE attachment_id = attachments.id)`, actor.id, time - pendingLifetime);
     const staged = one('SELECT COALESCE(SUM(length(contents)), 0) AS bytes FROM attachments WHERE uploader_id = ? AND staged = 1', actor.id);
@@ -50,6 +58,8 @@ export async function uploadAttachment(actor, req) {
 }
 
 function hasAccess(actor, file) {
+  const project = one('SELECT project_id FROM project_files WHERE attachment_id = ?', file.id);
+  if (project) return canSeeProject(actor, project.project_id);
   if (file.staged && file.uploader_id === actor.id) return true;
   if (all(`SELECT link.document_id, MAX(revision.created_at) AS created_at FROM document_revision_attachments AS link
     JOIN document_revisions AS revision ON revision.document_id = link.document_id AND revision.version = link.version
@@ -98,7 +108,10 @@ function attachmentIds(actor, text) {
       if (id) ids.add(id);
     }
   }
-  for (const id of ids) visibleFile(actor, id, true);
+  for (const id of ids) {
+    assert(!one('SELECT 1 FROM project_files WHERE attachment_id = ?', id), 'An attachment is unavailable. Remove its link or upload it again.', 422);
+    visibleFile(actor, id, true);
+  }
   return ids;
 }
 
@@ -108,8 +121,25 @@ export function deleteOrphans(rows, removeStaged = false) {
       AND NOT EXISTS (SELECT 1 FROM description_attachments WHERE attachment_id = ?)
       AND NOT EXISTS (SELECT 1 FROM comment_attachments WHERE attachment_id = ?)
       AND NOT EXISTS (SELECT 1 FROM draft_attachments WHERE attachment_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM document_revision_attachments WHERE attachment_id = ?)`, id, Number(removeStaged), id, id, id, id);
+      AND NOT EXISTS (SELECT 1 FROM document_revision_attachments WHERE attachment_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM project_files WHERE attachment_id = ?)`, id, Number(removeStaged), id, id, id, id, id);
   }
+}
+
+export function projectFileSnapshot(projects) {
+  const visible = new Set(projects.map(project => project.id));
+  return all(`SELECT link.project_id, file.id, file.name, file.preview_type, file.created_at, length(file.contents) AS size
+    FROM project_files AS link JOIN attachments AS file ON file.id = link.attachment_id ORDER BY link.rowid`)
+    .filter(file => visible.has(file.project_id));
+}
+
+export function removeProjectFile(actor, projectId, id) {
+  transaction(() => {
+    assert(canEditProject(actor, projectId), 'Project not found or access is limited.', 404);
+    const removed = run('DELETE FROM project_files WHERE project_id = ? AND attachment_id = ?', projectId, id);
+    assert(removed.changes, 'Project file not found.', 404);
+    deleteOrphans([{ attachment_id: id }]);
+  });
 }
 
 export function saveDocumentAttachments(actor, documentId, version, body) {

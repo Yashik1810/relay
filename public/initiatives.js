@@ -1,7 +1,8 @@
 import { escape } from './accounts.js';
 import { priorityIcon, priorityNames } from './priority.js';
 import { renderMarkdown } from './markdown.js';
-import { initiativeDirectoryColumns as directoryColumns, initiativeDirectoryTabs as directoryTabs, planningViewMenu, projectStatuses, roadmapScales } from './planning-views.js';
+import { currentUserFilter, initiativeDirectoryColumns as directoryColumns, initiativeDirectoryTabs as directoryTabs, planningViewMenu, projectColorOptions, projectDependencyFilters, projectIconOptions, resolvePersonFilter, roadmapScales, roadmapScheduleModes } from './planning-views.js';
+import { icon } from './icons.js';
 
 export const initiativeStatuses = ['Proposed', 'Planned', 'Active', 'Completed', 'Canceled'];
 const health = { on_track: ['↗', 'On track'], at_risk: ['◒', 'At risk'], off_track: ['!', 'Off track'] };
@@ -60,6 +61,15 @@ function status(title) {
   return `<span class="roadmap-state" data-state="${escape(title)}" role="img" aria-label="${escape(title)}" title="${escape(title)}">${glyph}</span>`;
 }
 
+const catalogStatus = (data, id) => data.projectStatuses.find(status => status.id === id);
+
+export function projectStatusIcon(data, id) {
+  const status = catalogStatus(data, id);
+  const name = status?.name || id;
+  const glyph = { started: '◐', completed: '✓' }[status?.category] || '○';
+  return `<span class="roadmap-state project-status-color ${escape(status?.color || 'gray')}" role="img" aria-label="${escape(name)}" title="${escape(status?.description || name)}">${glyph}</span>`;
+}
+
 function directoryControls(settings, definitions, active, hasRows, preview, savedView) {
   const options = (choices, selected) => choices.map(([id, name]) => `<option value="${escape(id)}" ${String(id) === selected ? 'selected' : ''}>${escape(name)}</option>`).join('');
   const columns = Object.entries(directoryColumns);
@@ -97,8 +107,8 @@ export function initiativeDirectory(data, settings, filters, avatar, collapsed, 
     + (label.archived_at ? ' · Archived' : '')]);
   const definitions = [
     ['team', 'Lead team', [['workspace', 'Workspace initiatives'], ...data.teams.toSorted(byName).map(team => [team.id, team.name])]],
-    ['owner', 'Owner', [['none', 'Unassigned'], ...data.people.filter(person => owners.has(person.id) || person.id === filters.owner).toSorted(byName).map(person => [person.id, person.name]),
-      ...(filters.owner && filters.owner !== 'none' && !people.has(filters.owner) ? [[filters.owner, 'Unavailable owner']] : [])]],
+    ['owner', 'Owner', [[currentUserFilter, 'Me'], ['none', 'Unassigned'], ...data.people.filter(person => owners.has(person.id) || person.id === filters.owner).toSorted(byName).map(person => [person.id, person.name]),
+      ...(filters.owner && ![currentUserFilter, 'none'].includes(filters.owner) && !people.has(filters.owner) ? [[filters.owner, 'Unavailable owner']] : [])]],
     ['priority', 'Priority', priorityNames.map((name, id) => [id, name])],
     ['health', 'Health', [...Object.entries(health).map(([id, [, name]]) => [id, name]), ['none', 'No updates']]],
     ['favorite', 'Favorites', [['yes', 'Favorites only']]],
@@ -113,6 +123,7 @@ export function initiativeDirectory(data, settings, filters, avatar, collapsed, 
       health: updates.get(item.id)?.[0].health || 'none', favorite: favorites.has(item.id) ? 'yes' : '' };
     const assigned = item.label_ids || [];
     return [...active].every(([key, value]) => {
+      if (key === 'owner') return values.owner === resolvePersonFilter(value, data.viewer);
       if (key !== 'label') return values[key] === value;
       return value === 'none' ? !assigned.length : assigned.includes(value);
     });
@@ -120,8 +131,8 @@ export function initiativeDirectory(data, settings, filters, avatar, collapsed, 
     const linked = (projectLinks.get(item.id) || []).map(link => projects.get(link.project_id)).filter(Boolean);
     const parents = (parentLinks.get(item.id) || []).map(edge => initiatives.get(edge.parent_id)).filter(Boolean).sort(byName);
     return { item, parents, labels: labels.filter(label => item.label_ids?.includes(label.id)), owner: people.get(item.owner_id), health: updates.get(item.id)?.[0].health,
-      projects: linked.length, complete: linked.filter(project => project.status === 'Done').length,
-      active: linked.filter(project => !project.archived_at && project.status === 'In progress').length };
+      projects: linked.length, complete: linked.filter(project => catalogStatus(data, project.status)?.category === 'completed').length,
+      active: linked.filter(project => !project.archived_at && catalogStatus(data, project.status)?.category === 'started').length };
   });
   const sortValue = {
     name: row => row.item.name, parents: row => row.parents[0]?.name, status: row => initiativeStatuses.indexOf(row.item.status),
@@ -203,13 +214,13 @@ function directoryPreview(data, entry, previous, next, latest, avatar) {
     <a class="button compact" href="${route}">Open initiative</a></aside>`;
 }
 
-export function initiativeDetail(data, item, tab, state, avatar) {
+export function initiativeDetail(data, item, tab, state, avatar, groupsFor, groupOptions) {
   const projects = rolledUpProjects(data, item.id);
   const activity = data.initiativeActivity.filter(entry => entry.initiative_id === item.id);
   const latest = activity.find(entry => entry.health);
   const canPost = !item.archived_at && (item.can_manage || latest);
   const action = canPost ? '<button type="button" class="button compact" data-action="post-initiative-update">Post update</button>' : '';
-  const body = tab === 'projects' ? projectView(data, item, projects, state, avatar) : tab === 'activity'
+  const body = tab === 'projects' ? projectView(data, item, projects, state, avatar, groupsFor, groupOptions) : tab === 'activity'
     ? `<section class="initiative-content initiative-activity" aria-label="Initiative activity"><header><h2>Activity</h2>${action}</header>${activity.map(entry => activityEntry(entry, data, item, avatar)).join('') || '<p class="muted">No activity yet.</p>'}</section>`
     : overview(data, item, projects, latest, action, avatar);
   return `${initiativeBreadcrumbs(data, item)}<div class="tracker-bar initiative-tabs initiative-detail-tabs"><nav class="tabs" aria-label="Initiative sections">${tabNames.map(label => {
@@ -249,7 +260,7 @@ function initiativeRelationships(data, item) {
 function overview(data, item, projects, latest, action, avatar) {
   const owner = byId(data.people, item.owner_id);
   const labels = data.labels.filter(label => item.label_ids?.includes(label.id));
-  const completed = projects.filter(project => project.status === 'Done').length;
+  const completed = projects.filter(project => catalogStatus(data, project.status)?.category === 'completed').length;
   const progress = `<progress max="${projects.length || 1}" value="${completed}" aria-label="Completed projects"></progress>`;
   const direct = linkedProjects(data, item.id).length;
   return `<div class="initiative-overview initiative-content"><div><div class="initiative-overview-title"><span class="initiative-icon" aria-hidden="true">◈</span><div><h2>${escape(item.name)}</h2>
@@ -292,32 +303,50 @@ function activityEntry(entry, data, item, avatar) {
     </div>` : ''}</header>${entry.health ? `<div class="markdown-content">${renderMarkdown(entry.body)}</div>` : ''}</article>`;
 }
 
-function projectView(data, item, projects, state, avatar) {
+function projectView(data, item, projects, state, avatar, groupsFor, groupOptions) {
   const direct = linkedProjects(data, item.id);
   const shown = state.linkScope === 'direct' ? direct : projects;
-  const filtered = state.status ? shown.filter(project => project.status === state.status) : shown;
+  const dependencies = projectDependencyIndex(data);
+  const filtered = shown.filter(project => (!state.status || project.status === state.status)
+    && matchesProjectDependency(dependencies.get(project.id), state.dependency));
   const editable = item.can_manage && !item.archived_at;
   const tools = `<div class="roadmap-toolbar initiative-project-toolbar"><div class="tracker-actions">
     ${projects.length > direct.length ? `<select id="initiative-project-link-scope" aria-label="Project scope">
       <option value="all">All linked projects</option><option value="direct" ${state.linkScope === 'direct' ? 'selected' : ''}>Directly linked</option></select>` : ''}
-    <select id="initiative-project-status" aria-label="Filter projects by status"><option value="">All statuses</option>${projectStatuses.map(value => `<option ${value === state.status ? 'selected' : ''}>${value}</option>`).join('')}</select>
+    <select id="initiative-project-status" aria-label="Filter projects by status"><option value="">All statuses</option>${data.projectStatuses.map(({ id, name, archived_at }) =>
+      `<option value="${escape(id)}" ${id === state.status ? 'selected' : ''}>${escape(name)}${archived_at ? ' (archived)' : ''}</option>`).join('')}</select>
+    <select id="initiative-project-dependency" aria-label="Filter by dependency"><option value="">All dependencies</option>${projectDependencyFilters.map(({ id, name }) =>
+      `<option value="${id}" ${id === state.dependency ? 'selected' : ''}>${name}</option>`).join('')}</select>
     <select id="initiative-project-layout" aria-label="Project layout"><option value="timeline" ${state.layout === 'timeline' ? 'selected' : ''}>Timeline</option><option value="list" ${state.layout === 'list' ? 'selected' : ''}>List</option></select>
     ${editable ? '<button type="button" class="button compact" data-action="manage-initiative-projects">Manage projects</button>' : ''}
     ${editable && data.teams.length ? '<button type="button" class="button compact" data-action="create-initiative-project">New project</button>' : ''}</div>
-    ${state.layout === 'timeline' ? roadmapControls(state) : ''}</div>`;
+    ${state.layout === 'timeline' ? roadmapControls(state, groupOptions) : ''}</div>`;
   if (!filtered.length) return `${tools}<p class="initiative-empty">${shown.length ? 'No projects match this filter.' : 'No projects linked in this scope.'}</p>`;
-  return tools + (state.layout === 'timeline' ? projectRoadmap(data, filtered, state, avatar, item) : `<div class="roadmap-project-list">${filtered.map(project => projectLabel(data, project, avatar)).join('')}</div>`);
+  return tools + (state.layout === 'timeline' ? projectRoadmap(data, filtered, state, avatar, { item, groups: groupsFor(filtered) }) : `<div class="roadmap-project-list">${filtered.map(project => projectLabel(data, project, avatar)).join('')}</div>`);
 }
 
-export function roadmapControls(state) {
+export function roadmapControls(state, groupOptions) {
   return `<div class="tracker-actions"><button type="button" class="icon-button" data-action="roadmap-shift" data-step="-1" aria-label="Earlier dates">‹</button><button type="button" class="button compact" data-action="roadmap-today">Today</button>
-    <button type="button" class="icon-button" data-action="roadmap-shift" data-step="1" aria-label="Later dates">›</button><select id="roadmap-scale" aria-label="Timeline scale">${Object.keys(roadmapScales).map(scale => `<option value="${scale}" ${scale === state.zoom ? 'selected' : ''}>${scale[0].toUpperCase()}${scale.slice(1)}</option>`).join('')}</select></div>`;
+    <button type="button" class="icon-button" data-action="roadmap-shift" data-step="1" aria-label="Later dates">›</button><select id="roadmap-scale" aria-label="Timeline scale">${Object.keys(roadmapScales).map(scale => `<option value="${scale}" ${scale === state.zoom ? 'selected' : ''}>${scale[0].toUpperCase()}${scale.slice(1)}</option>`).join('')}</select>
+    <select id="roadmap-group" aria-label="Group timeline projects"><option value="none">No grouping</option>${groupOptions.map(({ id, name }) =>
+      `<option value="${escape(id)}" ${id === state.timelineGroup ? 'selected' : ''}>${escape(name)}</option>`).join('')}</select>
+    <select id="roadmap-schedule" aria-label="Filter timeline by schedule">${Object.entries(roadmapScheduleModes).map(([id, name]) =>
+      `<option value="${id}" ${id === state.timelineSchedule ? 'selected' : ''}>${name}</option>`).join('')}</select>
+    <button type="button" class="button compact" data-action="roadmap-dependencies" aria-pressed="${state.showDependencies !== false}">Dependency lines</button>
+    <button type="button" class="button compact" data-action="roadmap-cycles" aria-pressed="${state.showCycles === true}">Cycles</button></div>`;
 }
 
 function projectLabel(data, project, avatar) {
   const current = data.projectUpdates.find(update => update.project_id === project.id);
-  return `<a class="roadmap-project" href="#projects/${project.id}"><span class="project-cube roadmap-project-icon ${escape(project.color)}" aria-hidden="true"></span>
-    <span class="roadmap-project-name" title="${escape(project.name)}">${escape(project.name)}</span>${badge(current?.health)}${status(project.status)}${priorityIcon(project.priority)}${avatar(byId(data.people, project.lead_id))}</a>`;
+  return `<a class="roadmap-project" href="#projects/${project.id}">${projectMarker(project)}
+    <span class="roadmap-project-name" title="${escape(project.name)}">${escape(project.name)}</span>${badge(current?.health)}${projectStatusIcon(data, project.status)}${priorityIcon(project.priority)}${avatar(byId(data.people, project.lead_id))}</a>`;
+}
+
+export function projectMarker(project) {
+  const name = Object.hasOwn(projectIconOptions, project.icon) ? project.icon : 'project';
+  const color = Object.hasOwn(projectColorOptions, project.color) ? project.color : 'gray';
+  const css = `project-marker roadmap-project-icon ${color}`;
+  return name === 'project' ? `<span class="project-cube ${css}" aria-hidden="true"></span>` : icon(name, css);
 }
 
 function timelineTicks(start, end, scale) {
@@ -340,34 +369,98 @@ export function dependencyConflict(blocking, blocked) {
   return Boolean(finish && start && finish > start);
 }
 
-export { badge as projectHealthIcon, status as projectStatusIcon };
+export function projectDependencyIndex(data) {
+  const projects = new Map(data.projects.map(project => [project.id, project]));
+  const index = new Map();
+  const append = (id, dependency) => {
+    if (!index.has(id)) index.set(id, []);
+    index.get(id).push(dependency);
+  };
+  for (const { blocking_id, blocked_id } of data.projectDependencies) {
+    const blocking = projects.get(blocking_id);
+    const blocked = projects.get(blocked_id);
+    if (!blocking || !blocked) continue;
+    const conflict = dependencyConflict(blocking, blocked);
+    append(blocking_id, { blocking, blocked, direction: 'blocking', conflict });
+    append(blocked_id, { blocking, blocked, direction: 'blocked', conflict });
+  }
+  return index;
+}
 
-export function projectRoadmap(data, projects, state, avatar, item) {
+export function matchesProjectDependency(links = [], filter) {
+  if (!filter) return true;
+  if (filter === 'none') return links.length === 0;
+  if (filter === 'linked') return links.length > 0;
+  if (filter === 'conflict') return links.some(link => link.conflict);
+  return links.some(link => link.direction === filter);
+}
+
+export { badge as projectHealthIcon };
+
+function roadmapCycleRows(data, projects, teamId, start, end, offset) {
+  const projectIds = new Set(projects.map(project => project.id));
+  const teamIds = new Set(teamId ? [teamId] : data.projectTeams.filter(link => projectIds.has(link.project_id)).map(link => link.team_id));
+  const cycles = Map.groupBy(data.cycles.filter(cycle => teamIds.has(cycle.team_id) && !cycle.archived_at
+    && dayValue(cycle.end_date) >= start && dayValue(cycle.start_date) < end), cycle => cycle.team_id);
+  return data.teams.filter(team => cycles.has(team.id)).map(team =>
+    `<div class="roadmap-row roadmap-cycle-row"><span class="roadmap-cycle-team" title="${escape(team.name)} cycles" aria-label="${escape(team.name)} cycles">
+      <span class="roadmap-cycle-team-full">${escape(team.name)} cycles</span><span class="roadmap-cycle-team-short" aria-hidden="true">${escape(team.code)} cycles</span></span>
+      <div class="roadmap-track">${cycles.get(team.id).map(cycle => {
+        const left = offset(Math.max(start, dayValue(cycle.start_date)));
+        const right = offset(Math.min(end, dayValue(cycle.end_date) + 1));
+        const label = `${team.name} · ${cycle.name} · ${dateLabel(cycle.start_date)} – ${dateLabel(cycle.end_date)}`;
+        const caption = right - left < 48 ? cycle.name.replace(/^Cycle\s+(?=\d+$)/i, '') : cycle.name;
+        return `<a class="roadmap-cycle" href="#cycles/${escape(cycle.id)}" data-roadmap-left="${left}" data-roadmap-width="${right - left}"
+          aria-label="${escape(label)}" title="${escape(label)}">${escape(caption)}</a>`;
+      }).join('')}</div></div>`).join('');
+}
+
+export function projectRoadmap(data, projects, state, avatar, { item, teamId, groups = [{ projects }] } = {}) {
   const [unit, days] = roadmapScales[state.zoom];
   const start = state.pivot - Math.floor(days / 2);
   const end = start + days;
   const today = todayDay();
   const target = dayValue(item?.target_date);
   const within = day => day !== null && day >= start && day < end;
+  const milestones = Map.groupBy(data.milestones.filter(milestone => within(dayValue(milestone.target_date))), milestone => milestone.project_id);
   const offset = day => Math.round((day - start) * unit);
+  const canConnect = data.projects.filter(project => project.can_edit).length > 1 && !item?.archived_at;
+  const unscheduled = projects.filter(project => !project.start_date && !project.target_date);
+  const unscheduledIds = new Set(unscheduled.map(project => project.id));
+  const schedule = state.timelineSchedule;
+  const dated = schedule === 'unscheduled' ? [] : groups.map(group => ({ ...group,
+    projects: group.projects.filter(project => !unscheduledIds.has(project.id)),
+  })).filter(group => group.projects.length);
+  const sections = unscheduled.length && schedule !== 'dated' ? [...dated, { name: 'Unscheduled', projects: unscheduled, unscheduled: true }] : dated;
+  const cycles = state.showCycles && sections.length ? roadmapCycleRows(data, sections.flatMap(group => group.projects), teamId, start, end, offset) : '';
   const ticks = timelineTicks(start, end, state.zoom);
   const marker = (day, kind) => within(day) ? `<span class="roadmap-marker ${kind}" data-roadmap-left="${offset(day)}"><span>${dayLabel(day)}</span></span>` : '';
-  const rowsByProject = new Map(projects.map((project, row) => {
-    const first = dayValue(project.start_date || project.target_date);
-    const last = dayValue(project.target_date || project.start_date);
-    const intersects = first !== null && last >= start && first < end;
-    const left = intersects ? Math.max(first, start) : 0;
-    const width = intersects ? Math.max(10, offset(Math.min(last + 1, end)) - offset(left)) : 0;
-    return [project.id, { project, row, first, last, intersects, left, width }];
-  }));
-  const dependencies = data.projectDependencies.map(({ blocking_id, blocked_id }) => {
-    const from = rowsByProject.get(blocking_id);
-    const to = rowsByProject.get(blocked_id);
+  let top = 0;
+  const rows = sections.flatMap(({ name, projects: members, unscheduled }, group) => {
+    const entries = name ? [{ heading: name, count: members.length, unscheduled }] : [];
+    if (name) top += 32;
+    for (const project of members) {
+      const first = dayValue(project.start_date || project.target_date);
+      const last = dayValue(project.target_date || project.start_date);
+      const intersects = first !== null && last >= start && first < end;
+      const left = intersects ? Math.max(first, start) : 0;
+      const width = intersects ? Math.max(10, offset(Math.min(last + 1, end)) - offset(left)) : 0;
+      entries.push({ project, group, top, first, last, intersects, left, width, unscheduled });
+      top += 68;
+    }
+    return entries;
+  });
+  const rowsByProject = Map.groupBy(rows.filter(row => row.project), row => row.project.id);
+  const dependencies = (state.showDependencies === false ? [] : data.projectDependencies).map(({ blocking_id, blocked_id }) => {
+    const sources = rowsByProject.get(blocking_id) || [];
+    const targets = rowsByProject.get(blocked_id) || [];
+    const from = sources.find(source => targets.some(target => source.group === target.group)) || sources[0];
+    const to = targets.find(target => target.group === from?.group) || targets[0];
     if (!from?.intersects || !to?.intersects || !within(from.last) || !within(to.first)) return '';
     const x1 = offset(from.left) + from.width;
     const x2 = offset(to.left);
-    const y1 = from.row * 68 + 39;
-    const y2 = to.row * 68 + 39;
+    const y1 = from.top + 39;
+    const y2 = to.top + 39;
     const conflict = dependencyConflict(from.project, to.project);
     const label = `${from.project.name} blocks ${to.project.name}${conflict ? ' · Dates overlap' : ''}`;
     const jointX = Math.round((x1 + x2) / 2);
@@ -376,24 +469,55 @@ export function projectRoadmap(data, projects, state, avatar, item) {
     return `<div class="roadmap-dependency ${conflict ? 'conflict' : ''}">${segment(x1, jointX, y1)}${segment(jointX, x2, y2)}
       <i class="dependency-vertical" data-roadmap-left="${jointX}" data-roadmap-top="${Math.min(y1, y2)}" data-roadmap-height="${Math.abs(y1 - y2)}"></i>
       ${x1 < x2 ? `<i class="dependency-arrow" data-roadmap-left="${x2 - 5}" data-roadmap-top="${y2 - 2}"></i>` : ''}
-      <button class="dependency-point" type="button" data-action="view-project-dependency" data-id="${blocking_id}" data-target="${blocked_id}" data-roadmap-left="${jointX}" data-roadmap-top="${controlY}" aria-label="${escape(label)}" title="${escape(label)}"></button></div>`;
+      <button class="dependency-point" type="button" data-action="roadmap-dependency-menu" data-id="${escape(blocking_id)}" data-target="${escape(blocked_id)}"
+        data-roadmap-left="${jointX}" data-roadmap-top="${controlY}" aria-controls="roadmap-dependency-menu" aria-expanded="false" aria-label="${escape(`Dependency actions: ${label}`)}" title="${escape(label)}"></button></div>`;
   }).join('');
-  return `<div class="roadmap-viewport" tabindex="0" aria-label="Project timeline" data-roadmap-key="${escape(state.id)}:${state.zoom}:${state.pivot}" data-roadmap-center="${offset(state.pivot)}" data-roadmap-unit="${unit}" data-roadmap-start="${start}" data-roadmap-end="${end}">
+  return `<div class="roadmap-viewport" tabindex="0" aria-label="Project timeline" data-roadmap-scope="${escape(state.id)}" data-roadmap-key="${escape(state.id)}:${state.zoom}:${state.pivot}" data-roadmap-center="${offset(state.pivot)}" data-roadmap-unit="${unit}" data-roadmap-start="${start}" data-roadmap-end="${end}">
     <div class="roadmap-table" data-roadmap-width="${offset(end)}"><div class="roadmap-lines" aria-hidden="true">${ticks.filter(tick => tick.major || state.zoom === 'week').map(tick => `<i data-roadmap-left="${offset(tick.day)}"></i>`).join('')}${marker(today, 'today')}${marker(target, 'target')}</div>
       <div class="roadmap-row roadmap-header"><span class="roadmap-column-title">Projects</span><div class="roadmap-track">${ticks.map(tick => `<span class="roadmap-tick ${tick.major ? 'major' : ''}" data-roadmap-left="${offset(tick.day)}">${tick.label}</span>`).join('')}${marker(today, 'today')}${marker(target, 'target')}</div></div>
-      <div class="roadmap-dependencies">${dependencies}</div>
-      ${[...rowsByProject.values()].map(({ project, first, last, intersects, left, width }) => {
-        const label = [dateLabel(project.start_date), dateLabel(project.target_date)].filter(Boolean).join(' – ');
-        const futureStart = intersects && project.status !== 'Done' && last > today ? offset(Math.max(left, today)) - offset(left) : null;
+      ${state.showCycles && sections.length ? cycles || '<p class="roadmap-no-cycles" role="status">No cycles here</p>' : ''}
+      ${sections.length ? '' : `<p class="roadmap-schedule-empty" role="status">${schedule === 'unscheduled' ? 'No projects without dates.' : 'No projects with dates.'}</p>`}
+      <div class="roadmap-project-tracks"><div class="roadmap-dependencies">${dependencies}</div>
+      ${rows.map(({ heading, count, project, group, first, last, intersects, left, width, unscheduled }, index) => {
+        if (heading) return `<div class="roadmap-row roadmap-group-row" ${unscheduled ? 'data-roadmap-unscheduled-heading' : ''}><h3 class="roadmap-group-title" title="${escape(heading)}"><span>${escape(heading)}</span><span class="lane-count">${count}</span></h3><div aria-hidden="true"></div></div>`;
+        const dates = [...new Set([project.start_date, project.target_date].filter(Boolean))].map(dateLabel).join(' – ');
+        const label = !project.start_date && dates ? `Target ${dates}` : !project.target_date && dates ? `Starts ${dates}` : dates;
+        const futureStart = intersects && catalogStatus(data, project.status)?.category !== 'completed' && last > today ? offset(Math.max(left, today)) - offset(left) : null;
         const editable = project.can_edit && !item?.archived_at;
         const handles = editable && first !== last && width >= 26
           ? `${within(first) ? '<b class="roadmap-grip start" data-roadmap-edge="start" aria-hidden="true"></b>' : ''}${within(last) ? '<b class="roadmap-grip end" data-roadmap-edge="end" aria-hidden="true"></b>' : ''}` : '';
-        return `<div class="roadmap-row">${projectLabel(data, project, avatar)}<div class="roadmap-track">
-          ${intersects ? `<a class="roadmap-bar ${first === last ? 'roadmap-point' : ''}" href="#projects/${project.id}" aria-label="${escape(project.name)} · ${escape(label)}" title="${escape(label)}" data-roadmap-left="${offset(left)}" data-roadmap-width="${width}" ${editable ? `data-roadmap-project="${project.id}"` : ''} draggable="false"><span>${escape(project.name)}</span>${futureStart !== null ? `<i data-roadmap-left="${futureStart}"></i>` : ''}${handles}</a>` : first === null ? `<p class="roadmap-unscheduled">${editable ? `<button class="text-button" type="button" data-action="edit-roadmap-dates" data-id="${project.id}">Set dates<span class="visually-hidden"> for ${escape(project.name)}</span></button>` : 'No dates set'}</p>` : ''}
-          ${data.milestones.filter(milestone => milestone.project_id === project.id && within(dayValue(milestone.target_date))).map(milestone => `<span class="roadmap-milestone" role="img" aria-label="${escape(milestone.name)}" title="${escape(milestone.name)}" data-roadmap-left="${offset(dayValue(milestone.target_date))}">◆</span>`).join('')}
+        const connection = canConnect && editable && intersects && within(last)
+          ? `<button type="button" class="roadmap-connect" data-action="connect-roadmap-project" data-id="${escape(project.id)}"
+            data-roadmap-left="${offset(left) + width}" aria-label="Connect ${escape(project.name)}" title="Drag to a project or open the dependency picker">${icon('link')}</button>`
+          : '';
+        const clippedStart = first < start;
+        const clippedEnd = last >= end;
+        const barClasses = [first === last ? 'roadmap-point' : '', clippedStart ? 'continues-before' : '', clippedEnd ? 'continues-after' : ''].filter(Boolean).join(' ');
+        const datedBar = intersects ? `<a class="roadmap-bar ${barClasses}" href="#projects/${project.id}" aria-label="${escape(project.name)} · ${escape(label)}" title="${escape(label)}" data-roadmap-left="${offset(left)}" data-roadmap-width="${width}" ${editable ? `data-roadmap-project="${project.id}"` : ''} draggable="false"><span>${escape(project.name)}</span>${futureStart !== null ? `<i data-roadmap-left="${futureStart}"></i>` : ''}${handles}</a>`
+          : unscheduled ? '' : `<div class="roadmap-unscheduled"><button class="text-button" type="button" data-action="roadmap-project-dates" data-day="${last < start ? last : first}" title="${escape(label)}">
+              ${last < start ? '‹ Earlier' : 'Later ›'}<span class="visually-hidden"> dates for ${escape(project.name)} · ${escape(label)}</span></button></div>`;
+        const name = projectLabel(data, project, avatar);
+        const rail = unscheduled ? `<div class="roadmap-unscheduled-project">${name}${editable
+          ? `<button class="text-button" type="button" data-action="edit-roadmap-dates" data-id="${project.id}">Set dates<span class="visually-hidden"> for ${escape(project.name)}</span></button>`
+          : '<span class="muted">No dates set</span>'}</div>` : name;
+        return `<div class="roadmap-row" data-roadmap-row="${escape(project.id)}" data-roadmap-group="${group}" ${unscheduled ? 'data-roadmap-unscheduled' : ''}>${rail}<div class="roadmap-track">
+          ${datedBar}
+          ${connection}
+          ${[...Map.groupBy(milestones.get(project.id) || [], milestone => milestone.target_date)].map(([date, entries]) => {
+            const position = offset(dayValue(date));
+            const link = milestone => `#projects/${project.id}/issues?milestone=${milestone.id}`;
+            if (entries.length === 1) {
+              const [milestone] = entries;
+              const label = escape(`${milestone.name} · ${dateLabel(date)}`);
+              return `<a class="roadmap-milestone" href="${link(milestone)}" aria-label="${label}" title="${label}" data-roadmap-left="${position}">◆</a>`;
+            }
+            const menu = `roadmap-milestones-${index}-${date}`;
+            return `<button type="button" class="roadmap-milestone" popovertarget="${menu}" aria-label="${entries.length} milestones on ${dateLabel(date)}" data-roadmap-left="${position}">◆ ${entries.length}</button>
+              <div id="${menu}" class="resource-action-popover roadmap-milestone-menu" popover>${entries.map(entry => `<a class="button compact" href="${link(entry)}">${escape(entry.name)}</a>`).join('')}</div>`;
+          }).join('')}
         </div></div>`;
       }).join('')}
-    </div></div>`;
+    </div></div><section id="roadmap-dependency-menu" class="issue-actions-menu roadmap-dependency-menu" popover role="group" aria-label="Dependency actions"></section></div>`;
 }
 
 export function positionRoadmap(viewport, previous) {
@@ -405,10 +529,10 @@ export function positionRoadmap(viewport, previous) {
   }
   if (previous?.key === viewport.dataset.roadmapKey) {
     viewport.scrollLeft = previous.left;
-    viewport.scrollTop = previous.top;
   } else {
     viewport.scrollLeft = Number(viewport.dataset.roadmapCenter) - visibleRoadmapWidth(viewport) / 2;
   }
+  if (previous?.scope === viewport.dataset.roadmapScope) viewport.scrollTop = previous.top;
   roadmapResize.disconnect();
   roadmapSize = visibleRoadmapWidth(viewport);
   roadmapResize.observe(viewport);
@@ -417,6 +541,11 @@ export function positionRoadmap(viewport, previous) {
 export function disconnectRoadmap() {
   roadmapResize.disconnect();
   roadmapSize = undefined;
+}
+
+export function roadmapCenterDay(viewport) {
+  return Math.round(Number(viewport.dataset.roadmapStart)
+    + (viewport.scrollLeft + visibleRoadmapWidth(viewport) / 2) / Number(viewport.dataset.roadmapUnit));
 }
 
 function visibleRoadmapWidth(viewport) {

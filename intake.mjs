@@ -3,7 +3,7 @@ import { all, now, one, run, transaction } from './db.mjs';
 import { availableTemplate, issueTemplateInput } from './templates.mjs';
 import { triageStatus } from './triage.mjs';
 import { assert, date, externalUrl, string } from './validation.mjs';
-import { canSeeTeam, recordActivity, teamReviewer } from './workspace.mjs';
+import { activeTeam, canSeeTeam, requireActiveTeam, recordActivity, teamReviewer } from './workspace.mjs';
 import { activeIntakeFields, intakeFieldTypes } from './public/intake-config.js';
 import { addRequestDeadlines, requestDeadline, requestResolutionDeadline } from './request-sla.mjs';
 
@@ -21,6 +21,7 @@ function formLayout(record, config) {
 function manageableTeam(actor, teamId) {
   assert(actor.role === 'owner', 'Only workspace owners can manage request forms.', 403);
   assert(canSeeTeam(actor, teamId), 'Team not found.', 404);
+  requireActiveTeam(teamId);
 }
 
 function intakeConfig(actor, teamId, input) {
@@ -102,7 +103,7 @@ export function saveIntakeForm(actor, teamId, id, input) {
 
 function availableForm(actor, key, publicLink = false) {
   const form = publicLink ? one('SELECT * FROM intake_forms WHERE link_token = ?', key) : one('SELECT * FROM intake_forms WHERE id = ?', key);
-  assert(form?.published_json && !form.archived_at && triageStatus(form.team_id)
+  assert(form?.published_json && !form.archived_at && activeTeam(form.team_id) && triageStatus(form.team_id)
     && (publicLink || canSeeTeam(actor, form.team_id)), 'Request form unavailable.', 404);
   return form;
 }
@@ -217,7 +218,7 @@ export function submitIntakeForm(actor, key, input, insertIssue, publicLink = fa
     const title = string(input.title, 200, config.title_label);
     const answers = normalizeAnswers(config.fields, input.answers);
     const contact = publicLink ? submitterDetails(input) : { name: null, email: null };
-    const authority = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', form.owner_id);
+    const authority = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', form.owner_id);
     assert(authority && canSeeTeam(authority, form.team_id), 'Request form unavailable.', 404);
     const templateId = activeTemplate(form, config.template_id);
     const defaults = issueTemplateInput(authority, { team_id: form.team_id, template_id: templateId, intake: true, title });

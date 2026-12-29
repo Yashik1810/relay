@@ -1,41 +1,58 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { all, one, run, now, transaction } from './db.mjs';
-import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
-import { activeProjectInTeam, canAssign, canEditProject, canReadSavedView, canReadSharedViewFilters, canSeeProject, canSeeTeam, canSeeView, canSeeViewScope, canShareViewWithTeam, nextIssueTimestamp, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
-import { initiativeDirectorySettings, projectDirectorySettings, projectStatuses, projectViewScope } from './public/planning-views.js';
+import { reorderIssues } from './issue-ordering.mjs';
+import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, saveWorkspaceIdentity, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
+import { activeProjectInTeam, activeTeam, requireActiveTeam, canAssign, canEditProject, canManageSavedView, canReadSavedView, canReadSharedViewFilters, canSeeProject, canSeeTeam, canSeeView, canSeeViewScope, canShareViewWithTeam, changeWorkspaceMemberAccess, changeWorkspaceMemberRole, eligibleProjectOwner, isTeamDefaultView, moveProjectView, moveSavedView, nextIssueTimestamp, projectLabelTeamIds, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
+import { defaultProjectStatus, initiativeDirectorySettings, projectColorOptions, projectDependencyFilters, projectDirectorySettings, projectIconOptions, projectViewFilters, projectViewScope } from './public/planning-views.js';
 import { changeProjectSubscription, documentNotifications, markInboxRead, notifyAssignment, notifyMentions, notifySubscribers, notifyThreadParticipants, projectNotifications, releaseInboxNotices, setSubscription, subscribeAutomatically, updateNotification, updateNotifications } from './notifications.mjs';
 import { notificationPreferences, saveNotificationPreferences } from './notification-preferences.mjs';
+import { clearReviewConnectionRequest, requestReviewConnection, reviewSetup, setReviewNavigation } from './reviews.mjs';
+import { insightsCsv, issueInsights } from './insights.mjs';
+import { changeInsightDashboard, createInsightDashboard, insightDashboards, readInsightDashboard } from './insight-dashboards.mjs';
+import { cycleCapacityReport, cycleForecastHistory, cycleReportCsv, runCycleMaintenance } from './cycle-reports.mjs';
+import { workspaceAudit } from './workspace-audit.mjs';
+import { changeTeamRetirement } from './team-retirement.mjs';
+import { changeTeamDeletion, deletedTeams, purgeDeletedTeams } from './team-deletion.mjs';
+import { changeTeamOwner, saveTeamIssueDefault, teamAdministration } from './team-administration.mjs';
+import { createWorkspaceTeam, updateWorkspaceTeam } from './team-details.mjs';
+import { saveCycleAvailability } from './cycle-availability.mjs';
 import { configureTriage, intakeStatus, reviewTriage, triageStatus } from './triage.mjs';
 import { applyTriageHandoffs, applyTriageRouting, previewTriageRouting, saveTriageRouting, trackCoverageAssignment, triageCoverageOverview, triageRouting } from './triage-routing.mjs';
-import { activeCycleStatus, changeCycleArchive, changeProjectResource, configureRollover, generateCycles, hasRolledOver, removeMilestone, removeProjectUpdate, rollOverCycles, saveMilestone, saveProjectUpdate } from './planning.mjs';
+import { activeCycleStatus, changeCycleArchive, changeProjectResource, configureRollover, hasRolledOver, inspectUpcomingCycleRemoval, moveMilestone, moveProjectResource, previewCycleSchedule, removeMilestone, removeProjectUpdate, removeUpcomingCycle, saveMilestone, saveProjectUpdate } from './planning.mjs';
 import { assert, date, reactionEmoji, string } from './validation.mjs';
 import { defaultIssueStatus, removeWorkflowStatus, reorderWorkflowStatus, saveWorkflowStatus, setWorkflowDefault } from './workflow.mjs';
-import { moveTeamLabels, saveLabel, validateLabels } from './labels.mjs';
+import { moveTeamLabels, projectLabelChanges, saveLabel, saveProjectLabelGroup, updateProjectLabels, validateLabels, writeLabel } from './labels.mjs';
 import { configureEstimates, estimateSettings, supportsEstimate } from './estimates.mjs';
 import { issueTemplateInput, saveIssueTemplate, setIssueTemplateDefaults } from './templates.mjs';
-import { canSeeInitiative, changeInitiativeHierarchy, changeInitiativeLifecycle, changeInitiativeResource, changeInitiativeUpdate, postInitiativeUpdate, purgeDeletedInitiatives, recentlyDeletedInitiatives, saveInitiative, saveInitiativeSummary, writeInitiativeProjectLinks } from './initiatives.mjs';
+import { favoriteFolders, organizeFavorites, placeFavorite, saveFavoriteFolder } from './favorite-folders.mjs';
+import { projectMilestoneNames, projectTemplateInput, saveProjectTemplate } from './project-templates.mjs';
+import { projectStatus, projectStatusStartDate, replaceProjectStatus, saveProjectStatus } from './project-statuses.mjs';
+import { canSeeInitiative, changeInitiativeHierarchy, changeInitiativeLifecycle, changeInitiativeResource, changeInitiativeUpdate, changeProjectInitiatives, postInitiativeUpdate, purgeDeletedInitiatives, recentlyDeletedInitiatives, saveInitiative, saveInitiativeSummary, writeInitiativeProjectLinks } from './initiatives.mjs';
 import { changeInitiativeSubscription, initiativeNotifications } from './initiative-notifications.mjs';
-import { setProjectDependency, setProjectSchedule } from './project-schedule.mjs';
-import { changeHomeResource } from './home.mjs';
+import { followSavedView, notifySavedViewChange, savedViewNotifications } from './saved-view-notifications.mjs';
+import { applyProjectSchedule, previewProjectSchedule, restoreProjectSchedule, setProjectDependency, setProjectSchedule } from './project-schedule.mjs';
+import { changeHomeResource, homeLayouts, saveHomeLayout } from './home.mjs';
 import { createDraft, draftForSubmission, draftSummaries, readDraft, removeDraft, retireDraft, updateDraft } from './drafts.mjs';
 import { changeDuplicate } from './duplicates.mjs';
 import { attachmentId } from './public/markdown-config.js';
-import { downloadAttachment, removeCommentAttachments, saveCommentAttachments, saveDescriptionAttachments, uploadAttachment } from './attachments.mjs';
+import { downloadAttachment, projectFileSnapshot, removeCommentAttachments, removeProjectFile, saveCommentAttachments, saveDescriptionAttachments, uploadAttachment } from './attachments.mjs';
 import { issueRetention, purgeDeletedIssues, recentlyDeletedIssues } from './issue-retention.mjs';
 import { currentRecurrence, generateIssueOccurrences, pauseSourceRecurrence, previewRecurrence, recurrenceSnapshot, removeRecurrence, saveRecurrence } from './recurrences.mjs';
 import { applyIssueRules, issueRules, previewIssueRules, saveIssueRules } from './issue-rules.mjs';
 import { changeProjectLifecycle, purgeDeletedProjects, recentlyDeletedProjects } from './project-lifecycle.mjs';
+import { changeTeamParent } from './team-hierarchy.mjs';
 import { applyProjectUpdateReminders, previewProjectCadence, projectReminderNotifications, readProjectCadence, saveProjectCadence } from './project-update-reminders.mjs';
 import { allowPublicIntake, intakeFormDirectory, intakeIssueSources, manageIntakeForms, readIntakeAnswers, readIntakeForm, saveIntakeForm, submitIntakeForm } from './intake.mjs';
 import { listCustomerRequests, manageFollowupLink, markCustomerConversationRead, postCustomerMessage, readCustomerRequest, readPublicFollowup, saveCustomerAccount, setCustomerRequestLinks } from './customer-requests.mjs';
 import { applyRequestResponseAlerts, requestResponseAlerts, saveTeamResponseRule, teamResponseRule } from './request-sla.mjs';
-import { canReadDocument, changeDocumentComment, changeDocumentLifecycle, changeDocumentReaction, createDocument, documentAccess, documentHistory,
+import { canReadDocument, changeDocumentComment, changeDocumentLifecycle, changeDocumentReaction, changeProjectDocumentLink, createDocument, documentAccess, documentHistory,
   documentSnapshot, documentSubtree, favoriteDocument, moveDocument, newDocumentMentionable, purgeDeletedDocuments, readDocument, restoreDocumentVersion,
-  saveDocument, searchDocuments, visitDocument } from './documents.mjs';
+  saveDocument, searchDocuments, visibleProjectDocumentLinks, visitDocument } from './documents.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -53,6 +70,16 @@ const assets = {
   '/customer-requests.js': ['customer-requests.js', 'text/javascript; charset=utf-8'],
   '/intake-config.js': ['intake-config.js', 'text/javascript; charset=utf-8'],
   '/documents.js': ['documents.js', 'text/javascript; charset=utf-8'],
+  '/home-layout.js': ['home-layout.js', 'text/javascript; charset=utf-8'],
+  '/search-query.js': ['search-query.js', 'text/javascript; charset=utf-8'],
+  '/reviews.js': ['reviews.js', 'text/javascript; charset=utf-8'],
+  '/insights.js': ['insights.js', 'text/javascript; charset=utf-8'],
+  '/cycle-report.js': ['cycle-report.js', 'text/javascript; charset=utf-8'],
+  '/cycle-progress.js': ['cycle-progress.js', 'text/javascript; charset=utf-8'],
+  '/cycle-calendar.js': ['cycle-calendar.js', 'text/javascript; charset=utf-8'],
+  '/settings-navigation.js': ['settings-navigation.js', 'text/javascript; charset=utf-8'],
+  '/audit-events.js': ['audit-events.js', 'text/javascript; charset=utf-8'],
+  '/audit-log.js': ['audit-log.js', 'text/javascript; charset=utf-8'],
   '/vendor/markdown-it.mjs': [new URL(import.meta.resolve('markdown-it/browser')), 'text/javascript; charset=utf-8'],
   '/vendor/prosemirror.css': [new URL(import.meta.resolve('prosemirror-view/style/prosemirror.css')), 'text/css; charset=utf-8'],
   '/priority.js': ['priority.js', 'text/javascript; charset=utf-8'],
@@ -87,6 +114,7 @@ function findIssue(actor, id) {
 
 function activeIssue(actor, id) {
   const issue = findIssue(actor, id);
+  requireActiveTeam(issue.team_id);
   assert(!issue.archived_at, 'Restore the issue before making changes.', 409);
   return issue;
 }
@@ -146,6 +174,7 @@ function writeLabels(issueId, labels) {
 function issueValues(actor, input, current) {
   const team = one('SELECT * FROM teams WHERE id = ?', current?.team_id || String(input.team_id ?? ''));
   assert(team && canSeeTeam(actor, team.id), 'Choose an accessible team.');
+  requireActiveTeam(team.id);
   const chosen = field => Object.hasOwn(input, field) ? input[field] : current?.[field];
   const title = string(chosen('title'), 200, 'Title');
   const description = string(chosen('description') ?? '', 20_000, 'Description', false);
@@ -252,7 +281,38 @@ function editIssue(actor, id, input) {
     const issue = activeIssue(actor, id);
     assert(!Object.hasOwn(input, 'if_updated_at') || input.if_updated_at === issue.updated_at,
       'This issue changed while you were editing. Copy your changes, then reopen the issue to review the latest version.', 409);
-    return applyIssueEdit(actor, issue, input);
+    if (!Object.hasOwn(input, 'manual_order')) return applyIssueEdit(actor, issue, input);
+    const order = input.manual_order;
+    assert(order && typeof order.anchor_id === 'string' && ['before', 'after'].includes(order.direction)
+      && Object.hasOwn(input, 'if_updated_at'), 'Choose an adjacent issue and current card versions.');
+    const anchor = activeIssue(actor, order.anchor_id);
+    assert(anchor.id !== issue.id, 'Choose a different issue as an anchor.');
+    assert(order.version === issue.manual_version && order.anchor_version === anchor.manual_version && order.anchor_updated_at === anchor.updated_at,
+      'The issue order changed. Review the lane before trying again.', 409);
+    applyIssueEdit(actor, issue, input);
+    reorderIssues([issue], anchor, order.direction);
+    return findIssue(actor, issue.id);
+  });
+}
+
+function reorderSelectedIssues(actor, input) {
+  const { issues: supplied, anchor_id: anchorId, direction } = input;
+  assert(Array.isArray(supplied) && supplied.length > 0 && supplied.length <= 500 && typeof anchorId === 'string'
+    && ['before', 'after'].includes(direction), 'Choose up to 500 issues and an adjacent anchor.');
+  return transaction(() => {
+    const anchor = activeIssue(actor, anchorId);
+    const issues = supplied.map(expected => {
+      assert(typeof expected?.id === 'string', 'Choose current issues.');
+      const issue = activeIssue(actor, expected.id);
+      assert(issue.updated_at === expected.updated_at && issue.manual_version === expected.version,
+        'One or more issues changed. Review the lane before trying again.', 409);
+      return issue;
+    });
+    assert(new Set([anchor.id, ...issues.map(issue => issue.id)]).size === issues.length + 1, 'Select each issue and its anchor once.');
+    assert(anchor.updated_at === input.anchor_updated_at && anchor.manual_version === input.anchor_version,
+      'The anchor changed. Review the lane before trying again.', 409);
+    reorderIssues(issues, anchor, direction);
+    return { count: issues.length, teams: [...new Set(issues.map(issue => issue.team_id))] };
   });
 }
 
@@ -300,6 +360,7 @@ function moveIssue(actor, id, { team_id: teamId, if_updated_at: expected }) {
 function moveDestination(actor, teamId) {
   const team = typeof teamId === 'string' && one('SELECT id, code, visibility FROM teams WHERE id = ?', teamId);
   assert(team && canSeeTeam(actor, team.id), 'Choose another accessible team.');
+  requireActiveTeam(team.id);
   return team;
 }
 
@@ -323,14 +384,14 @@ function moveSelectedIssues(actor, { issues, team_id: teamId }) {
   });
 }
 
-function moveIssueToTeam(actor, issue, team) {
+function issueMoveProperties(actor, issue, team) {
   const current = one('SELECT name, category FROM statuses WHERE id = ?', issue.status_id);
   const stage = current.category === 'triage' ? triageStatus(team.id)?.id
     : ['completed', 'canceled'].includes(current.category) ? null : intakeStatus(actor, team.id, false);
   const mapped = one(`SELECT id, category FROM statuses WHERE team_id = ? AND category = ? AND category <> 'triage'
     ORDER BY (name = ?) DESC, position LIMIT 1`, team.id, current.category, current.name)
     || defaultIssueStatus(team.id);
-  const status = stage || mapped.id;
+  const status_id = stage || mapped.id;
   const project = issue.project_id && one('SELECT project_id FROM project_teams WHERE project_id = ? AND team_id = ?', issue.project_id, team.id) ? issue.project_id : null;
   const assignee = issue.assignee_id && canAssign(actor, team, issue.assignee_id) ? issue.assignee_id : null;
   const cycle = issue.cycle_id && one(`SELECT destination.id FROM cycles AS source JOIN cycles AS destination
@@ -338,16 +399,21 @@ function moveIssueToTeam(actor, issue, team) {
     WHERE source.id = ? AND destination.team_id = ?`, issue.cycle_id, team.id);
   const cycleId = cycle && (!activeCycleStatus(mapped.category) || stage || !hasRolledOver(cycle.id)) ? cycle.id : null;
   const estimate = supportsEstimate(estimateSettings(team.id), issue.estimate) ? issue.estimate : null;
+  return { status_id, project_id: project, milestone_id: project ? issue.milestone_id : null, assignee_id: assignee, cycle_id: cycleId, estimate };
+}
+
+function moveIssueToTeam(actor, issue, team, properties = issueMoveProperties(actor, issue, team)) {
   const { sequence } = one('UPDATE teams SET sequence = sequence + 1 WHERE id = ? RETURNING sequence', team.id);
   const issueId = issue.id === issue.identifier ? assignInternalId(issue) : issue.id;
   run('INSERT INTO issue_aliases VALUES (?, ?, ?)', issue.identifier, issueId, issue.team_id);
   run(`UPDATE issues SET identifier = ?, team_id = ?, status_id = ?, project_id = ?, milestone_id = ?,
     assignee_id = ?, cycle_id = ?, estimate = ?, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`,
-  `${team.code}-${sequence}`, team.id, status, project, project ? issue.milestone_id : null, assignee, cycleId, estimate, nextIssueTimestamp(issue), issueId);
+  `${team.code}-${sequence}`, team.id, properties.status_id, properties.project_id, properties.milestone_id, properties.assignee_id,
+  properties.cycle_id, properties.estimate, nextIssueTimestamp(issue), issueId);
   moveTeamLabels(issueId, team.id);
   pauseSourceRecurrence(issueId, 'The source issue moved to a different team.');
   recordActivity(issueId, actor.id, 'moved this issue to another team');
-  if (issue.estimate !== estimate) recordActivity(issueId, actor.id, 'cleared the estimate after a team move');
+  if (issue.estimate !== properties.estimate) recordActivity(issueId, actor.id, 'cleared the estimate after a team move');
   return findIssue(actor, issueId);
 }
 
@@ -362,6 +428,7 @@ function assignInternalId(issue) {
   ];
   for (const [table, column] of references) run(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, id, issue.id);
   run("UPDATE favorites SET resource_id = ? WHERE kind = 'issue' AND resource_id = ?", id, issue.id);
+  run("UPDATE favorite_placements SET resource_id = ? WHERE kind = 'issue' AND resource_id = ?", id, issue.id);
   return id;
 }
 
@@ -376,12 +443,20 @@ function archiveIssue(actor, id, input) {
 }
 
 function setArchived(actor, issue, archived) {
+  requireActiveTeam(issue.team_id);
   if (Boolean(issue.archived_at) === archived) return issue;
   const reopen = !archived && hasRolledOver(issue.cycle_id) && activeCycleStatus(one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category);
   run('UPDATE issues SET archived_at = ?, cycle_id = ?, updated_at = ? WHERE id = ?', archived ? now() : null, reopen ? null : issue.cycle_id, nextIssueTimestamp(issue), issue.id);
+  if (!archived) clearInactiveAssignee(actor, issue);
   if (archived) pauseSourceRecurrence(issue.id, 'The source issue was archived.');
   recordActivity(issue.id, actor.id, archived ? 'archived this issue' : 'restored this issue');
   return findIssue(actor, issue.id);
+}
+
+function clearInactiveAssignee(actor, issue) {
+  if (!issue.assignee_id || !one('SELECT 1 FROM workspace_members WHERE person_id = ? AND deactivated_at IS NOT NULL', issue.assignee_id)) return;
+  run('UPDATE issues SET assignee_id = NULL WHERE id = ?', issue.id);
+  recordActivity(issue.id, actor.id, 'cleared the inactive assignee');
 }
 
 function setIssueDeleted(actor, id, input) {
@@ -391,6 +466,7 @@ function setIssueDeleted(actor, id, input) {
     const issue = findAccessibleIssue(actor, id, !input.deleted);
     const time = Date.now();
     assert(issue && (issue.deleted_at == null || issue.deleted_at + issueRetention > time), 'Issue not found.', 404);
+    requireActiveTeam(issue.team_id);
     assert(issue.updated_at === input.if_updated_at && (issue.deleted_at != null) !== input.deleted,
       'This issue changed. Refresh it before trying again.', 409);
     const reopen = !input.deleted && !issue.archived_at && hasRolledOver(issue.cycle_id)
@@ -398,18 +474,26 @@ function setIssueDeleted(actor, id, input) {
     const updatedAt = nextIssueTimestamp(issue);
     run('UPDATE issues SET deleted_at = ?, cycle_id = ?, updated_at = ? WHERE id = ?',
       input.deleted ? time : null, reopen ? null : issue.cycle_id, updatedAt, issue.id);
+    if (!input.deleted && !issue.archived_at) clearInactiveAssignee(actor, issue);
     if (input.deleted) pauseSourceRecurrence(issue.id, 'The source issue was deleted.');
     recordActivity(issue.id, actor.id, input.deleted ? 'deleted this issue' : 'recovered this issue');
     return { id: issue.id, identifier: issue.identifier, team_id: issue.team_id, archived_at: issue.archived_at, updated_at: updatedAt };
   });
 }
 
-function updateIssues(actor, { ids, property, value }) {
+function updateIssues(actor, { ids, property, value, versions }) {
   assert(Array.isArray(ids) && ids.length > 0 && ids.length <= 500 && ids.every(id => typeof id === 'string'), 'Select up to 500 issues.');
-  assert(['status', 'priority', 'assignee_id', 'archived'].includes(property), 'Choose a supported issue property.');
+  assert(['status', 'priority', 'assignee_id', 'archived', 'cycle_id'].includes(property), 'Choose a supported issue property.');
   return transaction(() => {
     const resolved = ids.map(id => (property === 'archived' ? findIssue : activeIssue)(actor, id));
-    const issues = [...new Map(resolved.map(issue => [issue.id, issue])).values()];
+    const selected = [...new Map(resolved.map(issue => [issue.id, issue])).values()];
+    const issues = property === 'cycle_id' ? selected.filter(issue => issue.cycle_id !== value) : selected;
+    if (property === 'cycle_id') {
+      assert(value === null || typeof value === 'string' && value.length > 0, 'Choose a cycle or clear the cycle assignment.');
+      assert(versions && typeof versions === 'object' && !Array.isArray(versions)
+        && selected.every(issue => Object.hasOwn(versions, issue.id) && typeof versions[issue.id] === 'string'), 'Select current issue versions.');
+      assert(issues.every(issue => versions[issue.id] === issue.updated_at), 'A selected issue changed. Refresh the selection before updating cycles.', 409);
+    }
     if (property === 'archived') assert(typeof value === 'boolean', 'Choose to archive or restore the selection.');
     for (const issue of issues) {
       if (property === 'archived') {
@@ -509,45 +593,223 @@ function commentHistory(actor, issueId, commentId) {
   return { revision: entry.revision, versions: all('SELECT revision, body, created_at FROM comment_versions WHERE activity_id = ? ORDER BY revision DESC', entry.id) };
 }
 
+function validProjectLead(actor, teamIds, lead) {
+  return !lead || typeof lead === 'string' && teamIds.some(id => canAssign(actor, one('SELECT id, visibility FROM teams WHERE id = ?', id), lead));
+}
+
+function validateProjectLead(actor, teamIds, lead) {
+  assert(validProjectLead(actor, teamIds, lead), 'Choose a lead who can access a project team.');
+}
+
+function validateProjectTeams(actor, teams, id) {
+  assert(Array.isArray(teams) && teams.length && teams.every(id => typeof id === 'string' && canSeeTeam(actor, id)), 'Choose at least one accessible team.');
+  const existing = id ? projectTeamIds(id) : [];
+  assert(teams.some(activeTeam) && teams.every(team => existing.includes(team) || activeTeam(team)),
+    'Choose an active team. Retired teams can keep their existing projects.', 409);
+}
+
+function projectTeamImpact(actor, id, teams, lead, labels) {
+  const current = projectTeamIds(id);
+  const add = [...new Set(teams)].filter(team => !current.includes(team)).sort();
+  const remove = current.filter(team => !teams.includes(team)).sort();
+  const issues = all('SELECT identifier, team_id, archived_at, deleted_at FROM issues WHERE project_id = ? ORDER BY identifier', id)
+    .filter(issue => remove.includes(issue.team_id));
+  const changes = projectLabelChanges(actor, id, teams, labels);
+  const labelNames = ids => ids.map(key => one('SELECT name, team_id FROM project_labels WHERE id = ?', key))
+    .filter(label => !label.team_id || canSeeTeam(actor, label.team_id)).map(label => label.name).sort();
+  const members = all(`SELECT person_id AS id, role FROM active_workspace_members
+    JOIN project_members USING (person_id) WHERE project_id = ? ORDER BY person_id`, id);
+  const hasAccess = (member, scope) => scope.some(team => canSeeTeam(member, team));
+  const owner = one('SELECT owner_id FROM projects WHERE id = ?', id).owner_id;
+  return {
+    add, remove, leadEligible: validProjectLead(actor, teams, lead), issueCount: issues.length,
+    examples: issues.filter(issue => issue.deleted_at == null).slice(0, 8).map(issue => ({ identifier: issue.identifier, archived: Boolean(issue.archived_at) })),
+    labelsAdded: labelNames(changes.add), labelsRemoved: labelNames(changes.remove),
+    membersLosingAccess: members.filter(member => hasAccess(member, current) && !hasAccess(member, teams)).length,
+    ownerNeedsReassignment: Boolean(owner && !eligibleProjectOwner(owner, teams)),
+  };
+}
+
+function previewProjectTeams(actor, id, input) {
+  return transaction(() => {
+    assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
+    assert(one('SELECT version FROM projects WHERE id = ?', id).version === input.version, 'This project changed. Reopen it before editing.', 409);
+    validateProjectTeams(actor, input.team_ids, id);
+    return projectTeamImpact(actor, id, input.team_ids, input.lead_id, input.label_ids);
+  });
+}
+
 function saveProject(actor, input, id) {
   assert(actor.role !== 'guest', 'Project administration is available to members.', 403);
-  const name = string(input.name, 100, 'Name');
-  const description = string(input.description ?? '', 5_000, 'Description', false);
-  const teamIds = input.team_ids;
-  const lead = input.lead_id || null;
-  const status = input.status || 'Planned';
-  const initiativeId = input.initiative_id;
-  if (initiativeId !== undefined) assert(!id && typeof initiativeId === 'string' && initiativeId && Number.isInteger(input.initiative_version),
-    'Choose an initiative and its current version.');
-  const target = date(input.target_date ?? null, 'Target date');
-  assert(Array.isArray(teamIds) && teamIds.length && teamIds.every(id => typeof id === 'string' && canSeeTeam(actor, id)), 'Choose at least one accessible team.');
-  assert(!lead || typeof lead === 'string' && teamIds.some(id => canAssign(actor, one('SELECT id, visibility FROM teams WHERE id = ?', id), lead)), 'Choose a lead who can access a project team.');
-  assert(['Planned', 'In progress', 'Done'].includes(status), 'Choose a valid project status.');
   return transaction(() => {
+    if (!id) input = projectTemplateInput(actor, input);
+    const name = string(input.name, 100, 'Name');
+    const description = string(input.description ?? '', 5_000, 'Description', false);
+    const summary = input.summary === undefined ? null : string(input.summary, 240, 'Summary', false);
+    const teamIds = input.team_ids;
+    const lead = input.lead_id || null;
+    const status = projectStatus(input.status || defaultProjectStatus);
+    const initiativeId = input.initiative_id;
+    if (initiativeId !== undefined) assert(!id && typeof initiativeId === 'string' && initiativeId && Number.isInteger(input.initiative_version),
+      'Choose an initiative and its current version.');
+    const target = date(input.target_date ?? null, 'Target date');
+    validateProjectTeams(actor, teamIds, id);
+    validateProjectLead(actor, teamIds, lead);
+    const milestones = id ? [] : projectMilestoneNames(input.milestones);
     const projectId = id || randomUUID();
-    const current = id ? one('SELECT start_date, priority, version FROM projects WHERE id = ?', id) : null;
+    const current = id ? one('SELECT start_date, priority, version, status FROM projects WHERE id = ?', id) : null;
     if (id) assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
     assert(!id || !Object.hasOwn(input, 'version') || input.version === current.version, 'This project changed. Reopen it before editing.', 409);
-    let start = Object.hasOwn(input, 'start_date') ? date(input.start_date, 'Start date') : current?.start_date ?? null;
-    const today = now().slice(0, 10);
-    if (!start && status === 'In progress' && (!target || today <= target)) start = today;
+    assert(status && (!status.archived_at || status.id === current?.status), 'Choose an available project status.');
+    if (id && input.team_review) {
+      const impact = projectTeamImpact(actor, id, teamIds, lead, input.label_ids);
+      assert(isDeepStrictEqual(impact, input.team_review), 'Team transfer impact changed. Review the current changes before saving.', 409);
+    }
+    const requestedStart = Object.hasOwn(input, 'start_date') ? date(input.start_date, 'Start date') : current?.start_date;
+    const start = projectStatusStartDate(requestedStart, status.category, target, now().slice(0, 10));
     const priority = input.priority ?? current?.priority ?? 0;
     assert(!start || !target || start <= target, 'The target date must be on or after the start date.');
     assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid project priority.');
     if (id) {
-      for (const { team_id: team } of all('SELECT team_id FROM project_teams WHERE project_id = ?', id)) {
+      for (const team of projectTeamIds(id)) {
         if (teamIds.includes(team)) continue;
         const linked = one('SELECT identifier FROM issues WHERE project_id = ? AND team_id = ? LIMIT 1', id, team);
         assert(!linked, linked && `Remove this project from ${linked.identifier} and the team’s other linked issues before removing the team.`, 409);
         run('DELETE FROM project_teams WHERE project_id = ? AND team_id = ?', id, team);
       }
-      run('UPDATE projects SET name = ?, description = ?, status = ?, lead_id = ?, target_date = ?, start_date = ?, priority = ?, updated_at = ?, version = version + 1 WHERE id = ?', name, description, status, lead, target, start, priority, now(), id);
+      run('UPDATE projects SET name = ?, description = ?, summary = COALESCE(?, summary), status = ?, lead_id = ?, target_date = ?, start_date = ?, priority = ?, updated_at = ?, version = version + 1 WHERE id = ?', name, description, summary, status.id, lead, target, start, priority, now(), id);
     } else {
-      run('INSERT INTO projects(id, name, description, status, lead_id, target_date, color, start_date, priority, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', projectId, name, description, status, lead, target, 'green', start, priority, now());
+      run('INSERT INTO projects(id, name, description, summary, status, lead_id, target_date, color, start_date, priority, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', projectId, name, description, summary ?? '', status.id, lead, target, 'green', start, priority, now(), actor.id);
+      milestones.forEach((milestone, position) => run('INSERT INTO milestones (id, project_id, name, description, position) VALUES (?, ?, ?, ?, ?)',
+        randomUUID(), projectId, milestone, '', position));
     }
     for (const team of new Set(teamIds)) run('INSERT OR IGNORE INTO project_teams VALUES (?, ?)', projectId, team);
+    updateProjectLabels(actor, projectId, teamIds, input.label_ids);
     if (initiativeId) writeInitiativeProjectLinks(actor, initiativeId, { link_ids: [projectId], unlink_ids: [], version: input.initiative_version });
     return { id: projectId };
+  });
+}
+
+function changeProjectStatus(actor, id, { status, version }) {
+  const { updated } = changeProjectProperties(actor, { projects: [{ id, version }], property: 'status', value: status });
+  return { updated: updated > 0 };
+}
+
+function changeProjectDetail(actor, id, { property, value, version, new_label: draft }) {
+  if (['status', 'priority'].includes(property)) return changeProjectProperties(actor, { projects: [{ id, version }], property, value });
+  assert(['lead_id', 'start_date', 'target_date', 'description', 'summary', 'appearance', 'labels'].includes(property) && Number.isInteger(version), 'Choose a project property and the current project version.');
+  return transaction(() => {
+    assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
+    const current = one('SELECT lead_id, start_date, target_date, description, summary, icon, color, version FROM projects WHERE id = ?', id);
+    assert(current.version === version, 'This project changed. Reopen the editor before saving.', 409);
+    const teams = projectTeamIds(id);
+    if (property === 'labels') {
+      assert(Array.isArray(value), 'Choose valid project labels.');
+      let label;
+      if (draft !== undefined) {
+        assert(actor.role === 'owner', 'Project label creation is available to the workspace owner.', 403);
+        assert(draft && typeof draft === 'object' && !Array.isArray(draft), 'Enter a project label.');
+        const { name, color, group_id, team_id = null } = draft;
+        assert(team_id === null || projectLabelTeamIds(teams).includes(team_id), 'Choose a linked or parent team for this project.');
+        label = writeLabel(actor, { name, color, group_id, team_id }, undefined, true);
+      }
+      const updated = updateProjectLabels(actor, id, teams, label ? [...value, label.id] : value);
+      if (updated) run('UPDATE projects SET updated_at = ?, version = version + 1 WHERE id = ?', now(), id);
+      return { updated, teams, label };
+    }
+    if (property === 'appearance') {
+      assert(value && typeof value.icon === 'string' && typeof value.color === 'string'
+        && Object.hasOwn(projectIconOptions, value.icon) && Object.hasOwn(projectColorOptions, value.color), 'Choose a valid icon and color.');
+      if (current.icon === value.icon && current.color === value.color) return { updated: 0, teams };
+      run('UPDATE projects SET icon = ?, color = ?, updated_at = ?, version = version + 1 WHERE id = ?', value.icon, value.color, now(), id);
+      return { updated: 1, teams };
+    }
+    let next;
+    if (property === 'lead_id') {
+      assert(value === null || typeof value === 'string', 'Choose a valid lead.');
+      next = value || null;
+      validateProjectLead(actor, teams, next);
+    } else if (property === 'description') next = string(value, 5000, 'Description', false);
+    else if (property === 'summary') next = string(value, 240, 'Summary', false);
+    else {
+      next = date(value, property === 'start_date' ? 'Start date' : 'Target date');
+      const start = property === 'start_date' ? next : current.start_date;
+      const target = property === 'target_date' ? next : current.target_date;
+      assert(!start || !target || start <= target, 'The target date must be on or after the start date.');
+    }
+    if (current[property] === next) return { updated: 0, teams };
+    run(`UPDATE projects SET ${property} = ?, updated_at = ?, version = version + 1 WHERE id = ?`, next, now(), id);
+    return { updated: 1, teams };
+  });
+}
+
+function saveProjectMembers(actor, id, { member_ids: members, version }) {
+  assert(Array.isArray(members) && members.length <= 500 && members.every(person => typeof person === 'string') && Number.isInteger(version), 'Choose up to 500 project members and the current project version.');
+  return transaction(() => {
+    assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
+    assert(one('SELECT version FROM projects WHERE id = ?', id).version === version, 'This project changed. Reopen the member picker before saving.', 409);
+    const teams = projectTeamIds(id);
+    const selected = new Set(members);
+    for (const personId of selected) {
+      const person = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', personId);
+      assert(person && teams.some(team => canSeeTeam(person, team)), 'Choose members with access to a project team.');
+    }
+    const previous = new Set(all('SELECT person_id FROM project_members WHERE project_id = ?', id).map(row => row.person_id));
+    const added = [...selected].filter(person => !previous.has(person));
+    const removed = [...previous].filter(person => !selected.has(person));
+    for (const person of removed) run('DELETE FROM project_members WHERE project_id = ? AND person_id = ?', id, person);
+    for (const person of added) run('INSERT INTO project_members VALUES (?, ?)', id, person);
+    const updated = Boolean(added.length || removed.length);
+    if (updated) run('UPDATE projects SET updated_at = ?, version = version + 1 WHERE id = ?', now(), id);
+    return { updated, teams };
+  });
+}
+
+function projectOwnership(actor, id, input) {
+  return transaction(() => {
+    const project = one('SELECT owner_id, version FROM projects WHERE id = ?', id);
+    assert(project && canEditProject(actor, id) && (actor.role === 'owner' || actor.id === project.owner_id), 'Project ownership is unavailable.', 404);
+    const teams = projectTeamIds(id);
+    if (!input) {
+      const candidates = all(`SELECT person.id, person.name FROM active_workspace_members AS member
+        JOIN people AS person ON person.id = member.person_id WHERE member.role <> 'guest' ORDER BY person.name COLLATE NOCASE, person.id`)
+        .filter(person => eligibleProjectOwner(person.id, teams));
+      return { owner_id: project.owner_id, version: project.version, candidates };
+    }
+    assert(project.version === input.version, 'This project changed. Reopen the ownership picker and try again.', 409);
+    const owner = input.owner_id;
+    assert(typeof owner === 'string' && eligibleProjectOwner(owner, teams), 'Choose a member with access to every project team.');
+    if (owner === project.owner_id) return { updated: false, teams };
+    run('UPDATE projects SET owner_id = ?, updated_at = ?, version = version + 1 WHERE id = ?', owner, now(), id);
+    return { updated: true, teams };
+  });
+}
+
+function changeProjectProperties(actor, { projects, property, value }) {
+  assert(Array.isArray(projects) && projects.length > 0 && projects.length <= 500
+    && projects.every(item => typeof item?.id === 'string' && Number.isInteger(item.version))
+    && new Set(projects.map(item => item.id)).size === projects.length, 'Choose up to 500 distinct projects and their current versions.');
+  return transaction(() => {
+    const status = property === 'status' ? projectStatus(value) : null;
+    assert(property === 'status' ? status : property === 'priority' && Number.isInteger(value) && value >= 0 && value <= 4,
+      'Choose a valid project status or priority.');
+    const timestamp = now();
+    const teams = new Set();
+    let updated = 0;
+    for (const { id, version } of projects) {
+      assert(canEditProject(actor, id), 'Project not found or access is limited.', 404);
+      const project = one('SELECT status, priority, start_date, target_date, version FROM projects WHERE id = ?', id);
+      assert(version === project.version, 'A project changed. Refresh the projects before applying changes.', 409);
+      if (value === project[property]) continue;
+      if (property === 'status') {
+        assert(!status.archived_at, 'Choose an available project status.');
+        const start = projectStatusStartDate(project.start_date, status.category, project.target_date, timestamp.slice(0, 10));
+        run('UPDATE projects SET status = ?, start_date = ?, updated_at = ?, version = version + 1 WHERE id = ?', value, start, timestamp, id);
+      } else run('UPDATE projects SET priority = ?, updated_at = ?, version = version + 1 WHERE id = ?', value, timestamp, id);
+      updated += 1;
+      for (const team of projectTeamIds(id)) teams.add(team);
+    }
+    return { updated, teams: [...teams] };
   });
 }
 
@@ -558,6 +820,7 @@ function saveCycle(actor, input, id) {
   const start = date(input.start_date ?? null, 'Start date');
   const end = date(input.end_date ?? null, 'End date');
   assert(canSeeTeam(actor, team), 'Choose an accessible team.');
+  requireActiveTeam(team);
   assert(start && end && start <= end, 'Choose a valid date range.');
   return transaction(() => {
     if (id) {
@@ -566,7 +829,8 @@ function saveCycle(actor, input, id) {
       assert(cycle.team_id === team, 'Choose the existing team for this cycle.');
       assert(!cycle.archived_at, 'Restore this cycle before editing it.', 409);
       assert(!Object.hasOwn(input, 'version') || input.version === cycle.version, 'This cycle changed. Reopen it before editing.', 409);
-      assert(!hasRolledOver(id) || cycle.start_date === start && cycle.end_date === end, 'Dates are fixed after a cycle rolls over.', 409);
+      const hasFinalReport = one('SELECT cycle_id FROM cycle_report_snapshots WHERE cycle_id = ? AND closed = 1', id);
+      assert(!(hasRolledOver(id) || hasFinalReport) || cycle.start_date === start && cycle.end_date === end, 'Dates are fixed after a cycle is recorded.', 409);
     }
     const cycleId = id || randomUUID();
     assert(!one('SELECT id FROM cycles WHERE id <> ? AND team_id = ? AND start_date <= ? AND end_date >= ?', cycleId, team, end, start), 'This cycle overlaps an existing cycle for the team.', 409);
@@ -577,28 +841,36 @@ function saveCycle(actor, input, id) {
   });
 }
 
-function issueViewConfig(actor, { scope, layout, tab, filters }) {
+function issueViewConfig(actor, { scope, layout, tab, filters, attached }) {
   const tabs = ['all', 'active', 'backlog', 'assigned', 'created', 'subscribed'];
   if (scope === 'mine') tabs.push('activity');
   assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && tabs.includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'sort', 'group'];
+  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'projectLabel', 'projectTeam', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'sort', 'group', 'swimlane'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
-  assert(!filters.group || ['status', 'assignee', 'priority', 'team', 'none'].includes(filters.group), 'Choose a valid grouping.');
+  const groups = ['status', 'assignee', 'priority', 'team', 'none'];
+  if (scope.startsWith('projects/')) groups.push('milestone');
+  assert(!filters.group || groups.includes(filters.group), 'Choose a valid grouping.');
+  assert(!filters.swimlane || groups.filter(group => group !== 'none').includes(filters.swimlane), 'Choose a valid swimlane grouping.');
   assert(!filters.dependency || ['blocked', 'blocking'].includes(filters.dependency), 'Choose a valid dependency filter.');
   assert(!filters.estimate || /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/.test(filters.estimate), 'Choose a valid estimate filter.');
-  return { scope, layout, tab, filters };
+  assert(attached === undefined || attached === false || attached === true && scope.startsWith('projects/'), 'Attach the view to a project.');
+  assert(!filters.projectTeam || scope.startsWith('projects/'), 'Choose a team for a project issue view.');
+  const config = { scope, layout, tab, filters, ...(attached === true ? { attached } : {}) };
+  assert(canSeeView(actor, config), 'Saved view is unavailable.', 404);
+  return config;
 }
 
 function planningViewConfig(actor, { scope, display, filters }) {
   const projects = projectViewScope(scope);
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = projects ? ['status', 'priority', 'health', 'initiative'] : ['team', 'owner', 'priority', 'health', 'favorite', 'label'];
+  const allowed = projects ? projectViewFilters : ['team', 'owner', 'priority', 'health', 'favorite', 'label'];
   assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 128), 'Invalid view filters.');
-  assert(!filters.status || projectStatuses.includes(filters.status), 'Choose a valid status.');
+  assert(!filters.status || projectStatus(filters.status), 'Choose a valid status.');
   assert(!filters.priority || /^[0-4]$/.test(filters.priority), 'Choose a valid priority.');
   assert(!filters.health || ['none', 'on_track', 'at_risk', 'off_track'].includes(filters.health), 'Choose valid health.');
   assert(!filters.favorite || filters.favorite === 'yes', 'Choose a valid favorites filter.');
+  assert(!filters.dependency || projectDependencyFilters.some(({ id }) => id === filters.dependency), 'Choose a valid project dependency filter.');
   assert(display && typeof display === 'object' && !Array.isArray(display), 'Invalid view display settings.');
   const settings = projects ? projectDirectorySettings(display) : initiativeDirectorySettings(display);
   assert(Object.entries(display).every(([key, value]) => Object.hasOwn(settings, key) && JSON.stringify(value) === JSON.stringify(settings[key])), 'Invalid view display settings.');
@@ -610,23 +882,42 @@ function planningViewConfig(actor, { scope, display, filters }) {
 function saveView(actor, input, id) {
   return transaction(() => {
     const before = id ? one('SELECT * FROM views WHERE id = ? AND owner_id = ?', id, actor.id) : null;
-    assert(!id || before && canReadSavedView(actor, before), 'View not found.', 404);
+    assert(!id || before && canReadSavedView(actor, before) && canManageSavedView(actor, before), 'View not found.', 404);
     assert(!before || input.version === undefined || input.version === before.version, 'This view changed. Reopen it before saving.', 409);
     const name = string(input.name ?? before?.name, 60, 'Name');
     const source = Object.hasOwn(input, 'config') ? input.config ?? {} : before ? JSON.parse(before.config) : {};
     const config = source.scope === 'initiatives' || projectViewScope(source.scope) ? planningViewConfig(actor, source) : issueViewConfig(actor, source);
+    if (config.attached) assert(canEditProject(actor, config.scope.split('/')[1]) && canReadSharedViewFilters(actor, config),
+      'Choose an editable project and accessible filters.', 403);
     const visibility = Object.hasOwn(input, 'visibility') ? input.visibility : before?.visibility ?? 'private';
     const teamId = visibility === 'team' ? input.share_team_id ?? before?.share_team_id : null;
     assert(['private', 'workspace', 'team'].includes(visibility), 'Choose a view visibility.');
+    assert(!config.attached || visibility === 'private', 'Attached views use access to the project.');
     assert(visibility === 'private' || actor.role !== 'guest', 'Only workspace members can share views.', 403);
     assert(visibility !== 'team' || typeof teamId === 'string' && canShareViewWithTeam(actor, teamId), 'Choose a team you belong to.', 403);
     assert(visibility === 'private' || canReadSharedViewFilters(actor, config), 'Choose accessible resources before sharing this view.', 404);
     const viewId = id || randomUUID();
-    if (before) run('UPDATE views SET name = ?, config = ?, visibility = ?, share_team_id = ?, version = version + 1 WHERE id = ?',
-      name, JSON.stringify(config), visibility, teamId, viewId);
+    if (before) {
+      const previous = JSON.parse(before.config);
+      const position = config.attached && previous.attached && config.scope === previous.scope ? before.project_position : null;
+      run('UPDATE views SET name = ?, config = ?, visibility = ?, share_team_id = ?, project_position = ?, version = version + 1 WHERE id = ?',
+        name, JSON.stringify(config), visibility, teamId, position, viewId);
+    }
     else run('INSERT INTO views(id, name, config, owner_id, visibility, share_team_id) VALUES (?, ?, ?, ?, ?, ?)',
       viewId, name, JSON.stringify(config), actor.id, visibility, teamId);
-    return { before, after: { id: viewId, owner_id: actor.id, visibility, share_team_id: teamId, config, version: (before?.version || 0) + 1 } };
+    const after = { id: viewId, owner_id: actor.id, visibility, share_team_id: teamId, config, version: (before?.version || 0) + 1 };
+    if (before) {
+      for (const { team_id } of all('SELECT team_id FROM team_issue_defaults WHERE view_id = ?', viewId)) {
+        if (!isTeamDefaultView(after, team_id)) run('UPDATE team_issue_defaults SET view_id = NULL, version = version + 1 WHERE team_id = ?', team_id);
+      }
+      const renamed = name !== before.name;
+      const settingsChanged = !isDeepStrictEqual(config, JSON.parse(before.config));
+      if (renamed || settingsChanged) {
+        const reason = renamed && settingsChanged ? 'name_and_settings' : renamed ? 'name' : 'settings';
+        notifySavedViewChange(before, after, reason);
+      }
+    }
+    return { before, after };
   });
 }
 
@@ -686,21 +977,21 @@ function publish({ teams = [], people = [], requireAllTeams = false }) {
   }
 }
 
-function publishInitiative(teamId, projectIds) {
-  const recipients = all("SELECT person_id AS id, role FROM workspace_members WHERE role <> 'guest'")
+function publishToWorkspaceMembers(teamId, projectIds) {
+  const recipients = all("SELECT person_id AS id, role FROM active_workspace_members WHERE role <> 'guest'")
     .filter(actor => (!teamId || canSeeTeam(actor, teamId)) && (!projectIds || projectIds.some(id => canSeeProject(actor, id))));
   publish({ people: recipients.map(actor => actor.id) });
 }
 
 function publishSavedView(...versions) {
   const views = versions.filter(Boolean);
-  const recipients = all('SELECT person_id AS id, role FROM workspace_members')
+  const recipients = all('SELECT person_id AS id, role FROM active_workspace_members')
     .filter(actor => views.some(view => actor.id === view.owner_id || canReadSavedView(actor, view)));
   publish({ people: recipients.map(actor => actor.id) });
 }
 
 function documentAudience(ids) {
-  return all('SELECT person_id AS id, role FROM workspace_members')
+  return all('SELECT person_id AS id, role FROM active_workspace_members')
     .filter(actor => ids.some(id => canReadDocument(actor, id))).map(actor => actor.id);
 }
 
@@ -731,7 +1022,7 @@ if (process.env.RELAY_MCP_RESOURCE_URL) {
   handleOAuthMcp = createOAuthMcpHandler({
     snapshot,
     accountForEmail: email => one(`SELECT member.person_id AS id, member.role, member.workspace_id
-      FROM accounts AS account JOIN workspace_members AS member ON member.person_id = account.person_id
+      FROM accounts AS account JOIN active_workspace_members AS member ON member.person_id = account.person_id
       WHERE account.email = ?`, email),
     mutations: {
       create: (actor, input) => publishIssue(createIssue(actor, input)),
@@ -768,10 +1059,13 @@ const server = createServer(async (req, res) => {
       const actor = sessionActor(req);
       return json(res, 200, actor ? { signedIn: true } : { signedIn: false, needsSetup: needsSetup(), workspace: workspace().name });
     }
-    if (method === 'POST' && path === '/api/attachments') {
+    const projectFile = path.match(/^\/api\/projects\/([a-z0-9-]+)\/files(?:\/([0-9a-f-]{36}))?$/i);
+    if (method === 'POST' && (path === '/api/attachments' || projectFile && !projectFile[2])) {
       const actor = sessionActor(req);
       assert(actor, 'Sign in to upload files.', 401);
-      return json(res, 201, await uploadAttachment(actor, req));
+      const item = await uploadAttachment(actor, req, projectFile?.[1]);
+      if (projectFile) publish({ teams: projectTeamIds(projectFile[1]) });
+      return json(res, 201, item);
     }
     const publicIntake = path.match(/^\/api\/intake\/public\/([0-9a-f-]{36})$/);
     if (publicIntake && method === 'GET') return json(res, 200, readIntakeForm(null, publicIntake[1], true));
@@ -796,7 +1090,7 @@ const server = createServer(async (req, res) => {
       const person = await authorize(input);
       startSession(req, res, person);
       if (path === '/api/invitations/accept') {
-        const owner = one("SELECT person_id FROM workspace_members WHERE role = 'owner'");
+        const owner = one("SELECT person_id FROM active_workspace_members WHERE role = 'owner'");
         const teams = all('SELECT team_id FROM team_members WHERE person_id = ?', person).map(link => link.team_id);
         publish({ teams, people: [owner.person_id] });
       }
@@ -813,16 +1107,26 @@ const server = createServer(async (req, res) => {
     if (fileId && ['GET', 'HEAD'].includes(method)) {
       return downloadAttachment(actor, fileId, req, res, url.searchParams.has('download'));
     }
+    if (projectFile?.[2] && method === 'DELETE') {
+      removeProjectFile(actor, projectFile[1], projectFile[2]);
+      publish({ teams: projectTeamIds(projectFile[1]) });
+      return json(res, 200, { removed: true });
+    }
     if (method === 'GET' && path === '/api/workspace') {
-      const state = snapshot(actor);
       const { documents, deletedDocuments, documentFavorites } = documentSnapshot(actor);
+      const state = snapshot(actor, documents);
       return json(res, 200, {
         ...state,
         intakeForms: intakeFormDirectory(state.teams),
         intakeSources: intakeIssueSources(actor, state.issues),
-        documents, deletedDocuments, favorites: [...state.favorites, ...documentFavorites],
+        homeLayouts: homeLayouts(state.teams),
+        reviewSetup: reviewSetup(actor),
+        insightDashboards: insightDashboards(actor, state.teams),
+        cycleForecastHistory: actor.role === 'guest' ? [] : cycleForecastHistory(state.cycles),
+        documents, deletedDocuments, projectDocumentLinks: visibleProjectDocumentLinks(state.projects, documents), projectFiles: projectFileSnapshot(state.projects),
+        favorites: organizeFavorites(actor, [...state.favorites, ...documentFavorites]), favoriteFolders: favoriteFolders(actor),
         inbox: [...state.inbox, ...documentNotifications(actor), ...requestResponseAlerts(actor), ...projectNotifications(actor),
-          ...projectReminderNotifications(actor), ...initiativeNotifications(actor)].sort((a, b) => b.updated_at - a.updated_at),
+          ...projectReminderNotifications(actor), ...initiativeNotifications(actor), ...savedViewNotifications(actor)].sort((a, b) => b.updated_at - a.updated_at),
         projectSubscriptions: all('SELECT project_id FROM project_subscriptions WHERE person_id = ?', actor.id)
           .map(follow => follow.project_id).filter(id => state.projects.some(project => project.id === id)),
         issueDrafts: draftSummaries(actor, state.teams.map(team => team.id)),
@@ -833,6 +1137,56 @@ const server = createServer(async (req, res) => {
       });
     }
     if (method === 'GET' && path === '/api/events') return stream(req, res);
+    const cycleAvailability = path.match(/^\/api\/cycles\/([a-z0-9-]+)\/availability\/([a-z0-9-]+)$/i);
+    if (method === 'PATCH' && cycleAvailability) {
+      const [, cycleId, personId] = cycleAvailability;
+      const result = saveCycleAvailability(actor, cycleId, personId, input);
+      publish({ teams: [result.teamId] });
+      return json(res, 200, { version: result.version });
+    }
+    if (method === 'GET' && (path === '/api/insights/capacity' || path === '/api/insights/capacity/export')) {
+      const report = cycleCapacityReport(actor, url.searchParams.get('cycle'), url.searchParams.get('unit'));
+      if (path === '/api/insights/capacity') return json(res, 200, report);
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="relay-cycle-capacity.csv"', 'Cache-Control': 'no-store' });
+      return res.end(cycleReportCsv(report));
+    }
+    if (method === 'POST' && path === '/api/insights/dashboards') {
+      const dashboard = createInsightDashboard(actor, input);
+      if (dashboard.visibility === 'shared') publishToWorkspaceMembers(dashboard.team_id);
+      else publish({ people: [actor.id] });
+      return json(res, 201, dashboard);
+    }
+    const insightDashboard = path.match(/^\/api\/insights\/dashboards\/([0-9a-f-]{36})$/);
+    if (insightDashboard) {
+      const [, id] = insightDashboard;
+      if (method === 'GET') return json(res, 200, readInsightDashboard(actor, id));
+      if (method === 'PATCH' || method === 'DELETE') {
+        const dashboard = changeInsightDashboard(actor, id, input, method === 'DELETE');
+        if (dashboard.visibility === 'shared') publishToWorkspaceMembers(dashboard.team_id);
+        else publish({ people: [actor.id] });
+        return json(res, 200, dashboard);
+      }
+    }
+    if (method === 'GET' && (path === '/api/insights' || path === '/api/insights/export')) {
+      const report = issueInsights(actor, url.searchParams);
+      if (path === '/api/insights') return json(res, 200, report);
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="relay-insights.csv"', 'Cache-Control': 'no-store' });
+      return res.end(insightsCsv(report));
+    }
+    if (path === '/api/reviews/navigation' && method === 'PATCH') {
+      setReviewNavigation(actor, input.hidden);
+      publish({ people: [actor.id] });
+      return json(res, 200, reviewSetup(actor));
+    }
+    const reviewRequest = path.match(/^\/api\/reviews\/connection-request(?:\/([a-z0-9-]+))?$/);
+    if (reviewRequest && (method === 'DELETE' || method === 'POST' && !reviewRequest[1])) {
+      const [, requester] = reviewRequest;
+      if (method === 'POST') requestReviewConnection(actor);
+      else clearReviewConnectionRequest(actor, requester);
+      const owner = one("SELECT person_id FROM active_workspace_members WHERE role = 'owner'");
+      publish({ people: [...new Set([requester || actor.id, owner?.person_id].filter(Boolean))] });
+      return json(res, 200, reviewSetup(actor));
+    }
     if (path === '/api/notification-preferences') {
       if (method === 'GET') return json(res, 200, notificationPreferences(actor.id));
       if (method === 'PATCH') {
@@ -902,12 +1256,23 @@ const server = createServer(async (req, res) => {
         return json(res, id ? 200 : 201, saved);
       }
     }
-    if (method === 'GET' && path === '/api/documents/search') return json(res, 200, searchDocuments(actor, url.searchParams.get('q')));
+    if (method === 'GET' && path === '/api/documents/search') return json(res, 200, searchDocuments(actor, url.searchParams.get('q') ?? '', url.searchParams.get('team')));
     if (method === 'POST' && path === '/api/documents/mentionable') return json(res, 200, newDocumentMentionable(actor, input));
     if (method === 'POST' && path === '/api/documents') {
       const item = createDocument(actor, input);
       publish({ people: documentAudience([item.id]) });
       return json(res, 201, item);
+    }
+    const projectDocument = path.match(/^\/api\/projects\/([a-z0-9-]+)\/documents\/([0-9a-f-]{36})$/i);
+    if (projectDocument && ['PUT', 'DELETE'].includes(method)) {
+      const [, projectId, documentId] = projectDocument;
+      const result = changeProjectDocumentLink(actor, projectId, documentId, method === 'DELETE');
+      if (result.updated) {
+        const people = all('SELECT person_id AS id, role FROM active_workspace_members')
+          .filter(viewer => canSeeProject(viewer, projectId) && canReadDocument(viewer, documentId)).map(viewer => viewer.id);
+        publish({ people });
+      }
+      return json(res, 200, result);
     }
     const documentRoute = path.match(/^\/api\/documents\/([0-9a-f-]{36})(?:\/(access|archive|deleted|history|move|visits|comments)(?:\/([0-9a-f-]+))?)?$/i);
     const documentReaction = path.match(/^\/api\/documents\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})\/reaction$/i);
@@ -989,14 +1354,27 @@ const server = createServer(async (req, res) => {
         return json(res, 200, { removed: true });
       }
     }
+    const homeLayout = path.match(/^\/api\/home(?:\/teams\/([a-z0-9-]+))?\/layout$/i);
+    if (homeLayout && method === 'PATCH') {
+      const team = homeLayout[1] || null;
+      const layout = saveHomeLayout(actor, team, input);
+      publish(team ? { teams: [team] } : { people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
+      return json(res, 200, layout);
+    }
     const homeResource = path.match(/^\/api\/home(?:\/teams\/([a-z0-9-]+))?\/resources(?:\/([a-z0-9-]+))?$/i);
     if (homeResource) {
       const [, teamId = null, id] = homeResource;
       if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
         const result = changeHomeResource(actor, teamId, input, id, method === 'DELETE');
-        if (teamId) publish({ teams: [teamId] });
+        if (result.documentId) {
+          const people = documentAudience([result.documentId]).filter(id => {
+            const member = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', id);
+            return teamId ? canSeeTeam(member, teamId) : member.role !== 'guest';
+          });
+          publish({ people });
+        } else if (teamId) publish({ teams: [teamId] });
         else {
-          const people = all("SELECT person_id AS id, role FROM workspace_members WHERE role <> 'guest'")
+          const people = all("SELECT person_id AS id, role FROM active_workspace_members WHERE role <> 'guest'")
             .filter(member => (!result.issueTeam || canSeeTeam(member, result.issueTeam)) && (!result.projectId || canSeeProject(member, result.projectId)))
             .map(member => member.id);
           publish({ people });
@@ -1009,28 +1387,140 @@ const server = createServer(async (req, res) => {
       if (favorite.changed) publish({ people: [actor.id] });
       return json(res, 200, { favorite: input.favorite, resource_id: favorite.id });
     }
+    const favoriteFolder = path.match(/^\/api\/favorites\/folders(?:\/([0-9a-f-]{36}))?$/i);
+    if (favoriteFolder && (!favoriteFolder[1] && method === 'POST' || favoriteFolder[1] && ['PATCH', 'DELETE'].includes(method))) {
+      const result = saveFavoriteFolder(actor, input, favoriteFolder[1], method === 'DELETE');
+      publish({ people: [actor.id] });
+      return json(res, favoriteFolder[1] ? 200 : 201, result);
+    }
+    if (method === 'PATCH' && path === '/api/favorites/placement') {
+      const regular = snapshot(actor).favorites;
+      const { documentFavorites } = documentSnapshot(actor);
+      const result = placeFavorite(actor, [...regular, ...documentFavorites], input);
+      if (result.updated) publish({ people: [actor.id] });
+      return json(res, 200, result);
+    }
+    const teamAdmin = path.match(/^\/api\/team-settings\/([a-z0-9-]+)(?:\/(details|access|owners|default-view)(?:\/([a-z0-9-]+))?)?$/i);
+    if (teamAdmin) {
+      const [, id, area, action] = teamAdmin;
+      if (method === 'GET' && !area) return json(res, 200, teamAdministration(actor, id));
+      if (method === 'PATCH' && area === 'default-view' && !action) {
+        const result = saveTeamIssueDefault(actor, id, input);
+        if (result.changed) publish({ teams: [id], people: [actor.id] });
+        return json(res, 200, result);
+      }
+      if (method === 'PATCH' && area === 'details' && !action) {
+        const result = updateWorkspaceTeam(actor, id, input);
+        if (result.changed) publish({ teams: [id], people: [actor.id] });
+        return json(res, 200, result.team);
+      }
+      if (method === 'POST' && area === 'access' && action === 'preview') return json(res, 200, updateTeamAccess(actor, id, input, false));
+      if (method === 'PATCH' && area === 'access' && !action) {
+        const people = updateTeamAccess(actor, id, input);
+        publish({ people });
+        maintainTriageCoverage();
+        return json(res, 200, { updated: true });
+      }
+      if (method === 'PATCH' && area === 'owners' && action) {
+        const result = changeTeamOwner(actor, id, action, input);
+        if (result.updated) publish({ teams: [id], people: [actor.id, action] });
+        return json(res, 200, result);
+      }
+    }
     if (path.startsWith('/api/settings')) {
       assert(actor.role === 'owner', 'Workspace settings are available to the owner.', 403);
       if (method === 'GET' && path === '/api/settings') return json(res, 200, workspaceSettings());
+      if (method === 'GET' && path === '/api/settings/deleted-teams') return json(res, 200, { teams: deletedTeams(actor) });
+      if (method === 'GET' && path === '/api/settings/audit') return json(res, 200, workspaceAudit(actor, url.searchParams));
+      if (method === 'POST' && path === '/api/settings/teams') {
+        const team = createWorkspaceTeam(actor, input);
+        publish({ teams: [team.id], people: [actor.id] });
+        return json(res, 201, team);
+      }
+      const retirement = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/retirement(\/preview)?$/i);
+      if (retirement && (method === 'POST' && retirement[2] || method === 'PATCH' && !retirement[2])) {
+        const result = changeTeamRetirement(actor, retirement[1], input, method === 'PATCH', issueMoveProperties, moveIssueToTeam);
+        if (method === 'PATCH') publish({ teams: [retirement[1], ...(result.destination_id ? [result.destination_id] : [])], people: [actor.id] });
+        return json(res, 200, result);
+      }
+      const teamDeletion = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/deletion(\/preview)?$/i);
+      if (teamDeletion && (method === 'POST' && teamDeletion[2] || method === 'PATCH' && !teamDeletion[2])) {
+        const result = changeTeamDeletion(actor, teamDeletion[1], input, method === 'PATCH');
+        if (method === 'PATCH') publish({ people: all('SELECT person_id FROM active_workspace_members').map(member => member.person_id) });
+        return json(res, 200, result);
+      }
+      const targetTeam = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)(?:\/|$)/i);
+      if (targetTeam) {
+        const team = one('SELECT retired_at, deleted_at FROM teams WHERE id = ?', targetTeam[1]);
+        assert(team?.deleted_at == null, 'Team not found.', 404);
+        if (method !== 'GET' && team?.retired_at) requireActiveTeam(targetTeam[1]);
+      }
+      const teamDetails = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/details$/);
+      if (method === 'PATCH' && teamDetails) {
+        const result = updateWorkspaceTeam(actor, teamDetails[1], input);
+        if (result.changed) publish({ teams: [result.team.id], people: [actor.id] });
+        return json(res, 200, result.team);
+      }
+      const memberChange = path.match(/^\/api\/settings\/members\/([a-z0-9-]+)\/(role|access)(\/preview)?$/);
+      if (memberChange && (method === 'POST' && memberChange[3] || method === 'PATCH' && !memberChange[3])) {
+        const apply = method === 'PATCH';
+        const change = memberChange[2] === 'role' ? changeWorkspaceMemberRole : changeWorkspaceMemberAccess;
+        const result = change(actor, memberChange[1], input, apply);
+        if (apply) {
+          publish({ people: all('SELECT person_id FROM active_workspace_members').map(member => member.person_id) });
+          maintainTriageCoverage();
+        }
+        return json(res, 200, result);
+      }
+      if (method === 'PATCH' && path === '/api/settings/identity') {
+        const { identity, changed } = saveWorkspaceIdentity(actor, input);
+        if (changed) publish({ people: all('SELECT person_id FROM active_workspace_members').map(member => member.person_id) });
+        return json(res, 200, identity);
+      }
       if (method === 'POST' && path === '/api/settings/invitations') {
-        const invite = createInvitation(input);
+        const invite = createInvitation(input, actor);
         publish({ people: [actor.id] });
         return json(res, 201, invite);
       }
       const invitation = path.match(/^\/api\/settings\/invitations\/([a-z0-9-]+)$/i);
+      const projectTemplate = path.match(/^\/api\/settings\/project-templates(?:\/([0-9a-f-]{36}))?$/i);
+      const projectStatusRoute = path.match(/^\/api\/settings\/project-statuses(?:\/(Planned|In%20progress|Done|[0-9a-f-]{36}))?$/);
+      const projectStatusReplacement = path.match(/^\/api\/settings\/project-statuses\/(Planned|In%20progress|Done|[0-9a-f-]{36})\/replacement$/);
+      if (projectStatusReplacement && ['POST', 'PATCH'].includes(method)) {
+        const result = replaceProjectStatus(actor, decodeURIComponent(projectStatusReplacement[1]), input, method === 'PATCH');
+        if (method === 'PATCH') publish({ people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
+        return json(res, 200, result);
+      }
+      if (projectStatusRoute && (!projectStatusRoute[1] && method === 'POST' || projectStatusRoute[1] && method === 'PATCH')) {
+        const id = projectStatusRoute[1] && decodeURIComponent(projectStatusRoute[1]);
+        const result = saveProjectStatus(actor, input, id);
+        publish({ people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
+        return json(res, id ? 200 : 201, result);
+      }
+      if (projectTemplate && (!projectTemplate[1] && method === 'POST' || projectTemplate[1] && method === 'PATCH')) {
+        const { id, teamId } = saveProjectTemplate(actor, input, projectTemplate[1]);
+        publish(teamId ? { teams: [teamId] } : { people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
+        return json(res, projectTemplate[1] ? 200 : 201, { id });
+      }
       const team = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)$/i);
+      const teamAccessPreview = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/access\/preview$/i);
+      const hierarchy = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/hierarchy$/i);
       const triage = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/triage$/i);
       const rollover = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/rollover$/i);
+      const schedulePreview = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/rollover\/preview$/i);
       const workflow = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/workflow$/i);
       const estimates = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/estimates$/i);
       const status = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/statuses(?:\/([a-z0-9-]+))?$/i);
-      const label = path.match(/^\/api\/settings\/labels(?:\/([a-z0-9-]+))?$/i);
+      const label = path.match(/^\/api\/settings\/(labels|project-labels|project-label-groups)(?:\/([a-z0-9-]+))?$/i);
       const template = path.match(/^\/api\/settings\/templates(?:\/([a-z0-9-]+))?$/i);
       const templateDefaults = path.match(/^\/api\/settings\/teams\/([a-z0-9-]+)\/template-defaults$/i);
       if (method === 'DELETE' && invitation) {
-        revokeInvitation(invitation[1]);
+        revokeInvitation(invitation[1], actor);
         publish({ people: [actor.id] });
         return json(res, 200, { revoked: true });
+      }
+      if (method === 'POST' && teamAccessPreview) {
+        return json(res, 200, updateTeamAccess(actor, teamAccessPreview[1], input, false));
       }
       if (method === 'PATCH' && team) {
         const people = updateTeamAccess(actor, team[1], input);
@@ -1038,11 +1528,17 @@ const server = createServer(async (req, res) => {
         maintainTriageCoverage();
         return json(res, 200, { updated: true });
       }
+      if (method === 'PATCH' && hierarchy) {
+        const { updated, teams } = changeTeamParent(actor, hierarchy[1], input);
+        if (updated) publish({ teams, people: [actor.id] });
+        return json(res, 200, { updated });
+      }
       if (method === 'PATCH' && triage) {
         configureTriage(actor, triage[1], input);
         publish({ teams: [triage[1]] });
         return json(res, 200, { updated: true });
       }
+      if (method === 'POST' && schedulePreview) return json(res, 200, previewCycleSchedule(schedulePreview[1], input));
       if (method === 'PATCH' && rollover) {
         configureRollover(rollover[1], input);
         maintainCycles();
@@ -1059,16 +1555,17 @@ const server = createServer(async (req, res) => {
         publish({ teams: [estimates[1]] });
         return json(res, 200, { updated: true });
       }
-      if (label && (method === 'POST' && !label[1] || method === 'PATCH' && label[1])) {
-        const result = saveLabel(actor, input, label[1]);
+      if (label && (method === 'POST' && !label[2] || method === 'PATCH' && label[2])) {
+        const result = label[1] === 'project-label-groups' ? saveProjectLabelGroup(actor, input, label[2])
+          : saveLabel(actor, input, label[2], label[1] === 'project-labels');
         if (result.teamId) publish({ teams: [result.teamId] });
-        else publish({ people: all('SELECT person_id FROM workspace_members').map(row => row.person_id) });
-        return json(res, label[1] ? 200 : 201, { id: result.id });
+        else publish({ people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
+        return json(res, label[2] ? 200 : 201, { id: result.id });
       }
       if (template && (method === 'POST' && !template[1] || method === 'PATCH' && template[1])) {
         const result = saveIssueTemplate(actor, input, template[1]);
         if (result.teamId) publish({ teams: [result.teamId] });
-        else publish({ people: all('SELECT person_id FROM workspace_members').map(row => row.person_id) });
+        else publish({ people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
         return json(res, template[1] ? 200 : 201, { id: result.id });
       }
       if (method === 'PATCH' && templateDefaults) {
@@ -1103,8 +1600,18 @@ const server = createServer(async (req, res) => {
     const relationRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)\/relations(?:\/([a-z0-9-]+))?$/i);
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
+    const projectTeamsPreview = path.match(/^\/api\/projects\/([a-z0-9-]+)\/teams\/preview$/i);
+    if (method === 'POST' && projectTeamsPreview) return json(res, 200, previewProjectTeams(actor, projectTeamsPreview[1], input));
+    const ownership = path.match(/^\/api\/projects\/([a-z0-9-]+)\/ownership$/i);
+    if (ownership && (method === 'GET' || method === 'PATCH')) {
+      const result = projectOwnership(actor, ownership[1], method === 'PATCH' ? input : undefined);
+      if (method === 'GET') return json(res, 200, result);
+      if (result.updated) publish({ teams: result.teams });
+      return json(res, 200, { updated: result.updated });
+    }
     const projectLifecycle = path.match(/^\/api\/projects\/([a-z0-9-]+)\/(archive|deleted)$/i);
     const cycleArchive = path.match(/^\/api\/cycles\/([a-z0-9-]+)\/archive$/i);
+    const cycleRemoval = path.match(/^\/api\/cycles\/([a-z0-9-]+)\/removal$/i);
     const initiativeRoute = path.match(/^\/api\/initiatives(?:\/([a-z0-9-]+)(?:\/(projects|updates|archive|deleted|subscription|hierarchy|summary))?)?$/i);
     const initiativeResource = path.match(/^\/api\/initiatives\/([a-z0-9-]+)\/resources(?:\/([a-z0-9-]+))?$/i);
     const initiativeUpdateRoute = path.match(/^\/api\/initiatives\/([a-z0-9-]+)\/updates\/([a-z0-9-]+)$/i);
@@ -1113,10 +1620,22 @@ const server = createServer(async (req, res) => {
     const projectSubscription = path.match(/^\/api\/projects\/([a-z0-9-]+)\/subscription$/i);
     const projectCadence = path.match(/^\/api\/projects\/([a-z0-9-]+)\/update-reminders(?:\/(preview))?$/i);
     const projectResource = path.match(/^\/api\/projects\/([a-z0-9-]+)\/resources(?:\/([a-z0-9-]+))?$/i);
-    const projectSchedule = path.match(/^\/api\/projects\/([a-z0-9-]+)\/schedule$/i);
+    const projectSchedule = path.match(/^\/api\/projects\/([a-z0-9-]+)\/schedule(?:\/(preview|apply|undo))?$/i);
     const projectDependency = path.match(/^\/api\/projects\/([a-z0-9-]+)\/dependencies\/([a-z0-9-]+)$/i);
     const inboxRoute = path.match(/^\/api\/inbox\/([a-z0-9-]+)$/i);
-    if (projectSchedule && method === 'PATCH') {
+    if (projectSchedule?.[2] && method === 'POST') {
+      const [, id, action] = projectSchedule;
+      if (action === 'preview') return json(res, 200, previewProjectSchedule(actor, id, input));
+      if (action === 'undo') {
+        const teams = restoreProjectSchedule(actor, id, input.changes);
+        publish({ teams });
+        return json(res, 200, { restored: true });
+      }
+      const { teams, ...result } = applyProjectSchedule(actor, id, input);
+      if (teams.length) publish({ teams });
+      return json(res, 200, result);
+    }
+    if (projectSchedule && !projectSchedule[2] && method === 'PATCH') {
       const id = projectSchedule[1];
       const updated = setProjectSchedule(actor, id, input);
       if (updated) publish({ teams: projectTeamIds(id) });
@@ -1124,9 +1643,9 @@ const server = createServer(async (req, res) => {
     }
     if (projectDependency && (method === 'PATCH' || method === 'DELETE')) {
       const [, blocking, blocked] = projectDependency;
-      const updated = setProjectDependency(actor, blocking, blocked, method === 'PATCH');
+      const updated = setProjectDependency(actor, blocking, blocked, method === 'PATCH', input);
       if (updated) {
-        const people = all('SELECT person_id AS id, role FROM workspace_members')
+        const people = all('SELECT person_id AS id, role FROM active_workspace_members')
           .filter(member => canSeeProject(member, blocking) && canSeeProject(member, blocked)).map(member => member.id);
         publish({ people });
       }
@@ -1161,6 +1680,11 @@ const server = createServer(async (req, res) => {
     }
     if (projectResource) {
       const [, projectId, id] = projectResource;
+      if (id === 'order' && method === 'PATCH') {
+        const moved = moveProjectResource(actor, projectId, input);
+        if (moved) publish({ teams: projectTeamIds(projectId) });
+        return json(res, 200, { moved });
+      }
       if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
         const result = changeProjectResource(actor, projectId, input, id, method === 'DELETE');
         publish({ teams: result.teams });
@@ -1169,6 +1693,11 @@ const server = createServer(async (req, res) => {
     }
     if (milestone) {
       const [, projectId, id] = milestone;
+      if (id === 'order' && method === 'PATCH') {
+        const moved = moveMilestone(actor, projectId, input);
+        if (moved) publish({ teams: projectTeamIds(projectId) });
+        return json(res, 200, { moved });
+      }
       if (id && method === 'DELETE') {
         publish({ teams: removeMilestone(actor, projectId, id) });
         return json(res, 200, { removed: true });
@@ -1195,6 +1724,11 @@ const server = createServer(async (req, res) => {
       const { count, teamIds } = updateIssues(actor, input);
       publish({ teams: teamIds });
       return json(res, 200, { count });
+    }
+    if (method === 'POST' && path === '/api/issues/order') {
+      const result = reorderSelectedIssues(actor, input);
+      publish({ teams: result.teams });
+      return json(res, 200, { count: result.count });
     }
     if (method === 'POST' && path === '/api/issues') {
       const issue = createIssue(actor, input);
@@ -1233,6 +1767,7 @@ const server = createServer(async (req, res) => {
     if (['PATCH', 'DELETE'].includes(method) && issueRoute?.[2] === 'recurrence') {
       const { source, schedule } = transaction(() => {
         const source = findIssue(actor, issueRoute[1]);
+        requireActiveTeam(source.team_id);
         const schedule = method === 'PATCH' ? saveRecurrence(actor, source, input) : removeRecurrence(actor, source, input.version);
         return { source, schedule };
       });
@@ -1292,14 +1827,14 @@ const server = createServer(async (req, res) => {
     if (initiativeUpdateRoute && (method === 'PATCH' || method === 'DELETE')) {
       const [, id, key] = initiativeUpdateRoute;
       const result = changeInitiativeUpdate(actor, id, key, input, method === 'DELETE');
-      publishInitiative(result.teamId);
+      publishToWorkspaceMembers(result.teamId);
       return json(res, 200, { update_key: key });
     }
     if (initiativeResource) {
       const [, initiativeId, id] = initiativeResource;
       if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
         const result = changeInitiativeResource(actor, initiativeId, input, id, method === 'DELETE');
-        publishInitiative(result.teamId);
+        publishToWorkspaceMembers(result.teamId);
         return json(res, id ? 200 : 201, { id: result.id });
       }
     }
@@ -1307,12 +1842,12 @@ const server = createServer(async (req, res) => {
       const [, id, section] = initiativeRoute;
       if (section === 'summary' && method === 'PATCH') {
         const result = saveInitiativeSummary(actor, id, input);
-        publishInitiative(result.teamId);
+        publishToWorkspaceMembers(result.teamId);
         return json(res, 200, { summary: result.summary });
       }
       if (section === 'hierarchy' && method === 'PATCH') {
         const audience = changeInitiativeHierarchy(actor, id, input);
-        for (const team of audience.includes(null) ? [null] : audience) publishInitiative(team);
+        for (const team of audience.includes(null) ? [null] : audience) publishToWorkspaceMembers(team);
         return json(res, 200, { updated: audience.length > 0 });
       }
       if (section === 'subscription' && method === 'PATCH') {
@@ -1322,22 +1857,22 @@ const server = createServer(async (req, res) => {
       }
       if ((section === 'archive' || section === 'deleted') && method === 'PATCH') {
         const item = changeInitiativeLifecycle(actor, id, section, input);
-        publishInitiative(item.team_id);
+        publishToWorkspaceMembers(item.team_id);
         return json(res, 200, item);
       }
       if (!section && (!id && method === 'POST' || id && method === 'PATCH')) {
         const result = saveInitiative(actor, input, id);
-        publishInitiative(result.teamId);
+        publishToWorkspaceMembers(result.teamId);
         return json(res, id ? 200 : 201, { id: result.id });
       }
       if (section === 'projects' && method === 'PATCH') {
         const result = transaction(() => writeInitiativeProjectLinks(actor, id, input));
-        if (result.changed.length) publishInitiative(result.teamId, result.changed);
+        if (result.changed.length) publishToWorkspaceMembers(result.teamId, result.changed);
         return json(res, 200, { updated: Boolean(result.changed.length), ...(input.version === undefined ? {} : { version: result.version }) });
       }
       if (section === 'updates' && method === 'POST') {
         const result = postInitiativeUpdate(actor, id, input);
-        publishInitiative(result.teamId);
+        publishToWorkspaceMembers(result.teamId);
         return json(res, 201, { id, update_key: result.key });
       }
     }
@@ -1350,6 +1885,45 @@ const server = createServer(async (req, res) => {
       const cycle = changeCycleArchive(actor, cycleArchive[1], input);
       publish({ teams: [cycle.team_id] });
       return json(res, 200, cycle);
+    }
+    if (method === 'GET' && cycleRemoval) return json(res, 200, inspectUpcomingCycleRemoval(actor, cycleRemoval[1]));
+    if (method === 'DELETE' && cycleRemoval) {
+      const cycle = removeUpcomingCycle(actor, cycleRemoval[1], input);
+      publish({ teams: [cycle.team_id] });
+      return json(res, 200, { removed: true });
+    }
+    const projectStatus = method === 'PATCH' && path.match(/^\/api\/projects\/([a-z0-9-]+)\/status$/i);
+    if (projectStatus) {
+      const result = changeProjectStatus(actor, projectStatus[1], input);
+      if (result.updated) publish({ teams: projectTeamIds(projectStatus[1]) });
+      return json(res, 200, result);
+    }
+    if (method === 'PATCH' && path === '/api/projects/bulk') {
+      const { updated, teams } = changeProjectProperties(actor, input);
+      if (updated) publish({ teams });
+      return json(res, 200, { updated });
+    }
+    const projectInitiatives = method === 'PATCH' && path.match(/^\/api\/projects\/([a-z0-9-]+)\/initiatives$/i);
+    if (projectInitiatives) {
+      const id = projectInitiatives[1];
+      const changes = changeProjectInitiatives(actor, id, input.changes);
+      for (const team of new Set(changes.map(change => change.teamId))) publishToWorkspaceMembers(team, [id]);
+      return json(res, 200, { changes: changes.map(({ id, version, linked }) => ({ id, version, linked })) });
+    }
+    const projectMembers = method === 'PATCH' && path.match(/^\/api\/projects\/([a-z0-9-]+)\/members$/i);
+    if (projectMembers) {
+      const { updated, teams } = saveProjectMembers(actor, projectMembers[1], input);
+      if (updated) publish({ teams });
+      return json(res, 200, { updated });
+    }
+    const projectDetail = method === 'PATCH' && path.match(/^\/api\/projects\/([a-z0-9-]+)\/property$/i);
+    if (projectDetail) {
+      const { updated, teams, label } = changeProjectDetail(actor, projectDetail[1], input);
+      if (updated) {
+        const people = label?.teamId === null ? all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) : [];
+        publish({ teams, people });
+      }
+      return json(res, 200, { updated: Boolean(updated), ...(label ? { label_id: label.id } : {}) });
     }
     if (method === 'PATCH' && planningRoute) {
       const [, kind, id] = planningRoute;
@@ -1365,6 +1939,24 @@ const server = createServer(async (req, res) => {
       publishSavedView(after);
       return json(res, 201, { id: after.id, version: after.version });
     }
+    if (method === 'PATCH' && path === '/api/views/order') {
+      const result = moveSavedView(actor, input);
+      publish({ people: [actor.id] });
+      return json(res, 200, result);
+    }
+    const projectTabs = method === 'PATCH' && path.match(/^\/api\/projects\/([a-z0-9-]+)\/views\/order$/i);
+    if (projectTabs) {
+      const [, id] = projectTabs;
+      const moved = moveProjectView(actor, id, input);
+      if (moved) publish({ teams: projectTeamIds(id) });
+      return json(res, 200, { moved });
+    }
+    const viewSubscription = method === 'PATCH' && path.match(/^\/api\/views\/([a-z0-9-]+)\/subscription$/i);
+    if (viewSubscription) {
+      const result = followSavedView(actor, viewSubscription[1], input.subscribed);
+      publish({ people: [actor.id] });
+      return json(res, 200, result);
+    }
     if (method === 'PATCH' && viewRoute) {
       const { before, after } = saveView(actor, input, viewRoute[1]);
       publishSavedView(before, after);
@@ -1373,7 +1965,7 @@ const server = createServer(async (req, res) => {
     if (method === 'DELETE' && viewRoute) {
       const removed = transaction(() => {
         const view = one('SELECT * FROM views WHERE id = ? AND owner_id = ?', viewRoute[1], actor.id);
-        if (!view) return null;
+        if (!view || !canManageSavedView(actor, view)) return null;
         assert(input.version === undefined || input.version === view.version, 'This view changed. Reopen it before removing.', 409);
         run('DELETE FROM views WHERE id = ?', view.id);
         run("DELETE FROM favorites WHERE kind = 'view' AND resource_id = ?", view.id);
@@ -1397,7 +1989,7 @@ server.listen(Number(process.env.PORT || 4173), '127.0.0.1', () => {
 
 function maintainCycles() {
   try {
-    const teams = [...new Set([...generateCycles(), ...rollOverCycles()])];
+    const teams = runCycleMaintenance();
     if (teams.length) publish({ teams });
   } catch (error) {
     console.error('Cycle maintenance failed', error);
@@ -1409,10 +2001,10 @@ setInterval(maintainCycles, 60_000).unref();
 
 function maintainDeletedRecords() {
   try {
-    const teams = [...new Set([...purgeDeletedIssues(), ...purgeDeletedProjects()])];
+    const teams = [...new Set([...purgeDeletedIssues(), ...purgeDeletedProjects(), ...purgeDeletedTeams()])];
     if (teams.length) publish({ teams });
     const initiativeTeams = purgeDeletedInitiatives();
-    for (const team of initiativeTeams.includes(null) ? [null] : initiativeTeams) publishInitiative(team);
+    for (const team of initiativeTeams.includes(null) ? [null] : initiativeTeams) publishToWorkspaceMembers(team);
     purgeDeletedDocuments();
   } catch (error) {
     console.error('Retention maintenance failed', error);

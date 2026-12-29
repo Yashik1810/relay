@@ -3,7 +3,7 @@ import { all, now, one, run, transaction } from './db.mjs';
 import { issueRetention } from './issue-retention.mjs';
 import { purgeDocumentsInScope } from './documents.mjs';
 import { assert, date, string } from './validation.mjs';
-import { canSeeProject, canSeeTeam, nextIssueTimestamp } from './workspace.mjs';
+import { canEditProject, canSeeProject, canSeeTeam, nextIssueTimestamp } from './workspace.mjs';
 import { notifyInitiativeUpdate } from './initiative-notifications.mjs';
 import { initiativeProjectRollups, validateInitiativeHierarchy } from './initiative-hierarchy.mjs';
 import { writeResourceLink } from './resource-links.mjs';
@@ -93,16 +93,18 @@ export function changeInitiativeLifecycle(actor, id, field, input, time = Date.n
   });
 }
 
+export function purgeInitiative(id) {
+  purgeDocumentsInScope('initiative', id);
+  run("DELETE FROM favorites WHERE kind = 'initiative' AND resource_id = ?", id);
+  run('DELETE FROM initiative_activity WHERE initiative_id = ?', id);
+  run('DELETE FROM initiative_projects WHERE initiative_id = ?', id);
+  run('DELETE FROM initiatives WHERE id = ?', id);
+}
+
 export function purgeDeletedInitiatives(time = Date.now()) {
   return transaction(() => {
     const expired = all('SELECT id, team_id FROM initiatives WHERE deleted_at <= ? ORDER BY deleted_at LIMIT 100', time - issueRetention);
-    for (const { id } of expired) {
-      purgeDocumentsInScope('initiative', id);
-      run("DELETE FROM favorites WHERE kind = 'initiative' AND resource_id = ?", id);
-      run('DELETE FROM initiative_activity WHERE initiative_id = ?', id);
-      run('DELETE FROM initiative_projects WHERE initiative_id = ?', id);
-      run('DELETE FROM initiatives WHERE id = ?', id);
-    }
+    for (const { id } of expired) purgeInitiative(id);
     return [...new Set(expired.map(item => item.team_id))];
   });
 }
@@ -163,7 +165,7 @@ export function saveInitiative(actor, input, id) {
     assert(statuses.includes(status), 'Choose a valid initiative status.');
     assert(Number.isInteger(priority) && priority >= 0 && priority <= 4, 'Choose a valid initiative priority.');
     if (owner) {
-      const person = typeof owner === 'string' && one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', owner);
+      const person = typeof owner === 'string' && one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', owner);
       assert(person && person.role !== 'guest' && (!teamId || canSeeTeam(person, teamId)), 'Choose a workspace member with access to the initiative.');
     }
     const archived = Object.hasOwn(input, 'archived') ? input.archived : Boolean(current?.archived_at);
@@ -273,6 +275,22 @@ export function writeInitiativeProjectLinks(actor, id, { link_ids: linkIds, unli
   }
   if (changed.length) run('UPDATE initiatives SET updated_at = ?, version = version + 1 WHERE id = ?', timestamp, id);
   return { changed, teamId: initiative.team_id, version: initiative.version + Number(changed.length > 0) };
+}
+
+export function changeProjectInitiatives(actor, projectId, changes) {
+  assert(Array.isArray(changes) && changes.length <= 500 && changes.every(change =>
+    change && typeof change.id === 'string' && Number.isInteger(change.version) && typeof change.linked === 'boolean'),
+  'Choose up to 500 initiatives with their current versions.');
+  assert(new Set(changes.map(change => change.id)).size === changes.length, 'Choose one action per initiative.');
+  return transaction(() => {
+    assert(canEditProject(actor, projectId), 'Project not found or access is limited.', 404);
+    return changes.flatMap(({ id, version, linked }) => {
+      const result = writeInitiativeProjectLinks(actor, id, {
+        link_ids: linked ? [projectId] : [], unlink_ids: linked ? [] : [projectId], version,
+      });
+      return result.changed.length ? [{ id, version: result.version, linked, teamId: result.teamId }] : [];
+    });
+  });
 }
 
 export function postInitiativeUpdate(actor, id, input) {

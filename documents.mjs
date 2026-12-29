@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { all, now, one, run, transaction } from './db.mjs';
 import { assert, reactionEmoji, string } from './validation.mjs';
-import { canEditProject, canSeeProject, canSeeTeam, nextIssueTimestamp } from './workspace.mjs';
+import { activeTeam, canEditProject, canSeeProject, canSeeTeam, nextIssueTimestamp, projectTeamIds } from './workspace.mjs';
 import { canSeeInitiative } from './initiatives.mjs';
 import { issueRetention } from './issue-retention.mjs';
 import { deleteOrphans, saveDocumentAttachments } from './attachments.mjs';
 import { notifyDocumentMentions } from './notifications.mjs';
+import { matchesTerms, searchTerms } from './public/search-query.js';
 
 export const documentIcons = ['document', 'notebook', 'bookmark', 'checklist', 'idea'];
 const scopeKinds = ['workspace', 'team', 'project', 'initiative'];
@@ -19,13 +20,16 @@ function visibleScope(actor, kind, id) {
 }
 
 function writableScope(actor, kind, id) {
+  if (kind === 'team') return activeTeam(id);
   if (kind === 'project') return canEditProject(actor, id);
   if (kind === 'initiative') return one('SELECT archived_at FROM initiatives WHERE id = ?', id)?.archived_at === null;
   return true;
 }
 
 function activeScope(root) {
-  if (root.scope_kind === 'project') return one('SELECT archived_at FROM projects WHERE id = ?', root.scope_id)?.archived_at === null;
+  if (root.scope_kind === 'team') return activeTeam(root.scope_id);
+  if (root.scope_kind === 'project') return one('SELECT archived_at FROM projects WHERE id = ?', root.scope_id)?.archived_at === null
+    && projectTeamIds(root.scope_id).some(activeTeam);
   if (root.scope_kind === 'initiative') return one('SELECT archived_at FROM initiatives WHERE id = ?', root.scope_id)?.archived_at === null;
   return true;
 }
@@ -84,6 +88,20 @@ export function canReadDocument(actor, id) {
   return Boolean(access(actor, documentRow(id), documentRow));
 }
 
+export function homeDocumentScope(document, team) {
+  if (!document?.published_at || document.effectively_archived) return false;
+  if (!team || document.scope_kind === 'workspace') return true;
+  if (document.scope_kind === 'team') return document.scope_id === team;
+  if (document.scope_kind === 'project') return projectTeamIds(document.scope_id).includes(team);
+  return one('SELECT team_id FROM initiatives WHERE id = ?', document.scope_id)?.team_id === team;
+}
+
+export function canPinHomeDocument(actor, id, team) {
+  const document = documentRow(id);
+  const allowed = access(actor, document, documentRow);
+  return Boolean(allowed && homeDocumentScope(summary(document, allowed), team));
+}
+
 export function canReadDocumentRevision(actor, id, createdAt) {
   const item = documentRow(id);
   return Boolean(access(actor, item, documentRow)) && (item.owner_id === actor.id || createdAt >= item.published_at);
@@ -124,12 +142,42 @@ export function documentSnapshot(actor, time = Date.now()) {
   return { documents, deletedDocuments, documentFavorites };
 }
 
-export function searchDocuments(actor, query) {
-  const term = string(query, 160, 'Search');
-  return all(`SELECT id, parent_id, owner_id, title, icon, scope_kind, scope_id, audience, published_at, archived_at, deleted_at
-    FROM documents WHERE deleted_at IS NULL AND (instr(lower(title), lower(?)) OR instr(lower(body), lower(?)))
-    ORDER BY instr(lower(title), lower(?)) = 0, updated_at DESC`, term, term, term)
-    .filter(item => access(actor, item, documentRow)).slice(0, 6).map(({ id, title }) => ({ id, title }));
+export function visibleProjectDocumentLinks(projects, documents) {
+  const visibleProjects = new Set(projects.map(project => project.id));
+  const visibleDocuments = new Map(documents.filter(item => item.published_at && !item.effectively_archived).map(item => [item.id, item]));
+  return all('SELECT project_id, document_id FROM project_document_links ORDER BY rowid')
+    .filter(link => {
+      const item = visibleDocuments.get(link.document_id);
+      return visibleProjects.has(link.project_id) && item && (item.scope_kind !== 'project' || item.scope_id !== link.project_id);
+    });
+}
+
+export function changeProjectDocumentLink(actor, project, document, remove) {
+  return transaction(() => {
+    assert(canEditProject(actor, project), 'Project not found or access is limited.', 404);
+    const item = documentRow(document);
+    const allowed = access(actor, item, documentRow);
+    assert(allowed && item.published_at && (remove || !allowed.isArchived), 'Document not found or access is limited.', 404);
+    assert(remove || allowed.root.scope_kind !== 'project' || allowed.root.scope_id !== project,
+      'This document already belongs to the project.');
+    const result = remove ? run('DELETE FROM project_document_links WHERE project_id = ? AND document_id = ?', project, document)
+      : run(`INSERT INTO project_document_links (project_id, document_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, project, document);
+    return { updated: result.changes > 0 };
+  });
+}
+
+export function searchDocuments(actor, query, team) {
+  const terms = searchTerms(string(query, 160, 'Search', false));
+  if (team && !canSeeTeam(actor, team)) return [];
+  return all(`SELECT id, parent_id, owner_id, title, body, scope_kind, scope_id, audience, published_at, archived_at, deleted_at
+    FROM documents WHERE deleted_at IS NULL ORDER BY updated_at DESC, id`)
+    .filter(item => matchesTerms(`${item.title} ${item.body}`, terms))
+    .filter(item => {
+      const allowed = access(actor, item, documentRow);
+      return allowed && (!team || (allowed.root.scope_kind === 'team' ? allowed.root.scope_id === team
+        : allowed.root.scope_kind === 'project' ? projectTeamIds(allowed.root.scope_id).includes(team)
+          : allowed.root.scope_kind === 'initiative' && one('SELECT team_id FROM initiatives WHERE id = ?', allowed.root.scope_id)?.team_id === team));
+    }).sort((a, b) => Number(matchesTerms(b.title, terms)) - Number(matchesTerms(a.title, terms))).slice(0, 6).map(({ id, title }) => ({ id, title }));
 }
 
 function accessibleDocument(actor, id, recovering = false, time = Date.now()) {
@@ -145,7 +193,7 @@ function canDiscuss(item, allowed) {
 }
 
 function matchingMembers(actor, visible) {
-  return all(`SELECT person.id, person.name, member.role FROM workspace_members AS member JOIN people AS person ON person.id = member.person_id
+  return all(`SELECT person.id, person.name, member.role FROM active_workspace_members AS member JOIN people AS person ON person.id = member.person_id
     WHERE person.id <> ? ORDER BY person.name`, actor.id).filter(visible).map(({ id, name }) => ({ id, name }));
 }
 
@@ -280,7 +328,7 @@ export function documentAccess(actor, id, input) {
       if (personId !== undefined) {
         assert(typeof personId === 'string' && [null, 'viewer', 'editor'].includes(role) && personId !== item.owner_id, 'Choose a member and a role.');
         if (role) {
-          const member = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', personId);
+          const member = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', personId);
           assert(member && visibleScope(member, item.scope_kind, item.scope_id), 'Choose a member with access to this location.');
           run(`INSERT INTO document_shares VALUES (?, ?, ?) ON CONFLICT (document_id, person_id) DO UPDATE SET role = excluded.role`, id, personId, role);
         } else run('DELETE FROM document_shares WHERE document_id = ? AND person_id = ?', id, personId);
@@ -291,7 +339,7 @@ export function documentAccess(actor, id, input) {
       audience: documentRow(id).audience, version: item.version + Number(input !== undefined),
       shares: all(`SELECT role, person_id, person.name FROM document_shares AS share JOIN people AS person ON person.id = share.person_id
         WHERE document_id = ? ORDER BY person.name`, id),
-      eligible: all(`SELECT person.id, person.name, member.role FROM workspace_members AS member
+      eligible: all(`SELECT person.id, person.name, member.role FROM active_workspace_members AS member
         JOIN people AS person ON person.id = member.person_id WHERE person.id <> ? ORDER BY person.name`, actor.id)
         .filter(person => visibleScope(person, item.scope_kind, item.scope_id)).map(({ id, name }) => ({ id, name })),
     };

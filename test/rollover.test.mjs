@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 process.env.RELAY_DB = ':memory:';
 const { all, one, run } = await import('../db.mjs');
-const { generateCycles, rollOverCycles } = await import('../planning.mjs');
+const { configureRollover, generateCycles, previewCycleSchedule, rollOverCycles } = await import('../planning.mjs');
 
 test('rollover waits for the next cycle, preserves completion totals, and handles catch-up once', () => {
   run("INSERT INTO cycle_rollover_settings VALUES ('studio', '2040-05-01')");
@@ -36,7 +36,7 @@ test('rollover waits for the next cycle, preserves completion totals, and handle
 });
 
 test('recurring schedules respect pauses, maintain a future buffer, and preserve existing cycles', () => {
-  run("INSERT INTO cycle_schedules VALUES ('platform', '2041-06-01', 2, 1, 2)");
+  run("INSERT INTO cycle_schedules(team_id, enabled_from, duration_weeks, cooldown_weeks, upcoming_count) VALUES ('platform', '2041-06-01', 2, 1, 2)");
   assert.deepEqual(generateCycles('2041-06-01'), ['platform']);
   const generated = () => all(`SELECT start_date, end_date FROM cycles WHERE team_id = 'platform'
     AND start_date >= '2041-06-01' ORDER BY start_date`);
@@ -52,4 +52,25 @@ test('recurring schedules respect pauses, maintain a future buffer, and preserve
   run("DELETE FROM cycle_schedules WHERE team_id = 'platform'");
   assert.deepEqual(generateCycles('2041-08-03'), []);
   assert.equal(one("SELECT count(*) AS count FROM cycles WHERE team_id = 'platform' AND start_date >= '2041-06-01'").count, 4);
+});
+
+test('weekday alignment honors the break, and resuming skips dates during the pause', () => {
+  const schedule = { duration_weeks: 1, cooldown_weeks: 1, upcoming_count: 2, start_weekday: 3, paused: false };
+  const settings = { enabled: false, schedule };
+  configureRollover('studio', settings, '2050-01-01');
+  const preview = previewCycleSchedule('studio', settings, '2050-01-01');
+  assert.equal(preview.dates.length, 2);
+  assert.ok(preview.dates.every(cycle => new Date(cycle.start_date).getUTCDay() === 3));
+  assert.equal((Date.parse(preview.dates[1].start_date) - Date.parse(preview.dates[0].end_date)) / 86_400_000, 8);
+  assert.deepEqual(generateCycles('2050-01-01'), ['studio']);
+  const generated = () => all("SELECT name, start_date, end_date FROM cycles WHERE team_id = 'studio' AND start_date >= '2050-01-01' ORDER BY start_date").map(row => ({ ...row }));
+  assert.deepEqual(generated(), preview.dates);
+  configureRollover('studio', { ...settings, schedule: { ...schedule, paused: true } }, '2050-01-02');
+  assert.equal(previewCycleSchedule('studio', { enabled: false }, '2050-04-01').status, 'paused');
+  assert.deepEqual(generateCycles('2050-04-01'), []);
+  assert.deepEqual(generated(), preview.dates);
+  configureRollover('studio', settings, '2050-04-01');
+  assert.deepEqual(generateCycles('2050-04-01'), ['studio']);
+  assert.deepEqual(generated().slice(0, 2), preview.dates);
+  assert.ok(generated().slice(2).every(cycle => cycle.start_date >= '2050-04-01' && new Date(cycle.start_date).getUTCDay() === 3));
 });

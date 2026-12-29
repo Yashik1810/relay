@@ -2,6 +2,7 @@ export const notificationEvents = [
   { id: 'project_updates', name: 'Updates on followed projects', kinds: ['project_update'] },
   { id: 'project_reminders', name: 'Project update reminders', kinds: ['project_update_reminder'] },
   { id: 'initiative_updates', name: 'Updates on followed initiatives', kinds: ['initiative_update'] },
+  { id: 'saved_view_changes', name: 'Changes to followed views', kinds: ['saved_view_change'] },
   { id: 'assignments', name: 'Assignments', kinds: ['assigned'] },
   { id: 'comments', name: 'Comments on followed issues', kinds: ['comment'] },
   { id: 'issue_mentions', name: 'Issue mentions', kinds: ['mention'] },

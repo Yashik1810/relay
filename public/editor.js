@@ -107,6 +107,17 @@ function insertAttachment(editor, file) {
   return true;
 }
 
+export async function uploadFile(file, path = '/api/attachments', signal) {
+  if (file.size > attachmentLimit) throw new Error('Files can be up to 10 MB.');
+  const response = await fetch(path, {
+    method: 'POST', body: file, signal,
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Relay-Filename': encodeURIComponent(file.name) },
+  });
+  const result = await response.json();
+  if (!response.ok) throw Object.assign(new Error(result.error || 'Upload failed.'), { status: response.status });
+  return result;
+}
+
 async function uploadFiles(editor, files) {
   if (!files.length || uploads.has(editor)) return;
   const controller = new AbortController();
@@ -122,18 +133,9 @@ async function uploadFiles(editor, files) {
   attach.disabled = true;
   for (const file of files) {
     if (!editor.isConnected || controller.signal.aborted) break;
-    if (file.size > attachmentLimit) {
-      errors.push(`${file.name} · Files can be up to 10 MB.`);
-      continue;
-    }
     status.textContent = `Uploading ${file.name}…`;
     try {
-      const response = await fetch('/api/attachments', {
-        method: 'POST', body: file, signal: controller.signal,
-        headers: { 'Content-Type': 'application/octet-stream', 'X-Relay-Filename': encodeURIComponent(file.name) },
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Upload failed.');
+      const result = await uploadFile(file, undefined, controller.signal);
       if (!editor.isConnected || controller.signal.aborted) break;
       if (insertAttachment(editor, result)) added += 1;
       else errors.push(`${file.name} could not fit in this field.`);

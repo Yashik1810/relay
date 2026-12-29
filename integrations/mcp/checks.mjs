@@ -72,6 +72,13 @@ test('the local MCP connector returns scoped results and opens SQLite read-only'
     const { issue } = await call('get_issue', { identifier: 'prd-17' });
     assert.equal(issue.url, 'http://127.0.0.1:5000/#issues?issue=PRD-17');
     assert.match(issue.description, /invitation/);
+    await run(process.execPath, ['--input-type=module', '-e', `
+      import { one } from './db.mjs';
+      import { changeWorkspaceMemberAccess } from './workspace.mjs';
+      const id = one("SELECT person_id FROM accounts WHERE email = 'reader@example.test'").person_id;
+      changeWorkspaceMemberAccess({ id: 'mira', role: 'owner' }, id, { version: 0, deactivated: true, reviewed: { issues: 0 } }, true);
+    `], { cwd: root, env });
+    assert.equal((await client.callTool({ name: 'list_teams', arguments: {} })).isError, true);
   } finally {
     await client.close();
   }
@@ -178,4 +185,11 @@ test('OAuth tools enforce scopes, team access, and issue version checks', { time
   assert.equal(issue.creator_id, state.viewer);
   assert.equal(issue.priority, 2);
   assert.ok(state.activity.some(entry => entry.issue_id === issue.id && entry.actor_id === state.viewer && entry.body === 'Commented through MCP'));
+  await run(process.execPath, ['--input-type=module', '-e', `
+    import { changeWorkspaceMemberAccess } from './workspace.mjs';
+    changeWorkspaceMemberAccess({ id: 'mira', role: 'owner' }, process.argv[1], { version: 0, deactivated: true, reviewed: { issues: 0 } }, true);
+  `, state.viewer], { cwd: root, env });
+  const suspended = await call('list_teams', {});
+  assert.equal(suspended.isError, true);
+  assert.match(suspended._meta['mcp/www_authenticate'][0], /invalid_token/);
 });

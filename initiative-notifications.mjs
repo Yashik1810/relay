@@ -20,7 +20,7 @@ export function changeInitiativeSubscription(actor, id, subscribed) {
 
 export function notifyInitiativeUpdate(actor, initiative, key) {
   const followers = all(`SELECT follow.person_id AS id, member.role
-    FROM initiative_subscriptions AS follow JOIN workspace_members AS member ON member.person_id = follow.person_id
+    FROM initiative_subscriptions AS follow JOIN active_workspace_members AS member ON member.person_id = follow.person_id
     WHERE follow.initiative_id = ? AND follow.person_id <> ?`, initiative.id, actor.id);
   for (const person of followers) {
     if (canSeeInitiative(person, initiative)) deliverInboxNotice(person.id, {

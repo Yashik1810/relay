@@ -8,6 +8,7 @@ import { deliverInboxNotice, storeInboxNotice } from './inbox-delivery.mjs';
 import { deliverInboxAt, notificationPreferences } from './notification-preferences.mjs';
 import { canReceiveProjectReminder, projectReminderNotifications } from './project-update-reminders.mjs';
 import { canDeliverInitiativeUpdate, initiativeNotifications } from './initiative-notifications.mjs';
+import { canDeliverSavedViewNotice, savedViewNotifications } from './saved-view-notifications.mjs';
 import { markdownEngine, mentionPersonId } from './public/markdown-config.js';
 
 const markdown = markdownEngine(MarkdownIt);
@@ -30,25 +31,25 @@ function notify(actor, issue, recipient, kind, activityId = null) {
 export function notifyAssignment(actor, issue) {
   if (!issue.assignee_id) return;
   subscribeAutomatically(issue.id, issue.assignee_id);
-  const member = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', issue.assignee_id);
+  const member = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', issue.assignee_id);
   if (member) notify(actor, issue, member, 'assigned');
 }
 
 export function notifySubscribers(actor, issue, kind, exclude = new Set()) {
   const audience = all(`SELECT member.person_id AS id, member.role FROM issue_subscriptions AS subscription
-    JOIN workspace_members AS member ON member.person_id = subscription.person_id
+    JOIN active_workspace_members AS member ON member.person_id = subscription.person_id
     WHERE subscription.issue_id = ? AND subscription.subscribed = 1`, issue.id);
   for (const member of audience) if (!exclude.has(member.id)) notify(actor, issue, member, kind);
 }
 
 export function notifyIssueCreator(actor, issue, kind) {
-  const creator = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', issue.creator_id);
+  const creator = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', issue.creator_id);
   if (creator) notify(actor, issue, creator, kind);
 }
 
 export function notifyThreadParticipants(actor, issue, root, activityId, notified) {
   const audience = all(`SELECT DISTINCT member.person_id AS id, member.role FROM activity AS comment
-    JOIN workspace_members AS member ON member.person_id = comment.actor_id
+    JOIN active_workspace_members AS member ON member.person_id = comment.actor_id
     WHERE (comment.id = ? OR comment.reply_to_id = ?) AND comment.deleted_at IS NULL`, root.id, root.id);
   for (const member of audience) {
     if (!notified.has(member.id) && notify(actor, issue, member, 'reply', activityId)) notified.add(member.id);
@@ -75,7 +76,7 @@ export function notifyMentions(actor, issue, text, previousText = '', activityId
   const previous = mentionedPeople(previousText);
   for (const id of current) {
     if (previous.has(id)) continue;
-    const member = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', id);
+    const member = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', id);
     if (member && notify(actor, issue, member, 'mention', activityId)) delivered.add(id);
   }
   return delivered;
@@ -92,7 +93,7 @@ export function notifyDocumentMentions(actor, documentId, text, previousText, co
   }
   for (const person of current) {
     if (actor.id === person || previous.has(person)) continue;
-    const recipient = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', person);
+    const recipient = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', person);
     if (!recipient || !canReadDocument(recipient, documentId)) continue;
     const kind = commentId ? 'document_comment_mention' : 'document_mention';
     deliverInboxNotice(recipient.id, { id, document_id: documentId, comment_id: commentId, actor_id: actor.id, kind });
@@ -100,6 +101,7 @@ export function notifyDocumentMentions(actor, documentId, text, previousText, co
 }
 
 function pendingNoticeAccessible(actor, notice, time) {
+  if (notice.view_id) return canDeliverSavedViewNotice(actor, notice.view_id);
   if (notice.initiative_update_key) return canDeliverInitiativeUpdate(actor, notice.initiative_update_key);
   if (notice.project_reminder_id) {
     const reminder = one('SELECT person_id, project_id FROM project_update_reminders WHERE id = ?', notice.project_reminder_id);
@@ -136,7 +138,7 @@ export function changeProjectSubscription(actor, projectId, subscribed) {
 
 export function notifyProjectUpdate(actor, projectId, updateId) {
   const followers = all(`SELECT follow.person_id AS id, member.role FROM project_subscriptions AS follow
-    JOIN workspace_members AS member ON member.person_id = follow.person_id WHERE follow.project_id = ? AND follow.person_id <> ?`, projectId, actor.id);
+    JOIN active_workspace_members AS member ON member.person_id = follow.person_id WHERE follow.project_id = ? AND follow.person_id <> ?`, projectId, actor.id);
   for (const person of followers) {
     if (canSeeProject(person, projectId)) {
       deliverInboxNotice(person.id, { id: 'project-update-' + updateId, project_update_id: updateId, kind: 'project_update' });
@@ -147,7 +149,7 @@ export function notifyProjectUpdate(actor, projectId, updateId) {
 export function projectNotifications(actor, id = null) {
   return all(`SELECT notice.*, entry.project_id, entry.author_id AS actor_id, 'project_update' AS kind
     FROM project_update_notifications AS notice JOIN project_updates AS entry ON entry.id = notice.project_update_id
-    WHERE notice.person_id = ? AND (? IS NULL OR notice.id = ?)`, actor.id, id, id)
+    WHERE notice.person_id = ? AND (? IS NULL OR notice.id = ?) ORDER BY notice.updated_at DESC, notice.rowid DESC`, actor.id, id, id)
     .filter(notice => canSeeProject(actor, notice.project_id)).map(({ person_id, ...notice }) => notice);
 }
 
@@ -156,7 +158,7 @@ export function releaseInboxNotices(time = Date.now()) {
   return transaction(() => {
     const people = new Set();
     const notices = all(`SELECT pending.*, member.role FROM pending_inbox_notices AS pending
-      JOIN workspace_members AS member ON member.person_id = pending.person_id
+      JOIN active_workspace_members AS member ON member.person_id = pending.person_id
       WHERE pending.available_at <= ? ORDER BY pending.available_at, pending.notice_key`, time);
     for (const [id, queue] of Map.groupBy(notices, notice => notice.person_id)) {
       const preferences = notificationPreferences(id);
@@ -211,6 +213,12 @@ export function updateNotifications(actor, input) {
   };
   return transaction(() => {
     for (const id of new Set(ids)) {
+      if (id.startsWith('view-change-')) {
+        const [notice] = savedViewNotifications(actor, id);
+        assert(notice, 'Notification not found.', 404);
+        persist('saved_view_notifications', 'id', notice, id);
+        continue;
+      }
       if (id.startsWith('initiative-update-')) {
         const [notice] = initiativeNotifications(actor, id);
         assert(notice, 'Notification not found.', 404);
@@ -267,6 +275,7 @@ export function markInboxRead(actor) {
       }
     }
     for (const [table, notices] of [
+      ['saved_view_notifications', savedViewNotifications(actor)],
       ['initiative_update_notifications', initiativeNotifications(actor)],
       ['project_update_notifications', projectNotifications(actor)],
       ['project_update_reminders', projectReminderNotifications(actor)],

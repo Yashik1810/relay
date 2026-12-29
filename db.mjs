@@ -70,6 +70,11 @@ if (!readOnly) db.exec(`
   CREATE INDEX IF NOT EXISTS home_resources_by_team ON home_resources(team_id);
   CREATE UNIQUE INDEX IF NOT EXISTS home_resources_issue ON home_resources(COALESCE(team_id, ''), issue_id) WHERE issue_id IS NOT NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS home_resources_project ON home_resources(COALESCE(team_id, ''), project_id) WHERE project_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS home_layouts (
+    scope TEXT PRIMARY KEY, team_id TEXT UNIQUE REFERENCES teams(id) ON DELETE CASCADE,
+    config TEXT NOT NULL CHECK(json_valid(config)), version INTEGER NOT NULL DEFAULT 1,
+    CHECK(scope = CASE WHEN team_id IS NULL THEN 'workspace' ELSE 'team/' || team_id END)
+  );
   CREATE TABLE IF NOT EXISTS issue_labels (
     issue_id TEXT REFERENCES issues(id), label_id TEXT REFERENCES labels(id), PRIMARY KEY(issue_id, label_id)
   );
@@ -96,6 +101,7 @@ export const one = (sql, ...args) => db.prepare(sql).get(...args);
 export const run = (sql, ...args) => db.prepare(sql).run(...args);
 export const now = () => new Date().toISOString();
 export const legacyOwner = 'mira';
+export const issuePositionGap = 1024;
 
 export function transaction(callback) {
   db.exec('BEGIN IMMEDIATE');
@@ -198,10 +204,32 @@ if (!readOnly) transaction(() => {
       role TEXT NOT NULL CHECK(role IN ('owner', 'member', 'guest'))
     );
     CREATE UNIQUE INDEX IF NOT EXISTS workspace_owner ON workspace_members(workspace_id) WHERE role = 'owner';
+    CREATE TABLE IF NOT EXISTS review_navigation (
+      person_id TEXT PRIMARY KEY REFERENCES workspace_members(person_id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS review_connection_requests (
+      person_id TEXT PRIMARY KEY REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      requested_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_members (
       team_id TEXT NOT NULL REFERENCES teams(id), person_id TEXT NOT NULL REFERENCES workspace_members(person_id),
       PRIMARY KEY(team_id, person_id)
     );
+    CREATE TABLE IF NOT EXISTS team_owners (
+      team_id TEXT NOT NULL, person_id TEXT NOT NULL,
+      PRIMARY KEY(team_id, person_id),
+      FOREIGN KEY(team_id, person_id) REFERENCES team_members(team_id, person_id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS team_issue_defaults (
+      team_id TEXT PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+      view_id TEXT REFERENCES views(id) ON DELETE SET NULL,
+      tab TEXT NOT NULL CHECK(tab IN ('all', 'active', 'backlog')),
+      layout TEXT NOT NULL CHECK(layout IN ('list', 'board')),
+      version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TRIGGER IF NOT EXISTS clear_deleted_team_default_view BEFORE DELETE ON views BEGIN
+      UPDATE team_issue_defaults SET view_id = NULL, version = version + 1 WHERE view_id = OLD.id;
+    END;
     CREATE TABLE IF NOT EXISTS issue_drafts (
       owner_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
       id TEXT NOT NULL,
@@ -219,6 +247,20 @@ if (!readOnly) transaction(() => {
       resource_id TEXT NOT NULL,
       PRIMARY KEY(person_id, kind, resource_id)
     );
+    CREATE TABLE IF NOT EXISTS favorite_folders (
+      id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      name TEXT NOT NULL COLLATE NOCASE, position INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(person_id, id), UNIQUE(person_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS favorite_placements (
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      kind TEXT NOT NULL, resource_id TEXT NOT NULL, folder_id TEXT, position INTEGER,
+      PRIMARY KEY(person_id, kind, resource_id), FOREIGN KEY(person_id, folder_id) REFERENCES favorite_folders(person_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS favorite_placements_folder ON favorite_placements(person_id, folder_id, position);
+    CREATE TRIGGER IF NOT EXISTS remove_favorite_placement AFTER DELETE ON favorites BEGIN
+      DELETE FROM favorite_placements WHERE person_id = OLD.person_id AND kind = OLD.kind AND resource_id = OLD.resource_id;
+    END;
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES accounts(person_id),
       expires_at INTEGER NOT NULL
@@ -237,7 +279,15 @@ if (!readOnly) transaction(() => {
   if (!all('PRAGMA table_info(teams)').some(column => column.name === 'visibility')) {
     db.exec("ALTER TABLE teams ADD COLUMN visibility TEXT NOT NULL DEFAULT 'workspace' CHECK(visibility IN ('workspace', 'private'))");
   }
+  if (!all('PRAGMA table_info(teams)').some(column => column.name === 'parent_id')) {
+    db.exec('ALTER TABLE teams ADD COLUMN parent_id TEXT REFERENCES teams(id) ON DELETE SET NULL');
+  }
   const viewColumns = new Set(all('PRAGMA table_info(views)').map(column => column.name));
+  db.exec(`CREATE TABLE IF NOT EXISTS project_members (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    PRIMARY KEY(project_id, person_id)
+  )`);
   if (!viewColumns.has('owner_id')) {
     db.exec('ALTER TABLE views ADD COLUMN owner_id TEXT REFERENCES people(id)');
     run('UPDATE views SET owner_id = ?', legacyOwner);
@@ -245,6 +295,13 @@ if (!readOnly) transaction(() => {
   if (!viewColumns.has('visibility')) db.exec("ALTER TABLE views ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'workspace', 'team'))");
   if (!viewColumns.has('share_team_id')) db.exec('ALTER TABLE views ADD COLUMN share_team_id TEXT REFERENCES teams(id)');
   if (!viewColumns.has('version')) db.exec('ALTER TABLE views ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+  if (!viewColumns.has('project_position')) db.exec('ALTER TABLE views ADD COLUMN project_position INTEGER');
+  db.exec(`CREATE TABLE IF NOT EXISTS saved_view_positions (
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    view_id TEXT NOT NULL REFERENCES views(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    PRIMARY KEY(person_id, view_id)
+  )`);
 });
 
 if (!readOnly) transaction(() => {
@@ -253,6 +310,16 @@ if (!readOnly) transaction(() => {
   if (!columns.has('duplicate_of_id')) db.exec('ALTER TABLE issues ADD COLUMN duplicate_of_id TEXT REFERENCES issues(id)');
   if (!columns.has('duplicate_previous_status_id')) db.exec('ALTER TABLE issues ADD COLUMN duplicate_previous_status_id TEXT');
   if (!columns.has('deleted_at')) db.exec('ALTER TABLE issues ADD COLUMN deleted_at INTEGER');
+  if (!columns.has('manual_position')) {
+    db.exec(`ALTER TABLE issues ADD COLUMN manual_position INTEGER;
+      UPDATE issues SET manual_position = -rowid * ${issuePositionGap};`);
+  }
+  if (!columns.has('manual_version')) db.exec('ALTER TABLE issues ADD COLUMN manual_version INTEGER NOT NULL DEFAULT 0');
+  db.exec(`CREATE INDEX IF NOT EXISTS issue_manual_positions ON issues(manual_position);
+    CREATE TRIGGER IF NOT EXISTS set_new_issue_position AFTER INSERT ON issues WHEN NEW.manual_position IS NULL BEGIN
+      UPDATE issues SET manual_position = COALESCE((SELECT MIN(manual_position) FROM issues), ${issuePositionGap}) - ${issuePositionGap}
+        WHERE id = NEW.id;
+    END;`);
   db.exec('CREATE INDEX IF NOT EXISTS issues_deleted_at ON issues(deleted_at) WHERE deleted_at IS NOT NULL');
   const activityColumns = new Set(all('PRAGMA table_info(activity)').map(column => column.name));
   if (!activityColumns.has('revision')) db.exec('ALTER TABLE activity ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
@@ -385,6 +452,12 @@ if (!readOnly) transaction(() => {
   if (!all('PRAGMA table_info(issues)').some(column => column.name === 'milestone_id')) {
     db.exec('ALTER TABLE issues ADD COLUMN milestone_id TEXT REFERENCES milestones(id)');
   }
+  if (!all('PRAGMA table_info(milestones)').some(column => column.name === 'position')) {
+    db.exec('ALTER TABLE milestones ADD COLUMN position INTEGER');
+  }
+  if (!all('PRAGMA table_info(project_resources)').some(column => column.name === 'position')) {
+    db.exec('ALTER TABLE project_resources ADD COLUMN position INTEGER');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS issues_milestone ON issues(milestone_id)');
 });
 
@@ -417,6 +490,20 @@ if (!readOnly) transaction(() => {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS issue_templates_active_name
       ON issue_templates(COALESCE(team_id, ''), name COLLATE NOCASE) WHERE archived_at IS NULL;
+    CREATE TABLE IF NOT EXISTS project_templates (
+      id TEXT PRIMARY KEY, team_id TEXT REFERENCES teams(id), name TEXT NOT NULL,
+      config TEXT NOT NULL CHECK(json_valid(config)), archived_at TEXT, version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS project_templates_active_name
+      ON project_templates(COALESCE(team_id, ''), name COLLATE NOCASE) WHERE archived_at IS NULL;
+    CREATE TABLE IF NOT EXISTS project_status_catalog (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      category TEXT NOT NULL CHECK(category IN ('planned', 'started', 'completed')),
+      color TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL,
+      archived_at TEXT, version INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT OR IGNORE INTO project_status_catalog (id, name, category, color, position) VALUES
+      ('Planned', 'Planned', 'planned', 'gray', 0), ('In progress', 'In progress', 'started', 'gold', 1), ('Done', 'Done', 'completed', 'blue', 2);
     CREATE TABLE IF NOT EXISTS issue_template_defaults (
       team_id TEXT NOT NULL REFERENCES teams(id),
       audience TEXT NOT NULL CHECK(audience IN ('member', 'intake')),
@@ -436,11 +523,39 @@ if (!readOnly) transaction(() => {
   if (!projectColumns.has('archived_at')) db.exec('ALTER TABLE projects ADD COLUMN archived_at TEXT');
   if (!projectColumns.has('deleted_at')) db.exec('ALTER TABLE projects ADD COLUMN deleted_at INTEGER');
   if (!projectColumns.has('version')) db.exec('ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+  if (!projectColumns.has('summary')) db.exec("ALTER TABLE projects ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
+  if (!projectColumns.has('owner_id')) db.exec('ALTER TABLE projects ADD COLUMN owner_id TEXT REFERENCES workspace_members(person_id) ON DELETE SET NULL');
+  if (!projectColumns.has('icon')) db.exec("ALTER TABLE projects ADD COLUMN icon TEXT NOT NULL DEFAULT 'project'");
   if (!projectColumns.has('updated_at')) {
     db.exec('ALTER TABLE projects ADD COLUMN updated_at TEXT');
     run('UPDATE projects SET updated_at = ?', now());
   }
   db.exec('CREATE INDEX IF NOT EXISTS projects_deleted_at ON projects(deleted_at) WHERE deleted_at IS NOT NULL');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS project_label_groups (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, team_id TEXT REFERENCES teams(id) ON DELETE CASCADE,
+      selection_mode TEXT NOT NULL CHECK(selection_mode IN ('single', 'multiple')), archived_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS project_label_group_active_name
+      ON project_label_groups(COALESCE(team_id, ''), name COLLATE NOCASE) WHERE archived_at IS NULL;
+    CREATE TABLE IF NOT EXISTS project_labels (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+      team_id TEXT REFERENCES teams(id) ON DELETE CASCADE, archived_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS project_label_links (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      label_id TEXT NOT NULL REFERENCES project_labels(id) ON DELETE CASCADE,
+      PRIMARY KEY(project_id, label_id)
+    );
+  `);
+  if (!all('PRAGMA table_info(project_labels)').some(column => column.name === 'group_id')) {
+    db.exec('ALTER TABLE project_labels ADD COLUMN group_id TEXT REFERENCES project_label_groups(id) ON DELETE SET NULL');
+  }
+  db.exec(`
+    DROP INDEX IF EXISTS project_labels_active_name;
+    CREATE UNIQUE INDEX IF NOT EXISTS project_labels_active_group_name
+      ON project_labels(COALESCE(team_id, ''), COALESCE(group_id, ''), name COLLATE NOCASE) WHERE archived_at IS NULL;
+  `);
   const cycleColumns = new Set(all('PRAGMA table_info(cycles)').map(column => column.name));
   if (!cycleColumns.has('archived_at')) db.exec('ALTER TABLE cycles ADD COLUMN archived_at TEXT');
   if (!cycleColumns.has('updated_at')) db.exec('ALTER TABLE cycles ADD COLUMN updated_at TEXT');
@@ -504,6 +619,11 @@ if (!readOnly) db.exec(`
     staged INTEGER NOT NULL DEFAULT 1 CHECK(staged IN (0, 1))
   );
   CREATE INDEX IF NOT EXISTS attachments_pending ON attachments(uploader_id, created_at) WHERE staged = 1;
+  CREATE TABLE IF NOT EXISTS project_files (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS project_files_by_project ON project_files(project_id);
   CREATE TABLE IF NOT EXISTS description_attachments (
     issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
     attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
@@ -561,6 +681,12 @@ if (!readOnly) db.exec(`
   CREATE INDEX IF NOT EXISTS documents_by_parent ON documents(parent_id);
   CREATE INDEX IF NOT EXISTS documents_by_scope ON documents(scope_kind, scope_id);
   CREATE INDEX IF NOT EXISTS documents_deleted_at ON documents(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS project_document_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    PRIMARY KEY(project_id, document_id)
+  );
+  CREATE INDEX IF NOT EXISTS project_document_links_by_document ON project_document_links(document_id);
   CREATE TABLE IF NOT EXISTS document_shares (
     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
@@ -576,6 +702,9 @@ if (!readOnly) db.exec(`
     person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
     PRIMARY KEY(document_id, person_id)
   );
+  CREATE TRIGGER IF NOT EXISTS remove_document_favorite_placement AFTER DELETE ON document_favorites BEGIN
+    DELETE FROM favorite_placements WHERE person_id = OLD.person_id AND kind = 'document' AND resource_id = OLD.document_id;
+  END;
   CREATE TABLE IF NOT EXISTS document_revisions (
     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL,
     author_id TEXT NOT NULL REFERENCES workspace_members(person_id), title TEXT NOT NULL, icon TEXT NOT NULL,
@@ -610,6 +739,27 @@ if (!readOnly) db.exec(`
   CREATE INDEX IF NOT EXISTS document_notifications_document ON document_notifications(document_id);
   CREATE INDEX IF NOT EXISTS document_notifications_comment ON document_notifications(comment_id);
 `);
+
+if (!readOnly && !all('PRAGMA table_info(home_resources)').some(column => column.name === 'document_id')) transaction(() => {
+  db.exec(`
+    CREATE TABLE home_resources_with_documents (
+      id TEXT PRIMARY KEY, team_id TEXT REFERENCES teams(id) ON DELETE CASCADE,
+      issue_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, url TEXT, name TEXT,
+      pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned IN (0, 1)), updated_at TEXT NOT NULL,
+      document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+      CHECK((issue_id IS NOT NULL) + (project_id IS NOT NULL) + (url IS NOT NULL) + (document_id IS NOT NULL) = 1)
+    );
+    INSERT INTO home_resources_with_documents (rowid, id, team_id, issue_id, project_id, url, name, pinned, updated_at)
+      SELECT rowid, id, team_id, issue_id, project_id, url, name, pinned, updated_at FROM home_resources;
+    DROP TABLE home_resources;
+    ALTER TABLE home_resources_with_documents RENAME TO home_resources;
+    CREATE INDEX home_resources_by_team ON home_resources(team_id);
+    CREATE UNIQUE INDEX home_resources_issue ON home_resources(COALESCE(team_id, ''), issue_id) WHERE issue_id IS NOT NULL;
+    CREATE UNIQUE INDEX home_resources_project ON home_resources(COALESCE(team_id, ''), project_id) WHERE project_id IS NOT NULL;
+    CREATE UNIQUE INDEX home_resources_document ON home_resources(COALESCE(team_id, ''), document_id) WHERE document_id IS NOT NULL;
+  `);
+});
 
 if (!readOnly) db.exec(`
   INSERT OR IGNORE INTO people VALUES ('intake-forms', 'Request form', 'RF', 'purple');
@@ -892,12 +1042,104 @@ if (!readOnly) transaction(() => {
     db.exec('ALTER TABLE initiative_activity ADD COLUMN related_initiative_id TEXT REFERENCES initiatives(id) ON DELETE CASCADE');
   }
   db.exec('CREATE INDEX IF NOT EXISTS pending_inbox_initiative_updates ON pending_inbox_notices(initiative_update_key)');
+  if (!all('PRAGMA table_info(teams)').some(column => column.name === 'cycle_timezone')) {
+    db.exec("ALTER TABLE teams ADD COLUMN cycle_timezone TEXT NOT NULL DEFAULT 'UTC'");
+  }
+  if (!all('PRAGMA table_info(cycles)').some(column => column.name === 'timezone')) {
+    db.exec('ALTER TABLE cycles ADD COLUMN timezone TEXT');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS cycle_reporting (
+      id INTEGER PRIMARY KEY CHECK(id = 1), tracking_from TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO cycle_reporting VALUES (1, date('now'));
+    CREATE TABLE IF NOT EXISTS cycle_report_snapshots (
+      cycle_id TEXT NOT NULL REFERENCES cycles(id) ON DELETE CASCADE,
+      day TEXT NOT NULL, recorded_at TEXT NOT NULL, closed INTEGER NOT NULL CHECK(closed IN (0, 1)),
+      summary TEXT NOT NULL CHECK(json_valid(summary)),
+      PRIMARY KEY(cycle_id, day)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cycle_report_final ON cycle_report_snapshots(cycle_id) WHERE closed = 1;
+    CREATE TABLE IF NOT EXISTS cycle_availability (
+      cycle_id TEXT NOT NULL REFERENCES cycles(id) ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      working_days TEXT NOT NULL CHECK(json_valid(working_days)),
+      daily_minutes INTEGER NOT NULL CHECK(daily_minutes BETWEEN 0 AND 1440),
+      days_off TEXT NOT NULL CHECK(json_valid(days_off)), version INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(cycle_id, person_id)
+    );
+    CREATE TABLE IF NOT EXISTS insight_dashboards (
+      id TEXT PRIMARY KEY, owner_id TEXT REFERENCES workspace_members(person_id) ON DELETE SET NULL,
+      team_id TEXT REFERENCES teams(id) ON DELETE CASCADE, title TEXT NOT NULL,
+      visibility TEXT NOT NULL CHECK(visibility IN ('private', 'shared')),
+      charts TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(charts)), version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS insight_dashboards_scope ON insight_dashboards(team_id, visibility, owner_id);
+    CREATE TABLE IF NOT EXISTS issue_status_history (
+      id INTEGER PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      team_id TEXT NOT NULL, status_id TEXT NOT NULL, status_name TEXT NOT NULL, occurred_at INTEGER NOT NULL,
+      completed INTEGER NOT NULL CHECK(completed IN (0, 1))
+    );
+    CREATE INDEX IF NOT EXISTS issue_status_history_time ON issue_status_history(issue_id, occurred_at, id);
+    INSERT INTO issue_status_history(issue_id, team_id, status_id, status_name, occurred_at, completed)
+      SELECT issue.id, issue.team_id, status.id, status.name, CAST(unixepoch('subsec') * 1000 AS INTEGER), 0
+      FROM issues AS issue JOIN statuses AS status ON status.id = issue.status_id
+      WHERE NOT EXISTS (SELECT 1 FROM issue_status_history WHERE issue_id = issue.id);
+    CREATE TRIGGER IF NOT EXISTS track_initial_issue_status AFTER INSERT ON issues BEGIN
+      INSERT INTO issue_status_history(issue_id, team_id, status_id, status_name, occurred_at, completed)
+        SELECT NEW.id, NEW.team_id, status.id, status.name, CAST(unixepoch('subsec') * 1000 AS INTEGER),
+          status.category = 'completed' FROM statuses AS status WHERE status.id = NEW.status_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS track_issue_status AFTER UPDATE OF status_id, team_id ON issues
+    WHEN NEW.status_id <> OLD.status_id OR NEW.team_id <> OLD.team_id BEGIN
+      INSERT INTO issue_status_history(issue_id, team_id, status_id, status_name, occurred_at, completed)
+        SELECT NEW.id, NEW.team_id, status.id, status.name, CAST(unixepoch('subsec') * 1000 AS INTEGER),
+          NEW.team_id = OLD.team_id AND status.category = 'completed' AND previous.category <> 'completed'
+          FROM statuses AS status JOIN statuses AS previous ON previous.id = OLD.status_id WHERE status.id = NEW.status_id;
+    END;
+  `);
+  db.exec(`CREATE TABLE IF NOT EXISTS saved_view_subscriptions (
+    view_id TEXT NOT NULL REFERENCES views(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    PRIMARY KEY(view_id, person_id)
+  );
+  CREATE TABLE IF NOT EXISTS saved_view_notifications (
+    id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+    view_id TEXT NOT NULL REFERENCES views(id) ON DELETE CASCADE,
+    updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER, digest_at INTEGER, dismissed_at INTEGER,
+    PRIMARY KEY(id, person_id)
+  );
+  CREATE INDEX IF NOT EXISTS saved_view_inbox_by_person ON saved_view_notifications(person_id, updated_at DESC);`);
+  if (!all('PRAGMA table_info(pending_inbox_notices)').some(field => field.name === 'view_id')) {
+    db.exec('ALTER TABLE pending_inbox_notices ADD COLUMN view_id TEXT REFERENCES views(id) ON DELETE CASCADE');
+  }
   for (const [table, column, type] of [
     ['notification_preferences', 'digest_json', 'TEXT'],
     ['pending_inbox_notices', 'queued_at', 'INTEGER'],
+    ['pending_inbox_notices', 'view_change_reason', 'TEXT'],
+    ['saved_view_notifications', 'view_change_reason', 'TEXT'],
+    ['cycle_report_snapshots', 'timezone', "TEXT NOT NULL DEFAULT 'UTC'"],
+    ['cycle_schedules', 'start_weekday', 'INTEGER CHECK(start_weekday BETWEEN 1 AND 7)'],
+    ['cycle_schedules', 'paused', 'INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0, 1))'],
+    ['workspace', 'badge', 'TEXT'],
+    ['workspace', 'identity_version', 'INTEGER NOT NULL DEFAULT 0'],
+    ['workspace_members', 'role_version', 'INTEGER NOT NULL DEFAULT 0'],
+    ['workspace_members', 'deactivated_at', 'TEXT'],
+    ['teams', 'description', "TEXT NOT NULL DEFAULT ''"],
+    ['teams', 'details_version', 'INTEGER NOT NULL DEFAULT 0'],
+    ['teams', 'retired_at', 'TEXT'],
+    ['teams', 'deleted_at', 'INTEGER'],
+    ['teams', 'retirement_version', 'INTEGER NOT NULL DEFAULT 0'],
     ...['inbox_notifications', 'document_notifications', 'request_response_alerts']
       .flatMap(table => ['digest_at', 'dismissed_at'].map(column => [table, column, 'INTEGER'])),
   ]) {
     if (!all(`PRAGMA table_info(${table})`).some(field => field.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
+  db.exec(`CREATE VIEW IF NOT EXISTS active_workspace_members AS
+    SELECT * FROM workspace_members WHERE deactivated_at IS NULL;
+    CREATE TABLE IF NOT EXISTS workspace_audit (
+      id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, actor_id TEXT NOT NULL,
+      actor_name TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT NOT NULL, target_name TEXT NOT NULL, detail TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS workspace_audit_action ON workspace_audit(action, id DESC)`);
 });

@@ -20,8 +20,9 @@ export function writeResourceLink(kind, parentId, input, id, remove) {
     run(`DELETE FROM ${table} WHERE id = ?`, id);
     return id;
   }
-  const name = string(input.name, 100, 'Name');
   const url = externalUrl(input.url);
+  const host = new URL(url).hostname;
+  const name = string(input.name ?? '', 100, 'Name', false) || (host.length > 100 ? `${host.slice(0, 99)}…` : host);
   if (current) {
     run(`UPDATE ${table} SET name = ?, url = ?, updated_at = ? WHERE id = ?`, name, url, nextIssueTimestamp(current), id);
     return id;

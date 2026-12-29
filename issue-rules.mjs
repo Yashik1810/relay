@@ -4,6 +4,7 @@ import { pauseSourceRecurrence } from './recurrences.mjs';
 import { issuesWithOpenResolutionTargets } from './request-sla.mjs';
 import { clearProjectReminder } from './project-update-reminders.mjs';
 import { assert } from './validation.mjs';
+import { cycleClosingTime, teamCycleTimezone } from './cycle-calendar.mjs';
 import { canSeeTeam, nextIssueTimestamp, projectTeamIds, recordActivity } from './workspace.mjs';
 
 const day = 86_400_000;
@@ -42,13 +43,15 @@ const closed = issue => !issue || issue.archived_at || ['completed', 'canceled']
 
 function eligibleIssues(config, time) {
   const today = new Date(time).toISOString().slice(0, 10);
+  const cycleTimezone = teamCycleTimezone(config.team_id);
   const issues = all(`WITH local AS (SELECT id, parent_id FROM issues WHERE team_id = ? AND deleted_at IS NULL)
-    SELECT issue.*, status.category, cycle.end_date AS cycle_end, project.status AS project_status,
+    SELECT issue.*, status.category, cycle.end_date AS cycle_end, cycle.timezone AS cycle_timezone, project_status.category AS project_category,
       response.issue_id IS NOT NULL AND (status.category <> 'canceled' OR issue.duplicate_of_id IS NOT NULL) AS pending_response
     FROM issues AS issue JOIN statuses AS status ON status.id = issue.status_id
     LEFT JOIN request_response_targets AS response ON response.issue_id = issue.id AND response.responded_at IS NULL
     LEFT JOIN cycles AS cycle ON cycle.id = issue.cycle_id LEFT JOIN projects AS project
       ON project.id = issue.project_id AND project.deleted_at IS NULL AND project.archived_at IS NULL
+    LEFT JOIN project_status_catalog AS project_status ON project_status.id = project.status
     WHERE issue.deleted_at IS NULL AND (issue.team_id = ? OR issue.parent_id IN (SELECT id FROM local)
       OR issue.id IN (SELECT parent_id FROM local)) ORDER BY issue.updated_at, issue.id`, config.team_id, config.team_id);
   const byId = new Map(issues.map(issue => [issue.id, issue]));
@@ -56,16 +59,17 @@ function eligibleIssues(config, time) {
   const awaitingResolution = issuesWithOpenResolutionTargets();
   const local = issues.filter(issue => issue.team_id === config.team_id && !issue.archived_at && !issue.pending_response
     && !awaitingResolution.has(issue.id));
+  const cycleEndedBy = (issue, instant) => !issue.cycle_end || cycleClosingTime(issue.cycle_end, issue.cycle_timezone || cycleTimezone) <= instant;
   const archive = config.archive_days === null ? [] : local.filter(issue =>
     closed(issue) && Date.parse(issue.updated_at) <= time - config.archive_days * day
-    && (!issue.cycle_end || Date.parse(issue.cycle_end) + day <= time - config.archive_days * day)
+    && cycleEndedBy(issue, time - config.archive_days * day)
     && closed(byId.get(issue.parent_id)) && (children.get(issue.id) || []).every(closed));
   const close = [];
   if (config.close_days !== null && config.close_status_id) {
     const candidates = local.filter(issue => ['backlog', 'unstarted', 'started'].includes(issue.category)
       && !issue.duplicate_of_id && Date.parse(issue.updated_at) <= time - config.close_days * day
-      && (!issue.due_date || issue.due_date <= today) && (!issue.cycle_end || issue.cycle_end < today)
-      && (issue.project_status == null || issue.project_status === 'Done'));
+      && (!issue.due_date || issue.due_date <= today) && cycleEndedBy(issue, time)
+      && (issue.project_category == null || issue.project_category === 'completed'));
     const pending = new Map(candidates.map(issue => [issue.id, (children.get(issue.id) || []).filter(child => !closed(child)).length]));
     close.push(...candidates.filter(issue => pending.get(issue.id) === 0));
     for (const issue of close) {
@@ -93,7 +97,7 @@ export function previewIssueRules(actor, teamId, input, time = Date.now()) {
 }
 
 function planningArchives(time, proposed, issueArchives = []) {
-  const archiveDays = new Map(all('SELECT team_id, archive_days FROM team_issue_rules').map(rule => [rule.team_id, rule.archive_days]));
+  const archiveDays = new Map(all('SELECT team_id, archive_days FROM team_issue_rules JOIN teams ON teams.id = team_issue_rules.team_id WHERE teams.retired_at IS NULL AND teams.deleted_at IS NULL').map(rule => [rule.team_id, rule.archive_days]));
   if (proposed) archiveDays.set(proposed.team_id, proposed.archive_days);
   if (![...archiveDays.values()].some(days => days != null)) return { cycles: [], projects: [] };
   const becomingArchived = new Set(issueArchives.map(issue => issue.id));
@@ -101,14 +105,16 @@ function planningArchives(time, proposed, issueArchives = []) {
     .filter(issue => !becomingArchived.has(issue.id));
   const activeCycles = new Set(active.map(issue => issue.cycle_id));
   const activeProjects = new Set(active.map(issue => issue.project_id));
-  const cycles = all('SELECT * FROM cycles WHERE archived_at IS NULL ORDER BY end_date, id').filter(cycle => {
+  const cycles = all(`SELECT cycle.*, COALESCE(cycle.timezone, team.cycle_timezone) AS boundary_timezone FROM cycles AS cycle
+    JOIN teams AS team ON team.id = cycle.team_id WHERE cycle.archived_at IS NULL ORDER BY cycle.end_date, cycle.id`).filter(cycle => {
     if (proposed && cycle.team_id !== proposed.team_id || activeCycles.has(cycle.id)) return false;
     const days = archiveDays.get(cycle.team_id);
     if (days == null) return false;
     const cutoff = time - days * day;
-    return Date.parse(cycle.end_date) + day <= cutoff && (cycle.updated_at == null || Date.parse(cycle.updated_at) <= cutoff);
+    return cycleClosingTime(cycle.end_date, cycle.boundary_timezone) <= cutoff && (cycle.updated_at == null || Date.parse(cycle.updated_at) <= cutoff);
   });
-  const projects = all("SELECT * FROM projects WHERE status = 'Done' AND archived_at IS NULL AND deleted_at IS NULL ORDER BY name, id").flatMap(project => {
+  const projects = all(`SELECT project.* FROM projects AS project JOIN project_status_catalog AS status ON status.id = project.status
+    WHERE status.category = 'completed' AND project.archived_at IS NULL AND project.deleted_at IS NULL ORDER BY project.name, project.id`).flatMap(project => {
     if (activeProjects.has(project.id)) return [];
     const teams = projectTeamIds(project.id);
     if (!teams.length || proposed && !teams.includes(proposed.team_id)) return [];
@@ -119,7 +125,7 @@ function planningArchives(time, proposed, issueArchives = []) {
 }
 
 export function applyIssueRules(time = Date.now()) {
-  const teams = all('SELECT team_id FROM team_issue_rules WHERE close_days IS NOT NULL OR archive_days IS NOT NULL');
+  const teams = all('SELECT team_id FROM team_issue_rules JOIN teams ON teams.id = team_issue_rules.team_id WHERE teams.retired_at IS NULL AND teams.deleted_at IS NULL AND (close_days IS NOT NULL OR archive_days IS NOT NULL)');
   if (!teams.length) return [];
   const affected = [];
   for (const { team_id: id } of teams) {
