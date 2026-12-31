@@ -2,15 +2,11 @@ import MarkdownIt from 'markdown-it';
 import { Schema } from 'prosemirror-model';
 import { MarkdownParser, MarkdownSerializer, defaultMarkdownParser, defaultMarkdownSerializer, schema as commonMark } from 'prosemirror-markdown';
 import { tableNodes } from 'prosemirror-tables';
-import { attachmentId, markdownEngine, mentionPersonId } from './markdown-config.js';
+import { attachmentId, markdownEngine, mentionPersonId, safeEditorLink } from './markdown-config.js';
 
 const markdown = markdownEngine(MarkdownIt);
 
-export function safeEditorLink(value) {
-  if (!value || /[\u0000-\u0020\u007f]/.test(value)) return undefined;
-  const url = URL.parse(value, 'https://relay.invalid/');
-  return url && ['http:', 'https:', 'mailto:', 'tel:'].includes(url.protocol) && !url.username && !url.password ? value : undefined;
-}
+export { safeEditorLink };
 
 const imageSpec = {
   ...commonMark.spec.nodes.get('image'),

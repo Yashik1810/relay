@@ -4,7 +4,7 @@ import { responseBadge } from './customer-requests.js';
 
 const noticeLabels = { assigned: 'assigned this issue to you', comment: 'commented', mention: 'mentioned you', reply: 'replied in your thread',
   completed: 'completed this issue', canceled: 'canceled this issue', auto_closed: 'closed this issue', auto_archived: 'archived this issue',
-  document_mention: 'mentioned you in a document', document_comment_mention: 'mentioned you in a document comment', project_update: 'posted a project update',
+  document_mention: 'mentioned you in a document', document_comment_mention: 'mentioned you in a document comment', document_reply: 'replied in your document thread', project_update: 'posted a project update',
   initiative_update: 'posted an initiative update', saved_view_change: 'updated a saved view' };
 const noticeMarks = { assigned: 'external', comment: 'comment', reply: 'comment', completed: 'check', canceled: 'close', auto_closed: 'close',
   auto_archived: 'archive', project_update: 'project', initiative_update: 'initiative', saved_view_change: 'views' };

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { all, one, run, transaction } from './db.mjs';
 import { nextIssueTimestamp, recordActivity } from './workspace.mjs';
 import { assert, string } from './validation.mjs';
+import { replaceFilterValue } from './public/issue-filters.js';
 
 const categories = ['backlog', 'unstarted', 'started', 'completed', 'canceled'];
 const colors = ['default', 'gray', 'blue', 'purple', 'green', 'gold', 'rose'];
@@ -86,6 +87,9 @@ export function removeWorkflowStatus(actor, teamId, id, replacementId) {
     }
     remapStatusFilters(status, replacement.id);
     run('UPDATE team_issue_rules SET close_status_id = ?, version = version + 1 WHERE close_status_id = ?', replacement.id, id);
+    run('UPDATE team_issue_rules SET completion_status_id = ?, version = version + 1 WHERE completion_status_id = ?', replacement.id, id);
+    run('UPDATE team_issue_rules SET pr_merge_status_id = ?, version = version + 1 WHERE pr_merge_status_id = ?', replacement.id, id);
+    run('UPDATE team_issue_rules SET pr_open_status_id = ?, version = version + 1 WHERE pr_open_status_id = ?', replacement.id, id);
     run('DELETE FROM statuses WHERE id = ?', id);
   });
 }
@@ -99,4 +103,14 @@ function remapStatusFilters(status, replacementId) {
         json_extract(config, '$.scope') IN (SELECT 'projects/' || project_id FROM project_teams GROUP BY project_id HAVING COUNT(*) = 1 AND min(team_id) = ?)
       )
     )`, `id:${replacementId}`, `id:${status.id}`, status.name, status.team_id, status.team_id, status.team_id);
+  const cycles = new Set(all('SELECT id FROM cycles WHERE team_id = ?', status.team_id).map(cycle => `cycles/${cycle.id}`));
+  const projects = new Set(all(`SELECT project_id FROM project_teams GROUP BY project_id HAVING COUNT(*) = 1 AND min(team_id) = ?`, status.team_id)
+    .map(project => `projects/${project.project_id}`));
+  for (const view of all("SELECT id, config FROM views WHERE json_type(config, '$.filters.rules') = 'object'")) {
+    const config = JSON.parse(view.config);
+    const singleTeam = config.scope === `team/${status.team_id}` || cycles.has(config.scope) || projects.has(config.scope);
+    const rules = replaceFilterValue(config.filters.rules, 'status', value => value === `id:${status.id}` || singleTeam && value === status.name, `id:${replacementId}`);
+    if (JSON.stringify(rules) === JSON.stringify(config.filters.rules)) continue;
+    run("UPDATE views SET config = json_set(config, '$.filters.rules', json(?)), version = version + 1 WHERE id = ?", JSON.stringify(rules), view.id);
+  }
 }

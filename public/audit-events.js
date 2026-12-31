@@ -17,4 +17,11 @@ export const auditEvents = {
   invitation_replaced: 'Invitation replaced',
   invitation_revoked: 'Invitation revoked',
   invitation_accepted: 'Invitation accepted',
+  repository_connected: 'Repository connected',
+  repository_disconnected: 'Repository disconnected',
+  api_key_created: 'API key created',
+  api_key_revoked: 'API key revoked',
+  webhook_created: 'Webhook created',
+  webhook_changed: 'Webhook changed',
+  webhook_removed: 'Webhook removed',
 };

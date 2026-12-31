@@ -14,29 +14,76 @@ export function issueRules(actor, teamId) {
   assert(actor.role === 'owner', 'Only the workspace owner can manage issue rules.', 403);
   assert(canSeeTeam(actor, teamId), 'Team not found.', 404);
   return one('SELECT * FROM team_issue_rules WHERE team_id = ?', teamId)
-    || { team_id: teamId, close_days: null, close_status_id: null, archive_days: null, version: 0 };
+    || { team_id: teamId, close_days: null, close_status_id: null, archive_days: null, complete_parent: 0, complete_children: 0, completion_status_id: null,
+      pr_merge: 1, pr_merge_status_id: null, pr_open_status_id: null, version: 0 };
 }
 
-function ruleValues(teamId, input) {
-  const { close_days: closing = null, archive_days: archiving = null, close_status_id: status = null } = input;
+function ruleValues(teamId, input, existing = {}) {
+  const { close_days: closing = null, archive_days: archiving = null, close_status_id: status = null,
+    complete_parent: parent = Boolean(existing.complete_parent), complete_children: children = Boolean(existing.complete_children),
+    completion_status_id: completion = existing.completion_status_id ?? null, pr_merge: merging = existing.pr_merge !== 0,
+    pr_merge_status_id: merged = existing.pr_merge_status_id ?? null, pr_open_status_id: opened = existing.pr_open_status_id ?? null } = input;
   assert([closing, archiving].every(value => value === null || Number.isInteger(value) && value >= 1 && value <= 3650),
     'Choose an inactivity period between 1 and 3,650 days.');
   assert(closing === null || typeof status === 'string' && one(`SELECT 1 FROM statuses
     WHERE id = ? AND team_id = ? AND category = 'canceled'`, status, teamId), 'Choose a canceled status from this team.');
-  return { team_id: teamId, close_days: closing, close_status_id: closing === null ? null : status, archive_days: archiving };
+  assert(typeof parent === 'boolean' && typeof children === 'boolean', 'Choose the sub-issue completion rules.');
+  assert(!parent && !children || typeof completion === 'string' && one(`SELECT 1 FROM statuses
+    WHERE id = ? AND team_id = ? AND category = 'completed'`, completion, teamId), 'Choose a completed status from this team.');
+  assert(typeof merging === 'boolean', 'Choose the pull request rules.');
+  for (const [id, categories] of [[merged, ['started', 'completed']], [opened, ['started']]]) {
+    assert(id === null || typeof id === 'string' && categories.includes(one('SELECT category FROM statuses WHERE id = ? AND team_id = ?', id, teamId)?.category),
+      'Choose an in-progress or completed status from this team.');
+  }
+  return { pr_merge: Number(merging), pr_merge_status_id: merged, pr_open_status_id: opened, team_id: teamId, close_days: closing, close_status_id: closing === null ? null : status, archive_days: archiving,
+    complete_parent: Number(parent), complete_children: Number(children), completion_status_id: parent || children ? completion : null };
 }
 
 export function saveIssueRules(actor, teamId, input) {
   return transaction(() => {
     const existing = issueRules(actor, teamId);
-    const config = ruleValues(teamId, input);
+    const config = ruleValues(teamId, input, existing);
     assert(input.version === existing.version, 'These rules changed. Reopen them before saving.', 409);
-    run(`INSERT INTO team_issue_rules(team_id, close_days, close_status_id, archive_days)
-      VALUES (?, ?, ?, ?) ON CONFLICT(team_id) DO UPDATE SET close_days = excluded.close_days,
-      close_status_id = excluded.close_status_id, archive_days = excluded.archive_days, version = version + 1`,
-    teamId, config.close_days, config.close_status_id, config.archive_days);
+    run(`INSERT INTO team_issue_rules(team_id, close_days, close_status_id, archive_days, complete_parent, complete_children, completion_status_id,
+      pr_merge, pr_merge_status_id, pr_open_status_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(team_id) DO UPDATE SET close_days = excluded.close_days,
+      close_status_id = excluded.close_status_id, archive_days = excluded.archive_days, complete_parent = excluded.complete_parent,
+      complete_children = excluded.complete_children, completion_status_id = excluded.completion_status_id, pr_merge = excluded.pr_merge,
+      pr_merge_status_id = excluded.pr_merge_status_id, pr_open_status_id = excluded.pr_open_status_id, version = version + 1`,
+    teamId, config.close_days, config.close_status_id, config.archive_days, config.complete_parent, config.complete_children, config.completion_status_id,
+    config.pr_merge, config.pr_merge_status_id, config.pr_open_status_id);
     return issueRules(actor, teamId);
   });
+}
+
+export function applyHierarchyCompletion(transitions, complete) {
+  const queue = transitions.filter(({ before, after }) => before?.status_id !== after.status_id
+    && one("SELECT 1 FROM statuses WHERE id = ? AND category = 'completed'", after.status_id)
+    && !one("SELECT 1 FROM statuses WHERE id = ? AND category = 'completed'", before?.status_id ?? '')).map(({ after }) => after);
+  if (!queue.length) return;
+  const teamRules = new Map();
+  let pendingResolution;
+  const withCategory = `SELECT issue.*, status.category FROM issues AS issue JOIN statuses AS status ON status.id = issue.status_id`;
+  const siblingRows = id => all(`${withCategory} WHERE issue.parent_id = ? AND issue.archived_at IS NULL AND issue.deleted_at IS NULL`, id);
+  for (const issue of queue) {
+    if (!teamRules.has(issue.team_id)) teamRules.set(issue.team_id, one(`SELECT rules.* FROM team_issue_rules AS rules
+      JOIN statuses AS status ON status.id = rules.completion_status_id AND status.team_id = rules.team_id AND status.category = 'completed'
+      WHERE rules.team_id = ? AND (rules.complete_parent OR rules.complete_children)`, issue.team_id));
+    const rule = teamRules.get(issue.team_id);
+    if (!rule) continue;
+    const candidates = rule.complete_children ? siblingRows(issue.id) : [];
+    if (rule.complete_parent && issue.parent_id) {
+      const parent = one(`${withCategory} WHERE issue.id = ? AND issue.team_id = ? AND issue.archived_at IS NULL AND issue.deleted_at IS NULL`, issue.parent_id, issue.team_id);
+      if (parent && siblingRows(parent.id).every(sibling => sibling.team_id === issue.team_id && ['completed', 'canceled'].includes(sibling.category))) candidates.push(parent);
+    }
+    for (const candidate of candidates) {
+      if (candidate.team_id !== issue.team_id || !['backlog', 'unstarted', 'started'].includes(candidate.category)
+        || candidate.duplicate_of_id
+        || one('SELECT 1 FROM request_response_targets WHERE issue_id = ? AND responded_at IS NULL', candidate.id)) continue;
+      pendingResolution ??= issuesWithOpenResolutionTargets();
+      if (pendingResolution.has(candidate.id)) continue;
+      queue.push(complete(candidate, rule.completion_status_id));
+    }
+  }
 }
 
 const closed = issue => !issue || issue.archived_at || ['completed', 'canceled'].includes(issue.category);

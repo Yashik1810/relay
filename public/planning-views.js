@@ -31,11 +31,11 @@ export const projectColorOptions = { green: 'Green', blue: 'Blue', purple: 'Purp
 export const projectBoardGroups = [{ id: 'status', name: 'Status' }, { id: 'health', name: 'Health' },
   { id: 'priority', name: 'Priority' }, { id: 'lead', name: 'Lead' }, { id: 'label', name: 'Project label' }];
 export const projectListColumns = {
-  name: { name: 'Name', width: 225, sortable: true }, health: { name: 'Health', width: 115 }, milestone: { name: 'Next milestone', width: 155 },
-  initiatives: { name: 'Initiatives', width: 164 }, priority: { name: 'Priority', width: 78, sortable: true },
-  lead: { name: 'Lead', width: 72, sortable: true }, members: { name: 'Members', width: 112 }, assignees: { name: 'Assignees', width: 110 },
-  target: { name: 'Target date', width: 113, sortable: true }, issues: { name: 'Issues', width: 65, sortable: true },
-  status: { name: 'Status', width: 80, sortable: true }, dependencies: { name: 'Dependencies', width: 164 },
+  name: { name: 'Name', width: 200, sortable: true }, health: { name: 'Health', width: 158 }, milestone: { name: 'Next milestone', width: 150 },
+  initiatives: { name: 'Initiatives', width: 132 }, priority: { name: 'Priority', width: 90, sortable: true },
+  lead: { name: 'Lead', width: 64, sortable: true }, members: { name: 'Members', width: 98 }, assignees: { name: 'Assignees', width: 98 },
+  target: { name: 'Target date', width: 104, sortable: true }, issues: { name: 'Issues', width: 65, sortable: true },
+  status: { name: 'Status', width: 80, sortable: true }, dependencies: { name: 'Dependencies', width: 276 },
 };
 export const projectViewFilters = ['status', 'priority', 'health', 'initiative', 'lead', 'label', 'dependency'];
 export const projectLabelGroupKey = id => `group:${id}`;

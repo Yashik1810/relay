@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -59,6 +60,10 @@ if (!readOnly) db.exec(`
     FOREIGN KEY(team_id, status_id) REFERENCES statuses(team_id, id),
     FOREIGN KEY(project_id, team_id) REFERENCES project_teams(project_id, team_id),
     FOREIGN KEY(team_id, cycle_id) REFERENCES cycles(team_id, id)
+  );
+  CREATE TABLE IF NOT EXISTS issue_resources (
+    id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, url TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(issue_id, url)
   );
   CREATE TABLE IF NOT EXISTS home_resources (
     id TEXT PRIMARY KEY, team_id TEXT REFERENCES teams(id) ON DELETE CASCADE,
@@ -315,6 +320,8 @@ if (!readOnly) transaction(() => {
       UPDATE issues SET manual_position = -rowid * ${issuePositionGap};`);
   }
   if (!columns.has('manual_version')) db.exec('ALTER TABLE issues ADD COLUMN manual_version INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('sub_issue_position')) db.exec('ALTER TABLE issues ADD COLUMN sub_issue_position INTEGER');
+  db.exec('CREATE INDEX IF NOT EXISTS issues_by_parent ON issues(parent_id) WHERE parent_id IS NOT NULL');
   db.exec(`CREATE INDEX IF NOT EXISTS issue_manual_positions ON issues(manual_position);
     CREATE TRIGGER IF NOT EXISTS set_new_issue_position AFTER INSERT ON issues WHEN NEW.manual_position IS NULL BEGIN
       UPDATE issues SET manual_position = COALESCE((SELECT MIN(manual_position) FROM issues), ${issuePositionGap}) - ${issuePositionGap}
@@ -326,6 +333,11 @@ if (!readOnly) transaction(() => {
   if (!activityColumns.has('edited_at')) db.exec('ALTER TABLE activity ADD COLUMN edited_at TEXT');
   if (!activityColumns.has('deleted_at')) db.exec('ALTER TABLE activity ADD COLUMN deleted_at TEXT');
   if (!activityColumns.has('reply_to_id')) db.exec('ALTER TABLE activity ADD COLUMN reply_to_id INTEGER REFERENCES activity(id)');
+  if (!activityColumns.has('resolved_at')) db.exec(`ALTER TABLE activity ADD COLUMN quote TEXT;
+    ALTER TABLE activity ADD COLUMN quote_before TEXT;
+    ALTER TABLE activity ADD COLUMN resolved_at TEXT;
+    ALTER TABLE activity ADD COLUMN resolved_by_id TEXT REFERENCES people(id);
+    ALTER TABLE activity ADD COLUMN resolution_id INTEGER REFERENCES activity(id);`);
   db.exec(`
     CREATE INDEX IF NOT EXISTS activity_replies ON activity(reply_to_id) WHERE reply_to_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS comment_versions (
@@ -665,6 +677,16 @@ if (!readOnly) db.exec(`
     PRIMARY KEY(schedule_id, scheduled_at)
   );
 `);
+
+if (!readOnly) transaction(() => {
+  const columns = new Set(all('PRAGMA table_info(team_issue_rules)').map(column => column.name));
+  if (!columns.has('complete_parent')) db.exec('ALTER TABLE team_issue_rules ADD COLUMN complete_parent INTEGER NOT NULL DEFAULT 0 CHECK(complete_parent IN (0, 1))');
+  if (!columns.has('complete_children')) db.exec('ALTER TABLE team_issue_rules ADD COLUMN complete_children INTEGER NOT NULL DEFAULT 0 CHECK(complete_children IN (0, 1))');
+  if (!columns.has('completion_status_id')) db.exec('ALTER TABLE team_issue_rules ADD COLUMN completion_status_id TEXT REFERENCES statuses(id) ON DELETE SET NULL');
+  if (!columns.has('pr_merge')) db.exec(`ALTER TABLE team_issue_rules ADD COLUMN pr_merge INTEGER NOT NULL DEFAULT 1 CHECK(pr_merge IN (0, 1));
+    ALTER TABLE team_issue_rules ADD COLUMN pr_merge_status_id TEXT REFERENCES statuses(id) ON DELETE SET NULL;
+    ALTER TABLE team_issue_rules ADD COLUMN pr_open_status_id TEXT REFERENCES statuses(id) ON DELETE SET NULL`);
+});
 
 if (!readOnly) db.exec(`
   CREATE TABLE IF NOT EXISTS documents (
@@ -1121,6 +1143,10 @@ if (!readOnly) transaction(() => {
     ['cycle_report_snapshots', 'timezone', "TEXT NOT NULL DEFAULT 'UTC'"],
     ['cycle_schedules', 'start_weekday', 'INTEGER CHECK(start_weekday BETWEEN 1 AND 7)'],
     ['cycle_schedules', 'paused', 'INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0, 1))'],
+    ['sessions', 'public_id', 'TEXT'],
+    ['sessions', 'created_at', 'INTEGER'],
+    ['sessions', 'last_active_at', 'INTEGER'],
+    ['sessions', 'user_agent', 'TEXT'],
     ['workspace', 'badge', 'TEXT'],
     ['workspace', 'identity_version', 'INTEGER NOT NULL DEFAULT 0'],
     ['workspace_members', 'role_version', 'INTEGER NOT NULL DEFAULT 0'],
@@ -1135,11 +1161,86 @@ if (!readOnly) transaction(() => {
   ]) {
     if (!all(`PRAGMA table_info(${table})`).some(field => field.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
+  for (const session of all('SELECT token_hash FROM sessions WHERE public_id IS NULL')) {
+    run('UPDATE sessions SET public_id = ? WHERE token_hash = ?', randomUUID(), session.token_hash);
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS session_public_id ON sessions(public_id)');
+  db.exec(`CREATE TABLE IF NOT EXISTS appearance_preferences (
+    person_id TEXT PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
+    theme TEXT NOT NULL, density TEXT NOT NULL, version INTEGER NOT NULL
+  )`);
+  if (!all('PRAGMA table_info(appearance_preferences)').some(field => field.name === 'single_key_shortcuts')) {
+    db.exec('ALTER TABLE appearance_preferences ADD COLUMN single_key_shortcuts INTEGER NOT NULL DEFAULT 1 CHECK(single_key_shortcuts IN (0, 1))');
+  }
   db.exec(`CREATE VIEW IF NOT EXISTS active_workspace_members AS
     SELECT * FROM workspace_members WHERE deactivated_at IS NULL;
     CREATE TABLE IF NOT EXISTS workspace_audit (
       id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, actor_id TEXT NOT NULL,
       actor_name TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT NOT NULL, target_name TEXT NOT NULL, detail TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS workspace_audit_action ON workspace_audit(action, id DESC)`);
+    CREATE INDEX IF NOT EXISTS workspace_audit_action ON workspace_audit(action, id DESC);
+    CREATE TABLE IF NOT EXISTS releases (
+      id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, version TEXT NOT NULL COLLATE NOCASE, stage TEXT NOT NULL, target_date TEXT, notes TEXT NOT NULL,
+      released_at TEXT, created_by TEXT NOT NULL REFERENCES people(id), created_at TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1, UNIQUE(team_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS release_issues (
+      release_id TEXT NOT NULL REFERENCES releases(id) ON DELETE CASCADE,
+      issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE, PRIMARY KEY(release_id, issue_id)
+    );
+    CREATE INDEX IF NOT EXISTS release_issues_by_issue ON release_issues(issue_id);
+    CREATE TABLE IF NOT EXISTS issue_imports (
+      id TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id), issue_count INTEGER NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS automations (
+      id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, name TEXT NOT NULL, trigger TEXT NOT NULL,
+      conditions TEXT NOT NULL, actions TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS automation_runs (
+      id INTEGER PRIMARY KEY, automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+      issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE, occurrence TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL,
+      UNIQUE(automation_id, issue_id, occurrence)
+    );
+    CREATE INDEX IF NOT EXISTS automation_runs_by_issue ON automation_runs(issue_id);
+    CREATE TABLE IF NOT EXISTS github_repositories (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, connected_at TEXT NOT NULL,
+      synced_at TEXT, cursor TEXT, etag TEXT, error TEXT, retry_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS github_pull_requests (
+      repository_id TEXT NOT NULL REFERENCES github_repositories(id) ON DELETE CASCADE, number INTEGER NOT NULL,
+      title TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(repository_id, number)
+    );
+    CREATE TABLE IF NOT EXISTS github_issue_links (
+      repository_id TEXT NOT NULL, number INTEGER NOT NULL, issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+      closes INTEGER NOT NULL, state TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repository_id, number, issue_id),
+      FOREIGN KEY(repository_id, number) REFERENCES github_pull_requests(repository_id, number) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS github_issue_links_by_issue ON github_issue_links(issue_id);
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE, name TEXT NOT NULL,
+      access TEXT NOT NULL CHECK(access IN ('read', 'write')), key_hash TEXT NOT NULL UNIQUE, hint TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS webhooks (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, secret TEXT NOT NULL, resources TEXT NOT NULL,
+      team_id TEXT REFERENCES teams(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 1, stopped INTEGER NOT NULL DEFAULT 0,
+      version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      id INTEGER PRIMARY KEY, type TEXT NOT NULL, entity_id TEXT NOT NULL, action TEXT NOT NULL, before TEXT, actor_id TEXT, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+      id TEXT PRIMARY KEY, webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE, event TEXT NOT NULL, payload TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, response_code INTEGER, error TEXT,
+      next_attempt_at INTEGER NOT NULL, attempted_at INTEGER, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS webhook_deliveries_by_hook ON webhook_deliveries(webhook_id, created_at)`);
+  if (!all('PRAGMA table_info(document_comments)').some(column => column.name === 'reply_to_id')) db.exec(`
+    ALTER TABLE document_comments ADD COLUMN reply_to_id TEXT REFERENCES document_comments(id);
+    ALTER TABLE document_comments ADD COLUMN quote TEXT;
+    ALTER TABLE document_comments ADD COLUMN quote_before TEXT;
+    ALTER TABLE document_comments ADD COLUMN resolved_at TEXT;
+    ALTER TABLE document_comments ADD COLUMN resolved_by_id TEXT REFERENCES people(id);
+    ALTER TABLE document_comments ADD COLUMN resolution_id TEXT REFERENCES document_comments(id);
+    ALTER TABLE document_comments ADD COLUMN deleted_at TEXT;`);
 });

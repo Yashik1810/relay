@@ -239,8 +239,9 @@ export function inspectUpcomingCycleRemoval(actor, id, time = Date.now()) {
     EXISTS(SELECT 1 FROM cycle_rollovers WHERE cycle_id = ? OR next_cycle_id = ?)
     OR EXISTS(SELECT 1 FROM cycle_report_snapshots WHERE cycle_id = ?)
     OR EXISTS(SELECT 1 FROM views WHERE json_extract(config, '$.scope') = ? OR json_extract(config, '$.filters.cycle') = ?)
+    OR EXISTS(SELECT 1 FROM views, json_tree(views.config, '$.filters.rules') AS rule WHERE rule.atom = ?)
     OR EXISTS(SELECT 1 FROM issue_drafts WHERE submitted_issue_id IS NULL AND json_extract(values_json, '$.cycle_id') = ?)`,
-  id, id, id, `cycles/${id}`, id, id));
+  id, id, id, `cycles/${id}`, id, id, id));
   const willGenerate = Boolean(one('SELECT team_id FROM cycle_schedules WHERE team_id = ? AND paused = 0', cycle.team_id));
   return { id, name: cycle.name, team_id: cycle.team_id, version: cycle.version, issues, referenced, willGenerate };
 }

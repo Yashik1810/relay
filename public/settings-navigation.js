@@ -5,10 +5,11 @@ const groups = [
   ['Workspace', [['Overview', '#settings'], ['Workspace identity', '#settings?focus=settings-identity', 'name badge'], ['Members and invitations', '#settings?focus=settings-people'],
     ['Teams and access', '#settings?focus=settings-teams'], ['Recently deleted teams', '#settings/deleted-teams', 'restore recover'],
     ['Audit log', '#settings/audit', 'activity history access changes']]],
-  ['Issues', [['Issue labels', '#settings/labels'], ['Issue templates', '#settings/templates']]],
+  ['Issues', [['Issue labels', '#settings/labels'], ['Issue templates', '#settings/templates'],
+    ['Import and export', '#settings?focus=settings-transfer', 'csv download upload']]],
   ['Projects', [['Project statuses', '#settings/project-statuses'], ['Project labels', '#settings/project-labels'],
     ['Project templates', '#settings/project-templates']]],
-  ['Features', [['Code reviews', '#settings?focus=settings-reviews'], ['Cycle settings', '#settings?focus=settings-teams', 'schedules rollover estimates'],
+  ['Features', [['Code reviews', '#settings?focus=settings-reviews', 'github repository pull requests'], ['API and webhooks', '#settings/api', 'keys developer integrations'], ['Cycle settings', '#settings?focus=settings-teams', 'schedules rollover estimates'],
     ['Triage and request forms', '#settings?focus=settings-teams', 'intake routing deadlines']]],
 ];
 
@@ -54,7 +55,10 @@ export function workspaceSetupStatus(settings, data) {
     ['Create a workspace issue template', data.issueTemplates.some(template => !template.team_id && !template.archived_at), 'Ready to set up',
       '<a class="button compact" href="#settings/templates">Open templates</a>'],
   ];
-  return `<section class="settings-section" aria-labelledby="settings-identity"><header><h2 id="settings-identity">Workspace identity</h2>
+  return `<section class="settings-section" aria-labelledby="settings-transfer"><header><h2 id="settings-transfer">Import and export</h2>
+      <div class="settings-actions"><button type="button" class="button compact" data-action="import-issues">Import issues</button>
+        <a class="button compact" href="/api/issues/export" download>Export issues</a></div></header></section>
+    <section class="settings-section" aria-labelledby="settings-identity"><header><h2 id="settings-identity">Workspace identity</h2>
     <button type="button" class="button compact" data-action="edit-workspace-identity">Edit identity</button></header>
     <ul class="settings-list"><li><span class="workspace-initials" aria-hidden="true">${escape(workspaceBadge(data.workspace))}</span>
       <div class="settings-identity"><strong>${escape(data.workspace.name)}</strong><span>${data.workspace.badge ? 'Custom badge' : 'Automatic badge'}</span></div></li></ul></section>

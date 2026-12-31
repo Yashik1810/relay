@@ -23,6 +23,22 @@ export function setSubscription(actor, issue, subscribed) {
     ON CONFLICT(issue_id, person_id) DO UPDATE SET subscribed = excluded.subscribed`, issue.id, actor.id, Number(subscribed));
 }
 
+export function issueSubscribers(actor, issue) {
+  return all(`SELECT member.person_id AS id, member.role, person.name, COALESCE(subscription.subscribed, 0) AS subscribed
+    FROM active_workspace_members AS member JOIN people AS person ON person.id = member.person_id
+    LEFT JOIN issue_subscriptions AS subscription ON subscription.person_id = member.person_id AND subscription.issue_id = ?`, issue.id)
+    .filter(person => canSeeTeam(person, issue.team_id) && (actor.role !== 'guest' || person.subscribed))
+    .map(({ role, ...person }) => person);
+}
+
+export function manageIssueSubscription(actor, issue, personId, subscribed) {
+  if (personId === actor.id) return setSubscription(actor, issue, subscribed);
+  assert(actor.role !== 'guest', 'Workspace membership is required to manage subscribers.', 403);
+  const recipient = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', personId);
+  assert(recipient && canSeeTeam(recipient, issue.team_id), 'Choose a person with access to this issue.');
+  setSubscription(recipient, issue, subscribed);
+}
+
 function notify(actor, issue, recipient, kind, activityId = null) {
   if (actor.id === recipient.id || !canSeeTeam(recipient, issue.team_id)) return false;
   return Boolean(deliverInboxNotice(recipient.id, { id: issue.id, issue_id: issue.id, actor_id: actor.id, kind, activity_id: activityId }));
@@ -97,6 +113,18 @@ export function notifyDocumentMentions(actor, documentId, text, previousText, co
     if (!recipient || !canReadDocument(recipient, documentId)) continue;
     const kind = commentId ? 'document_comment_mention' : 'document_mention';
     deliverInboxNotice(recipient.id, { id, document_id: documentId, comment_id: commentId, actor_id: actor.id, kind });
+  }
+}
+
+// People mentioned in the reply already get a mention, so they aren't told twice.
+export function notifyDocumentThread(actor, documentId, root, commentId, text) {
+  const mentioned = mentionedPeople(text);
+  const audience = all(`SELECT DISTINCT member.person_id AS id, member.role FROM document_comments AS comment
+    JOIN active_workspace_members AS member ON member.person_id = comment.author_id
+    WHERE (comment.id = ? OR comment.reply_to_id = ?) AND comment.deleted_at IS NULL AND member.person_id <> ?`, root.id, root.id, actor.id);
+  for (const member of audience) {
+    if (mentioned.has(member.id) || !canReadDocument(member, documentId)) continue;
+    deliverInboxNotice(member.id, { id: `doc-reply-${commentId}`, document_id: documentId, comment_id: commentId, actor_id: actor.id, kind: 'document_reply' });
   }
 }
 
@@ -180,7 +208,7 @@ export function releaseInboxNotices(time = Date.now()) {
 export function documentNotifications(actor) {
   return all(`SELECT notice.id, notice.document_id, notice.comment_id, notice.actor_id, notice.updated_at, notice.read_at, notice.snoozed_until, notice.digest_at, notice.dismissed_at,
     person.name AS actor_name, person.initials AS actor_initials, person.color AS actor_color,
-    CASE WHEN notice.comment_id IS NULL THEN 'document_mention' ELSE 'document_comment_mention' END AS kind
+    CASE WHEN notice.comment_id IS NULL THEN 'document_mention' WHEN notice.id LIKE 'doc-reply-%' THEN 'document_reply' ELSE 'document_comment_mention' END AS kind
     FROM document_notifications AS notice JOIN people AS person ON person.id = notice.actor_id
     WHERE notice.person_id = ? ORDER BY notice.updated_at DESC, notice.id`, actor.id)
     .filter(notice => canReadDocument(actor, notice.document_id));

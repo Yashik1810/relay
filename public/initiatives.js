@@ -226,7 +226,7 @@ export function initiativeDetail(data, item, tab, state, avatar, groupsFor, grou
   return `${initiativeBreadcrumbs(data, item)}<div class="tracker-bar initiative-tabs initiative-detail-tabs"><nav class="tabs" aria-label="Initiative sections">${tabNames.map(label => {
     const value = label.toLowerCase();
     return `<a class="tab ${tab === value ? 'current' : ''}" href="#initiatives/${item.id}${value === 'overview' ? '' : `/${value}`}" ${tab === value ? 'aria-current="page"' : ''}>${label}</a>`;
-  }).join('')}</nav><button type="button" class="button compact" data-action="follow-initiative-updates" data-id="${item.id}"
+  }).join('')}</nav><button type="button" class="button compact" data-action="initiative-subscribers" data-id="${item.id}">Subscribers</button><button type="button" class="button compact" data-action="follow-initiative-updates" data-id="${item.id}"
     aria-pressed="${data.initiativeSubscriptions.includes(item.id)}">${data.initiativeSubscriptions.includes(item.id) ? 'Unfollow updates' : 'Follow updates'}</button></div>${body}`;
 }
 

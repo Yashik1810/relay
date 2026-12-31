@@ -123,6 +123,7 @@ function recurringIssueInput(actor, source) {
     estimate: supportsEstimate(estimateSettings(team.id), source.estimate) ? source.estimate : null,
     assignee_id: source.assignee_id && canAssign(actor, team, source.assignee_id) ? source.assignee_id : null,
     label_ids: labels.map(label => label.label_id),
+    resources: all('SELECT name, url FROM issue_resources WHERE issue_id = ? ORDER BY rowid', source.id),
   };
 }
 

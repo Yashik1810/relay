@@ -5,6 +5,8 @@ import { assert } from './validation.mjs';
 import { recordWorkspaceAudit } from './workspace-audit.mjs';
 import { canSeeInitiative, initiativeSnapshot } from './initiatives.mjs';
 import { currentUserFilter, projectLabelGroupId, projectViewScope } from './public/planning-views.js';
+import { issueDisplaySettings } from './public/issue-display.js';
+import { filterFieldValues } from './public/issue-filters.js';
 import { homeDocumentScope } from './documents.mjs';
 
 const visibleTeam = `team.deleted_at IS NULL AND (
@@ -104,7 +106,7 @@ export function touchProject(id) {
   run('UPDATE projects SET updated_at = ?, version = version + 1 WHERE id = ?', now(), id);
 }
 
-function assignablePeople(team, selected = null) {
+export function assignablePeople(team, selected = null) {
   return all(`SELECT person.id FROM people AS person
     LEFT JOIN workspace_members AS member ON member.person_id = person.id
     WHERE member.deactivated_at IS NULL AND (
@@ -147,7 +149,7 @@ export function visibleIssue(actor, issue) {
     return target && target.deleted_at == null && canSeeTeam(actor, target.team_id) ? id : null;
   };
   const template = issue.template_id && one('SELECT team_id FROM issue_templates WHERE id = ?', issue.template_id);
-  const { duplicate_previous_status_id, manual_position, ...fields } = issue;
+  const { duplicate_previous_status_id, manual_position, sub_issue_position, ...fields } = issue;
   const original = visibleOriginal(issue, id => {
     const target = one('SELECT * FROM issues WHERE id = ?', id);
     return target && target.deleted_at == null && canSeeTeam(actor, target.team_id) ? target : null;
@@ -166,7 +168,7 @@ export function snapshot(actor, documents = []) {
   const templates = byTeams('SELECT * FROM issue_templates WHERE team_id IS NULL OR team_id IN (:teams) ORDER BY name COLLATE NOCASE')
     .map(template => ({ ...template, config: JSON.parse(template.config) }));
   const templateIds = new Set(templates.map(template => template.id));
-  const rawIssues = byTeams('SELECT * FROM issues WHERE team_id IN (:teams) ORDER BY rowid DESC').filter(issue => issue.deleted_at == null);
+  const rawIssues = byTeams('SELECT issues.*, rowid AS issue_row_order FROM issues WHERE team_id IN (:teams) ORDER BY rowid DESC').filter(issue => issue.deleted_at == null);
   const visibleIssues = new Map(rawIssues.map(issue => [issue.id, issue]));
   const visibleIds = new Set(visibleIssues.keys());
   const allowedProjects = byTeams(`SELECT projects.* FROM projects WHERE EXISTS (
@@ -187,7 +189,13 @@ export function snapshot(actor, documents = []) {
   });
   const visibleProjectIds = new Set(projects.map(project => project.id));
   const manualRanks = new Map([...rawIssues].sort((a, b) => a.manual_position - b.manual_position).map((issue, rank) => [issue.id, rank]));
-  const issues = rawIssues.map(({ duplicate_previous_status_id, manual_position, ...issue }) => ({ ...issue, manual_rank: manualRanks.get(issue.id),
+  const subIssueRanks = new Map();
+  for (const siblings of Map.groupBy(rawIssues.filter(issue => visibleIds.has(issue.parent_id)), issue => issue.parent_id).values()) {
+    siblings.sort((a, b) => (a.sub_issue_position ?? -a.issue_row_order) - (b.sub_issue_position ?? -b.issue_row_order));
+    siblings.forEach((issue, rank) => subIssueRanks.set(issue.id, rank));
+  }
+  const issues = rawIssues.map(({ duplicate_previous_status_id, manual_position, sub_issue_position, issue_row_order, ...issue }) => ({ ...issue,
+    manual_rank: manualRanks.get(issue.id), sub_issue_rank: subIssueRanks.get(issue.id),
     is_duplicate: Boolean(issue.duplicate_of_id),
     duplicate_of_id: visibleOriginal(issue, id => visibleIssues.get(id)),
     parent_id: visibleIds.has(issue.parent_id) ? issue.parent_id : null,
@@ -335,8 +343,12 @@ export function snapshot(actor, documents = []) {
     activity,
     commentReactions,
     issueAttachments,
+    issueResources: one("SELECT name FROM sqlite_schema WHERE name = 'issue_resources'") ? byTeams(`
+      SELECT resource.* FROM issue_resources AS resource JOIN issues AS issue ON issue.id = resource.issue_id
+      WHERE issue.team_id IN (:teams) ORDER BY resource.rowid`).filter(resource => visibleIds.has(resource.issue_id)) : [],
     inbox,
     subscriptions,
+    appearance: one('SELECT theme, density, version, single_key_shortcuts FROM appearance_preferences WHERE person_id = ?', actor.id) || null,
     views,
     favorites,
     ...initiativeData,
@@ -361,8 +373,7 @@ export function canSeeViewScope(actor, scope) {
 
 export function canSeeView(actor, config) {
   const projects = projectViewScope(config.scope);
-  const projectLabel = projects ? config.filters.label : config.filters.projectLabel;
-  if (projectLabel) {
+  for (const projectLabel of filterFieldValues(config.filters, projects ? 'label' : 'projectLabel')) {
     const group = projectLabelGroupId(projectLabel);
     const entry = group ? one('SELECT team_id FROM project_label_groups WHERE id = ?', group)
       : one('SELECT team_id FROM project_labels WHERE id = ?', projectLabel);
@@ -402,23 +413,23 @@ function isViewTeamMember(actor, teamId) {
 
 export function canReadSharedViewFilters(actor, config) {
   if (config.scope === 'initiatives') return true;
-  const person = projectViewScope(config.scope) ? config.filters.lead : config.filters.assignee;
-  if (person && ![currentUserFilter, 'none'].includes(person) && actor.role === 'guest' && !visibleTeams(actor).some(team => assignablePeople(team).includes(person))) return false;
+  const values = field => filterFieldValues(config.filters, field).filter(value => value !== 'none');
+  const people = (projectViewScope(config.scope) ? values('lead') : [...values('assignee'), ...values('creator')])
+    .filter(person => person !== currentUserFilter);
+  if (people.length && actor.role === 'guest') {
+    const visible = new Set(visibleTeams(actor).flatMap(team => assignablePeople(team)));
+    if (!people.every(person => visible.has(person))) return false;
+  }
   if (projectViewScope(config.scope)) return true;
-  const { project, milestone, cycle, label, template, status } = config.filters;
-  if (project && !canSeeProject(actor, project)) return false;
-  if (milestone && !canSeeProject(actor, one('SELECT project_id FROM milestones WHERE id = ?', milestone)?.project_id ?? '')) return false;
-  if (cycle && !canSeeViewScope(actor, `cycles/${cycle}`)) return false;
-  if (label) {
-    const row = one('SELECT team_id FROM labels WHERE id = ?', label);
-    if (!row || row.team_id && !canSeeTeam(actor, row.team_id)) return false;
-  }
-  if (template) {
-    const row = one('SELECT team_id FROM issue_templates WHERE id = ?', template);
-    if (!row || row.team_id && !canSeeTeam(actor, row.team_id)) return false;
-  }
-  if (status?.startsWith('id:') && !all('SELECT team_id FROM statuses WHERE id = ?', status.slice(3)).some(row => canSeeTeam(actor, row.team_id))) return false;
-  return true;
+  const inVisibleTeam = row => Boolean(row && (!row.team_id || canSeeTeam(actor, row.team_id)));
+  return values('team').every(id => canSeeTeam(actor, id))
+    && values('project').every(id => canSeeProject(actor, id))
+    && values('milestone').every(id => canSeeProject(actor, one('SELECT project_id FROM milestones WHERE id = ?', id)?.project_id ?? ''))
+    && values('cycle').every(id => canSeeViewScope(actor, `cycles/${id}`))
+    && values('label').every(id => inVisibleTeam(one('SELECT team_id FROM labels WHERE id = ?', id)))
+    && values('template').every(id => inVisibleTeam(one('SELECT team_id FROM issue_templates WHERE id = ?', id)))
+    && values('status').filter(value => value.startsWith('id:')).every(value =>
+      all('SELECT team_id FROM statuses WHERE id = ?', value.slice(3)).some(row => canSeeTeam(actor, row.team_id)));
 }
 
 export function canReadSavedView(actor, view) {
@@ -442,6 +453,32 @@ export function canManageSavedView(actor, view) {
   return view.owner_id === actor.id && (config.attached !== true || canEditProject(actor, config.scope.split('/')[1]));
 }
 
+function visibleIssueViewConfig(actor, config) {
+  if (!config.display || !config.layout) return config;
+  const display = issueDisplaySettings(config.display);
+  if (!display.columnOrder && !display.swimlaneOrder) return { ...config, display };
+  const teams = visibleTeams(actor);
+  const visible = new Set(teams.map(team => team.id));
+  const statuses = new Set(all('SELECT id, team_id FROM statuses').filter(status => visible.has(status.team_id)).map(status => status.id));
+  const milestones = new Set(config.scope.startsWith('projects/')
+    ? all('SELECT id FROM milestones WHERE project_id = ?', config.scope.split('/')[1]).map(milestone => milestone.id) : []);
+  const assignees = new Set(teams.flatMap(team => assignablePeople(team)).filter(id =>
+    actor.role !== 'guest' || id === actor.id || one('SELECT 1 FROM active_workspace_members WHERE person_id = ?', id)));
+  assignees.add('none');
+  const axes = [display.columnOrder, display.swimlaneOrder];
+  const cycles = new Set(axes.some(order => order?.cycle)
+    ? all('SELECT id, team_id FROM cycles').filter(cycle => visible.has(cycle.team_id)).map(cycle => cycle.id) : []);
+  const projects = new Set(axes.some(order => order?.project)
+    ? all('SELECT id FROM projects WHERE deleted_at IS NULL').filter(project => canSeeProject(actor, project.id)).map(project => project.id) : []);
+  const allowed = { team: visible, status: statuses, milestone: milestones.add('none'), assignee: assignees,
+    priority: new Set(['0', '1', '2', '3', '4']), cycle: cycles.add('none'), project: projects.add('none') };
+  for (const axis of ['columnOrder', 'swimlaneOrder']) {
+    if (!display[axis]) continue;
+    for (const [group, keys] of Object.entries(display[axis])) display[axis][group] = keys.filter(key => allowed[group].has(key));
+  }
+  return { ...config, display };
+}
+
 function readableSavedViews(actor) {
   const visible = all(`SELECT view.*, view.rowid AS creation_order, follow.view_id IS NOT NULL AS subscribed FROM views AS view LEFT JOIN saved_view_positions AS ordering
     ON ordering.view_id = view.id AND ordering.person_id = ?
@@ -456,7 +493,7 @@ function readableSavedViews(actor) {
     views.forEach((view, index) => ranks.set(view.id, index));
   }
   return visible.map(({ project_position, creation_order, ...view }) => ({
-    ...view, ...(view.config.attached ? { project_position: ranks.get(view.id) } : {}),
+    ...view, config: visibleIssueViewConfig(actor, view.config), ...(view.config.attached ? { project_position: ranks.get(view.id) } : {}),
     subscribed: Boolean(view.subscribed), can_manage: canManageSavedView(actor, view),
   }));
 }

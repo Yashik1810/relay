@@ -6,16 +6,25 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { all, one, run, now, transaction } from './db.mjs';
 import { reorderIssues } from './issue-ordering.mjs';
-import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, saveWorkspaceIdentity, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
-import { activeProjectInTeam, activeTeam, requireActiveTeam, canAssign, canEditProject, canManageSavedView, canReadSavedView, canReadSharedViewFilters, canSeeProject, canSeeTeam, canSeeView, canSeeViewScope, canShareViewWithTeam, changeWorkspaceMemberAccess, changeWorkspaceMemberRole, eligibleProjectOwner, isTeamDefaultView, moveProjectView, moveSavedView, nextIssueTimestamp, projectLabelTeamIds, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
+import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, saveProfile, saveAppearance, accountSessions, revokeAccountSessions, recordSessionRequest, changePassword, saveWorkspaceIdentity, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
+import { activeProjectInTeam, activeTeam, assignablePeople, requireActiveTeam, canAssign, canEditProject, canManageSavedView, canReadSavedView, canReadSharedViewFilters, canSeeProject, canSeeTeam, canSeeView, canSeeViewScope, canShareViewWithTeam, changeWorkspaceMemberAccess, changeWorkspaceMemberRole, eligibleProjectOwner, isTeamDefaultView, moveProjectView, moveSavedView, nextIssueTimestamp, projectLabelTeamIds, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
 import { defaultProjectStatus, initiativeDirectorySettings, projectColorOptions, projectDependencyFilters, projectDirectorySettings, projectIconOptions, projectViewFilters, projectViewScope } from './public/planning-views.js';
-import { changeProjectSubscription, documentNotifications, markInboxRead, notifyAssignment, notifyMentions, notifySubscribers, notifyThreadParticipants, projectNotifications, releaseInboxNotices, setSubscription, subscribeAutomatically, updateNotification, updateNotifications } from './notifications.mjs';
+import { changeProjectSubscription, documentNotifications, markInboxRead, issueSubscribers, manageIssueSubscription, notifyAssignment, notifyMentions, notifySubscribers, notifyThreadParticipants, projectNotifications, releaseInboxNotices, setSubscription, subscribeAutomatically, updateNotification, updateNotifications } from './notifications.mjs';
 import { notificationPreferences, saveNotificationPreferences } from './notification-preferences.mjs';
 import { clearReviewConnectionRequest, requestReviewConnection, reviewSetup, setReviewNavigation } from './reviews.mjs';
 import { insightsCsv, issueInsights } from './insights.mjs';
 import { changeInsightDashboard, createInsightDashboard, insightDashboards, readInsightDashboard } from './insight-dashboards.mjs';
 import { cycleCapacityReport, cycleForecastHistory, cycleReportCsv, runCycleMaintenance } from './cycle-reports.mjs';
 import { workspaceAudit } from './workspace-audit.mjs';
+import { connectRepository, disconnectRepository, githubSnapshot, syncRepositories } from './github.mjs';
+import { clearResolution, commentQuote, reopenThread, resolveThread } from './comment-threads.mjs';
+import { apiKeyActor, createApiKey, listApiKeys, revokeApiKey } from './api-keys.mjs';
+import { setRecordAddress } from './api-records.mjs';
+import { handlePublicApi } from './public-api.mjs';
+import { deliverWebhooks, listWebhooks, removeWebhook, replaceWebhookSecret, requestActor, saveWebhook, testWebhook } from './webhooks.mjs';
+import { automationSnapshot, removeAutomation, runAutomations, runOverdueAutomations, saveAutomation } from './automations.mjs';
+import { importIssues, issuesCsv } from './issue-transfer.mjs';
+import { releaseSnapshot, removeRelease, saveRelease, setReleaseIssues } from './releases.mjs';
 import { changeTeamRetirement } from './team-retirement.mjs';
 import { changeTeamDeletion, deletedTeams, purgeDeletedTeams } from './team-deletion.mjs';
 import { changeTeamOwner, saveTeamIssueDefault, teamAdministration } from './team-administration.mjs';
@@ -29,28 +38,31 @@ import { defaultIssueStatus, removeWorkflowStatus, reorderWorkflowStatus, saveWo
 import { moveTeamLabels, projectLabelChanges, saveLabel, saveProjectLabelGroup, updateProjectLabels, validateLabels, writeLabel } from './labels.mjs';
 import { configureEstimates, estimateSettings, supportsEstimate } from './estimates.mjs';
 import { issueTemplateInput, saveIssueTemplate, setIssueTemplateDefaults } from './templates.mjs';
+import { issueResourceLimit, issueResourceValues, writeResourceLink } from './resource-links.mjs';
 import { favoriteFolders, organizeFavorites, placeFavorite, saveFavoriteFolder } from './favorite-folders.mjs';
 import { projectMilestoneNames, projectTemplateInput, saveProjectTemplate } from './project-templates.mjs';
 import { projectStatus, projectStatusStartDate, replaceProjectStatus, saveProjectStatus } from './project-statuses.mjs';
 import { canSeeInitiative, changeInitiativeHierarchy, changeInitiativeLifecycle, changeInitiativeResource, changeInitiativeUpdate, changeProjectInitiatives, postInitiativeUpdate, purgeDeletedInitiatives, recentlyDeletedInitiatives, saveInitiative, saveInitiativeSummary, writeInitiativeProjectLinks } from './initiatives.mjs';
-import { changeInitiativeSubscription, initiativeNotifications } from './initiative-notifications.mjs';
+import { changeInitiativeSubscription, initiativeSubscribers, initiativeNotifications } from './initiative-notifications.mjs';
 import { followSavedView, notifySavedViewChange, savedViewNotifications } from './saved-view-notifications.mjs';
 import { applyProjectSchedule, previewProjectSchedule, restoreProjectSchedule, setProjectDependency, setProjectSchedule } from './project-schedule.mjs';
 import { changeHomeResource, homeLayouts, saveHomeLayout } from './home.mjs';
 import { createDraft, draftForSubmission, draftSummaries, readDraft, removeDraft, retireDraft, updateDraft } from './drafts.mjs';
 import { changeDuplicate } from './duplicates.mjs';
 import { attachmentId } from './public/markdown-config.js';
+import { issueDisplaySettings } from './public/issue-display.js';
+import { validFilterRules } from './public/issue-filters.js';
 import { downloadAttachment, projectFileSnapshot, removeCommentAttachments, removeProjectFile, saveCommentAttachments, saveDescriptionAttachments, uploadAttachment } from './attachments.mjs';
 import { issueRetention, purgeDeletedIssues, recentlyDeletedIssues } from './issue-retention.mjs';
 import { currentRecurrence, generateIssueOccurrences, pauseSourceRecurrence, previewRecurrence, recurrenceSnapshot, removeRecurrence, saveRecurrence } from './recurrences.mjs';
-import { applyIssueRules, issueRules, previewIssueRules, saveIssueRules } from './issue-rules.mjs';
+import { applyHierarchyCompletion, applyIssueRules, issueRules, previewIssueRules, saveIssueRules } from './issue-rules.mjs';
 import { changeProjectLifecycle, purgeDeletedProjects, recentlyDeletedProjects } from './project-lifecycle.mjs';
 import { changeTeamParent } from './team-hierarchy.mjs';
 import { applyProjectUpdateReminders, previewProjectCadence, projectReminderNotifications, readProjectCadence, saveProjectCadence } from './project-update-reminders.mjs';
 import { allowPublicIntake, intakeFormDirectory, intakeIssueSources, manageIntakeForms, readIntakeAnswers, readIntakeForm, saveIntakeForm, submitIntakeForm } from './intake.mjs';
 import { listCustomerRequests, manageFollowupLink, markCustomerConversationRead, postCustomerMessage, readCustomerRequest, readPublicFollowup, saveCustomerAccount, setCustomerRequestLinks } from './customer-requests.mjs';
 import { applyRequestResponseAlerts, requestResponseAlerts, saveTeamResponseRule, teamResponseRule } from './request-sla.mjs';
-import { canReadDocument, changeDocumentComment, changeDocumentLifecycle, changeDocumentReaction, changeProjectDocumentLink, createDocument, documentAccess, documentHistory,
+import { canReadDocument, changeDocumentComment, changeDocumentLifecycle, changeDocumentReaction, changeDocumentResolution, changeProjectDocumentLink, createDocument, documentAccess, documentHistory,
   documentSnapshot, documentSubtree, favoriteDocument, moveDocument, newDocumentMentionable, purgeDeletedDocuments, readDocument, restoreDocumentVersion,
   saveDocument, searchDocuments, visibleProjectDocumentLinks, visitDocument } from './documents.mjs';
 
@@ -61,8 +73,18 @@ const assets = {
   '/notification-events.js': ['notification-events.js', 'text/javascript; charset=utf-8'],
   '/estimation.js': ['estimation.js', 'text/javascript; charset=utf-8'],
   '/icons.js': ['icons.js', 'text/javascript; charset=utf-8'],
+  '/issue-transfer.js': ['issue-transfer.js', 'text/javascript; charset=utf-8'],
+  '/automations.js': ['automations.js', 'text/javascript; charset=utf-8'],
+  '/text-comments.js': ['text-comments.js', 'text/javascript; charset=utf-8'],
+  '/developer.js': ['developer.js', 'text/javascript; charset=utf-8'],
+  '/github.js': ['github.js', 'text/javascript; charset=utf-8'],
+  '/releases.js': ['releases.js', 'text/javascript; charset=utf-8'],
   '/initiatives.js': ['initiatives.js', 'text/javascript; charset=utf-8'],
   '/planning-views.js': ['planning-views.js', 'text/javascript; charset=utf-8'],
+  '/issue-display.js': ['issue-display.js', 'text/javascript; charset=utf-8'],
+  '/issue-filters.js': ['issue-filters.js', 'text/javascript; charset=utf-8'],
+  '/filter-editor.js': ['filter-editor.js', 'text/javascript; charset=utf-8'],
+  '/issue-touch-drag.js': ['issue-touch-drag.js', 'text/javascript; charset=utf-8'],
   '/markdown.js': ['markdown.js', 'text/javascript; charset=utf-8'],
   '/markdown-config.js': ['markdown-config.js', 'text/javascript; charset=utf-8'],
   '/editor.js': ['editor.js', 'text/javascript; charset=utf-8'],
@@ -227,6 +249,7 @@ function createIssue(actor, input) {
     const saved = Object.hasOwn(input, 'draft_id') ? draftForSubmission(actor, input.draft_id, input.draft_version) : null;
     if (saved?.submitted_issue_id) return findIssue(actor, saved.submitted_issue_id);
     const issue = insertIssue(actor, issueTemplateInput(actor, input));
+    completeIssueHierarchy(actor, [{ after: issue }]);
     if (input.recurrence != null) saveRecurrence(actor, issue, { rule: input.recurrence });
     if (saved) retireDraft(actor, saved.id, issue.id);
     return issue;
@@ -234,6 +257,7 @@ function createIssue(actor, input) {
 }
 
 function insertIssue(actor, draft, { submitter = actor, external = false, formId = null } = {}) {
+  const resources = issueResourceValues(draft.resources === undefined ? [] : draft.resources);
   const { team, intake, fields } = issueValues(actor, draft);
   const labels = validateLabels(draft.label_ids ?? [], team.id);
   const [title, , , priority, assignee_id] = fields;
@@ -246,9 +270,12 @@ function insertIssue(actor, draft, { submitter = actor, external = false, formId
   const { sequence } = one('UPDATE teams SET sequence = sequence + 1 WHERE id = ? RETURNING sequence', team.id);
   const id = randomUUID();
   const timestamp = now();
-  run(`INSERT INTO issues(id, identifier, team_id, ${issueFields.join(', ')}, creator_id, created_at, updated_at, template_id)
-    VALUES (${Array(7 + issueFields.length).fill('?').join(', ')})`, id, `${team.code}-${sequence}`, team.id, ...fields, submitter.id, timestamp, timestamp, draft.template_id ?? null);
+  const parent = fields[issueFields.indexOf('parent_id')];
+  run(`INSERT INTO issues(id, identifier, team_id, ${issueFields.join(', ')}, creator_id, created_at, updated_at, template_id, sub_issue_position)
+    VALUES (${Array(8 + issueFields.length).fill('?').join(', ')})`, id, `${team.code}-${sequence}`, team.id, ...fields, submitter.id, timestamp, timestamp,
+    draft.template_id ?? null, nextSubIssuePosition(parent));
   writeLabels(id, labels);
+  for (const link of resources) writeResourceLink('issue', id, link);
   recordActivity(id, submitter.id, 'created this issue');
   if (routing) recordActivity(id, 'issue-rules', 'applied a triage routing rule');
   if (routing?.assignee_id && routing.handoff_pending) trackCoverageAssignment(id, team.id, routing.rule_id);
@@ -260,7 +287,59 @@ function insertIssue(actor, draft, { submitter = actor, external = false, formId
   }
   notifyAssignment(routing?.assignee_id ? { id: 'issue-rules' } : submitter, issue);
   if (!external) notifyMentions(submitter, issue, issue.description);
-  return issue;
+  return runAutomations('created', issue, applyAutomation) ? findIssue(actor, id) : issue;
+}
+
+function changeIssueResource(actor, issueId, input, id, remove) {
+  return transaction(() => {
+    const issue = activeIssue(actor, issueId);
+    const linkId = writeResourceLink('issue', issue.id, input, id, remove);
+    run('UPDATE issues SET updated_at = ? WHERE id = ?', nextIssueTimestamp(issue), issue.id);
+    recordActivity(issue.id, actor.id, remove ? 'removed an external link' : id ? 'edited an external link' : 'added an external link');
+    return { id: linkId, teamId: issue.team_id };
+  });
+}
+
+function issueMergePlan(actor, sourceId, targetId) {
+  assert(actor.role !== 'guest', 'Only workspace members can merge issues.', 403);
+  assert(typeof targetId === 'string', 'Choose a destination issue.');
+  const source = activeIssue(actor, sourceId);
+  const target = activeIssue(actor, targetId);
+  assert(source.id !== target.id && source.team_id === target.team_id && !source.duplicate_of_id && !target.duplicate_of_id,
+    'Choose another active issue in the same team. Both issues must be originals.', 409);
+  assert([source, target].every(issue => one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category !== 'triage'), 'Review both issues in Triage before merging.', 409);
+  const files = all(`WITH visible_files AS (
+    SELECT issue_id, attachment_id FROM description_attachments
+    UNION SELECT activity.issue_id, link.attachment_id FROM comment_attachments AS link
+      JOIN activity ON activity.id = link.activity_id WHERE link.revision = 0 AND activity.deleted_at IS NULL
+  ) SELECT file.id, file.name FROM visible_files AS source JOIN attachments AS file ON file.id = source.attachment_id
+    WHERE source.issue_id = ? AND NOT EXISTS (SELECT 1 FROM visible_files WHERE issue_id = ? AND attachment_id = file.id)
+    ORDER BY file.id`, source.id, target.id);
+  const targetLinks = all('SELECT url FROM issue_resources WHERE issue_id = ?', target.id);
+  const urls = new Set(targetLinks.map(link => link.url));
+  const links = all('SELECT name, url FROM issue_resources WHERE issue_id = ? ORDER BY rowid', source.id).filter(link => !urls.has(link.url));
+  assert(!links.length || targetLinks.length + links.length <= issueResourceLimit, 'Remove unused links from the destination before merging.', 409);
+  const review = { source_version: source.updated_at, target_version: target.updated_at,
+    files: files.map(({ id, name }) => ({ id, name })), links: links.map(({ name, url }) => ({ name, url })) };
+  return { source, target, review };
+}
+
+function mergeIssues(actor, sourceId, input) {
+  return transaction(() => {
+    const { source, target, review } = issueMergePlan(actor, sourceId, input.target_id);
+    assert(isDeepStrictEqual(input.review, review), 'The issues changed. Review the merge again.', 409);
+    for (const link of review.links) writeResourceLink('issue', target.id, link);
+    for (let offset = 0; offset < review.files.length; offset += 50) {
+      const links = review.files.slice(offset, offset + 50).map((file, index) => `[Attachment ${offset + index + 1}](/api/attachments/${file.id})`);
+      const body = `Attachments from ${source.identifier}\n\n${links.join('\n')}`;
+      const activityId = recordActivity(target.id, actor.id, body, 'comment');
+      saveCommentAttachments(actor, activityId, body);
+    }
+    changeDuplicate(actor, source, { duplicate_of_id: target.id });
+    recordActivity(target.id, actor.id, `merged ${source.identifier} into this issue`);
+    run('UPDATE issues SET updated_at = ? WHERE id = ?', nextIssueTimestamp(target), target.id);
+    return target;
+  });
 }
 
 function submitForm(actor, key, input, publicLink) {
@@ -281,7 +360,11 @@ function editIssue(actor, id, input) {
     const issue = activeIssue(actor, id);
     assert(!Object.hasOwn(input, 'if_updated_at') || input.if_updated_at === issue.updated_at,
       'This issue changed while you were editing. Copy your changes, then reopen the issue to review the latest version.', 409);
-    if (!Object.hasOwn(input, 'manual_order')) return applyIssueEdit(actor, issue, input);
+    if (!Object.hasOwn(input, 'manual_order')) {
+      const updated = applyIssueEdit(actor, issue, input);
+      completeIssueHierarchy(actor, [{ before: issue, after: updated }]);
+      return findIssue(actor, issue.id);
+    }
     const order = input.manual_order;
     assert(order && typeof order.anchor_id === 'string' && ['before', 'after'].includes(order.direction)
       && Object.hasOwn(input, 'if_updated_at'), 'Choose an adjacent issue and current card versions.');
@@ -289,8 +372,9 @@ function editIssue(actor, id, input) {
     assert(anchor.id !== issue.id, 'Choose a different issue as an anchor.');
     assert(order.version === issue.manual_version && order.anchor_version === anchor.manual_version && order.anchor_updated_at === anchor.updated_at,
       'The issue order changed. Review the lane before trying again.', 409);
-    applyIssueEdit(actor, issue, input);
+    const updated = applyIssueEdit(actor, issue, input);
     reorderIssues([issue], anchor, order.direction);
+    completeIssueHierarchy(actor, [{ before: issue, after: updated }]);
     return findIssue(actor, issue.id);
   });
 }
@@ -316,7 +400,54 @@ function reorderSelectedIssues(actor, input) {
   });
 }
 
-function applyIssueEdit(actor, issue, input) {
+function nextSubIssuePosition(parentId) {
+  return parentId ? one('SELECT COALESCE(MAX(COALESCE(sub_issue_position, -rowid)) + 1, 0) AS position FROM issues WHERE parent_id = ?', parentId).position : null;
+}
+
+function reorderSubIssues(actor, parentId, { child_id: childId, direction, expected }) {
+  assert(typeof childId === 'string' && ['earlier', 'later'].includes(direction)
+    && Array.isArray(expected) && expected.every(id => typeof id === 'string'), 'Choose a sub-issue and its current order.');
+  return transaction(() => {
+    const parent = activeIssue(actor, parentId);
+    const siblings = all(`SELECT id, team_id, COALESCE(sub_issue_position, -rowid) AS position FROM issues
+      WHERE parent_id = ? AND archived_at IS NULL AND deleted_at IS NULL ORDER BY position, id`, parent.id)
+      .filter(child => canSeeTeam(actor, child.team_id) && activeTeam(child.team_id));
+    assert(isDeepStrictEqual(siblings.map(child => child.id), expected), 'The sub-issues changed. Review their order before trying again.', 409);
+    const index = siblings.findIndex(child => child.id === childId);
+    assert(index >= 0, 'Sub-issue not found.', 404);
+    const child = siblings[index];
+    const neighbor = siblings[index + (direction === 'earlier' ? -1 : 1)];
+    if (!neighbor) return [];
+    run('UPDATE issues SET sub_issue_position = ? WHERE id = ?', neighbor.position, child.id);
+    run('UPDATE issues SET sub_issue_position = ? WHERE id = ?', child.position, neighbor.id);
+    return [...new Set([parent.team_id, child.team_id, neighbor.team_id])];
+  });
+}
+
+function completeIssueHierarchy(actor, transitions) {
+  applyHierarchyCompletion(transitions, (issue, statusId) => applyIssueEdit(actor, issue, { status_id: statusId }, true));
+  for (const { before, after } of transitions) {
+    if (before && before.status_id !== after.status_id) runAutomations('status', one('SELECT * FROM issues WHERE id = ?', after.id), applyAutomation);
+  }
+}
+
+// Writes with the workspace owner's access and is recorded as an automated change. It never starts another automation.
+function applyAutomation(issueId, changes) {
+  const issue = one('SELECT * FROM issues WHERE id = ?', issueId);
+  const owner = one("SELECT person_id AS id, role FROM active_workspace_members WHERE role = 'owner'");
+  const after = applyIssueEdit(owner, issue, changes, true, { id: 'issue-rules' });
+  applyHierarchyCompletion([{ before: issue, after }], (related, statusId) => applyIssueEdit(owner, related, { status_id: statusId }, true));
+}
+
+// A pull request is an outside change, so status automations and sub-issue rules follow it.
+function applyPullRequestStatus(issueId, statusId, reason) {
+  const issue = one('SELECT * FROM issues WHERE id = ?', issueId);
+  const owner = one("SELECT person_id AS id, role FROM active_workspace_members WHERE role = 'owner'");
+  const after = applyIssueEdit(owner, issue, { status_id: statusId }, true, { id: 'issue-rules', reason });
+  completeIssueHierarchy(owner, [{ before: issue, after }]);
+}
+
+function applyIssueEdit(actor, issue, input, automated = false, source = actor) {
   assert(!Object.hasOwn(input, 'team_id') || input.team_id === issue.team_id, 'Issue team changes are not supported.');
   const { fields } = issueValues(actor, input, issue);
   const changed = issueFields.filter((field, index) => issue[field] !== fields[index]);
@@ -324,7 +455,9 @@ function applyIssueEdit(actor, issue, input) {
   const labels = Object.hasOwn(input, 'label_ids') ? validateLabels(input.label_ids, issue.team_id, previousLabels) : null;
   const labelsChanged = labels && JSON.stringify(previousLabels) !== JSON.stringify(labels);
   if (!changed.length && !labelsChanged) return issue;
+  const subIssuePosition = changed.includes('parent_id') ? nextSubIssuePosition(fields[issueFields.indexOf('parent_id')]) : undefined;
   run(`UPDATE issues SET ${issueFields.map(field => `${field} = ?`).join(', ')}, triage_snoozed_until = NULL, updated_at = ? WHERE id = ?`, ...fields, nextIssueTimestamp(issue), issue.id);
+  if (subIssuePosition !== undefined) run('UPDATE issues SET sub_issue_position = ? WHERE id = ?', subIssuePosition, issue.id);
   if (labelsChanged) writeLabels(issue.id, labels);
   const updated = findIssue(actor, issue.id);
   if (changed.includes('description')) {
@@ -335,15 +468,15 @@ function applyIssueEdit(actor, issue, input) {
   if (reassigned) subscribeAutomatically(issue.id, updated.assignee_id);
   if (changed.includes('status_id')) {
     const next = one('SELECT name, category FROM statuses WHERE id = ?', updated.status_id);
-    recordActivity(issue.id, actor.id, `moved this issue to ${next.name}`);
+    recordActivity(issue.id, automated ? 'issue-rules' : actor.id, `${automated ? 'automatically moved' : 'moved'} this issue to ${next.name}${source.reason ? ` ${source.reason}` : ''}`);
     if (['completed', 'canceled'].includes(next.category) && next.category !== one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category) {
-      notifySubscribers(actor, updated, next.category);
+      notifySubscribers(source, updated, next.category);
     }
   }
   const properties = changed.filter(field => field !== 'status_id').map(field => fieldNames[issueFields.indexOf(field)]);
   if (labelsChanged) properties.push('labels');
-  if (properties.length) recordActivity(issue.id, actor.id, `updated ${new Intl.ListFormat('en').format(properties)}`);
-  if (reassigned) notifyAssignment(actor, updated);
+  if (properties.length) recordActivity(issue.id, source.id, `updated ${new Intl.ListFormat('en').format(properties)}`);
+  if (reassigned) notifyAssignment(source, updated);
   if (changed.includes('description')) notifyMentions(actor, updated, updated.description, issue.description);
   return updated;
 }
@@ -463,49 +596,110 @@ function setIssueDeleted(actor, id, input) {
   assert(typeof input.deleted === 'boolean' && typeof input.if_updated_at === 'string', 'Choose an issue and its current version.');
   assert(actor.role !== 'guest', 'Only workspace members can delete or recover issues.', 403);
   return transaction(() => {
-    const issue = findAccessibleIssue(actor, id, !input.deleted);
     const time = Date.now();
-    assert(issue && (issue.deleted_at == null || issue.deleted_at + issueRetention > time), 'Issue not found.', 404);
-    requireActiveTeam(issue.team_id);
-    assert(issue.updated_at === input.if_updated_at && (issue.deleted_at != null) !== input.deleted,
-      'This issue changed. Refresh it before trying again.', 409);
-    const reopen = !input.deleted && !issue.archived_at && hasRolledOver(issue.cycle_id)
-      && activeCycleStatus(one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category);
-    const updatedAt = nextIssueTimestamp(issue);
-    run('UPDATE issues SET deleted_at = ?, cycle_id = ?, updated_at = ? WHERE id = ?',
-      input.deleted ? time : null, reopen ? null : issue.cycle_id, updatedAt, issue.id);
-    if (!input.deleted && !issue.archived_at) clearInactiveAssignee(actor, issue);
-    if (input.deleted) pauseSourceRecurrence(issue.id, 'The source issue was deleted.');
-    recordActivity(issue.id, actor.id, input.deleted ? 'deleted this issue' : 'recovered this issue');
-    return { id: issue.id, identifier: issue.identifier, team_id: issue.team_id, archived_at: issue.archived_at, updated_at: updatedAt };
+    const issue = issueDeletionCandidate(actor, id, input.if_updated_at, input.deleted, time);
+    return applyIssueDeletion(actor, issue, input.deleted, time);
   });
+}
+
+function issueDeletionCandidate(actor, id, version, deleted, time) {
+  const issue = findAccessibleIssue(actor, id, !deleted);
+  assert(issue && (issue.deleted_at == null || issue.deleted_at + issueRetention > time), 'Issue not found.', 404);
+  requireActiveTeam(issue.team_id);
+  assert(issue.updated_at === version && (issue.deleted_at != null) !== deleted,
+    'An issue changed. Refresh the selection before trying again.', 409);
+  return issue;
+}
+
+function applyIssueDeletion(actor, issue, deleted, time) {
+  const reopen = !deleted && !issue.archived_at && hasRolledOver(issue.cycle_id)
+    && activeCycleStatus(one('SELECT category FROM statuses WHERE id = ?', issue.status_id).category);
+  const updatedAt = nextIssueTimestamp(issue, time);
+  run('UPDATE issues SET deleted_at = ?, cycle_id = ?, updated_at = ? WHERE id = ?',
+    deleted ? time : null, reopen ? null : issue.cycle_id, updatedAt, issue.id);
+  if (!deleted && !issue.archived_at) clearInactiveAssignee(actor, issue);
+  if (deleted) pauseSourceRecurrence(issue.id, 'The source issue was deleted.');
+  recordActivity(issue.id, actor.id, deleted ? 'deleted this issue' : 'recovered this issue');
+  return { id: issue.id, identifier: issue.identifier, team_id: issue.team_id, archived_at: issue.archived_at, updated_at: updatedAt };
+}
+
+function setSelectedIssuesDeleted(actor, { issues, deleted }) {
+  assert(actor.role !== 'guest', 'Only workspace members can delete or recover issues.', 403);
+  assert(typeof deleted === 'boolean' && Array.isArray(issues) && issues.length && issues.length <= 500
+    && issues.every(issue => typeof issue?.id === 'string' && typeof issue.updated_at === 'string'), 'Select up to 500 issues with their current versions.');
+  return transaction(() => {
+    const time = Date.now();
+    const selected = issues.map(({ id, updated_at }) => issueDeletionCandidate(actor, id, updated_at, deleted, time));
+    assert(new Set(selected.map(issue => issue.id)).size === selected.length, 'Select each issue once.');
+    return selected.map(issue => applyIssueDeletion(actor, issue, deleted, time));
+  });
+}
+
+function bulkIssueFields(actor, issues, value) {
+  const fields = ['project_id', 'milestone_id', 'estimate', 'due_date', 'add_labels', 'remove_labels'];
+  assert(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length
+    && Object.keys(value).every(key => fields.includes(key)), 'Choose issue properties to update.');
+  const { add_labels: add = [], remove_labels: remove = [], ...properties } = value;
+  for (const key of ['project_id', 'milestone_id', 'due_date']) {
+    assert(!Object.hasOwn(properties, key) || properties[key] === null || typeof properties[key] === 'string' && properties[key], 'Choose valid issue properties.');
+  }
+  assert(!Object.hasOwn(properties, 'estimate') || properties.estimate === null || Number.isInteger(properties.estimate), 'Choose a valid estimate.');
+  assert([add, remove].every(labels => Array.isArray(labels) && labels.length <= 100 && labels.every(id => typeof id === 'string'))
+    && add.every(id => !remove.includes(id)), 'Choose distinct labels to add and remove.');
+  const teams = [...new Set(issues.map(issue => issue.team_id))];
+  if (Object.hasOwn(properties, 'project_id')) {
+    assert(properties.project_id === null || teams.every(team => activeProjectInTeam(properties.project_id, team)), 'Choose an active project that includes all selected teams.');
+  }
+  if (!properties.project_id && (Object.hasOwn(properties, 'project_id') || Object.hasOwn(properties, 'milestone_id'))) {
+    assert(issues.every(issue => !issue.project_id || canSeeProject(actor, issue.project_id)), 'A selected issue has a project you can’t edit.');
+  }
+  if (properties.estimate !== null && Object.hasOwn(properties, 'estimate')) {
+    assert(teams.every(team => supportsEstimate(estimateSettings(team), properties.estimate)), 'Choose an estimate available to all selected teams.');
+  }
+  for (const team of teams) validateLabels(add, team);
+  if (remove.length) for (const id of remove) {
+    const label = one('SELECT team_id FROM labels WHERE id = ?', id);
+    assert(label && (!label.team_id || teams.includes(label.team_id)), 'Choose labels available to the selection.');
+  }
+  return issue => {
+    if (!add.length && !remove.length) return properties;
+    const current = all('SELECT label_id FROM issue_labels WHERE issue_id = ?', issue.id).map(row => row.label_id);
+    return { ...properties, label_ids: [...current.filter(id => !remove.includes(id)), ...add] };
+  };
 }
 
 function updateIssues(actor, { ids, property, value, versions }) {
   assert(Array.isArray(ids) && ids.length > 0 && ids.length <= 500 && ids.every(id => typeof id === 'string'), 'Select up to 500 issues.');
-  assert(['status', 'priority', 'assignee_id', 'archived', 'cycle_id'].includes(property), 'Choose a supported issue property.');
+  assert(['status', 'priority', 'assignee_id', 'archived', 'cycle_id', 'properties'].includes(property), 'Choose a supported issue property.');
   return transaction(() => {
     const resolved = ids.map(id => (property === 'archived' ? findIssue : activeIssue)(actor, id));
     const selected = [...new Map(resolved.map(issue => [issue.id, issue])).values()];
     const issues = property === 'cycle_id' ? selected.filter(issue => issue.cycle_id !== value) : selected;
-    if (property === 'cycle_id') {
-      assert(value === null || typeof value === 'string' && value.length > 0, 'Choose a cycle or clear the cycle assignment.');
+    if (property === 'cycle_id') assert(value === null || typeof value === 'string' && value.length > 0, 'Choose a cycle or clear the cycle assignment.');
+    if (property === 'cycle_id' || property === 'properties') {
       assert(versions && typeof versions === 'object' && !Array.isArray(versions)
         && selected.every(issue => Object.hasOwn(versions, issue.id) && typeof versions[issue.id] === 'string'), 'Select current issue versions.');
-      assert(issues.every(issue => versions[issue.id] === issue.updated_at), 'A selected issue changed. Refresh the selection before updating cycles.', 409);
+      assert(issues.every(issue => versions[issue.id] === issue.updated_at), 'A selected issue changed. Refresh the selection before updating.', 409);
+    }
+    if (property === 'properties') {
+      const changes = bulkIssueFields(actor, issues, value);
+      const updated = issues.filter(issue => applyIssueEdit(actor, issue, changes(issue)).updated_at !== issue.updated_at);
+      return { count: updated.length, teamIds: [...new Set(updated.map(issue => issue.team_id))] };
     }
     if (property === 'archived') assert(typeof value === 'boolean', 'Choose to archive or restore the selection.');
+    const transitions = [];
     for (const issue of issues) {
       if (property === 'archived') {
         setArchived(actor, issue, value);
       } else if (property === 'status') {
         const status = typeof value === 'string' && one('SELECT id FROM statuses WHERE team_id = ? AND name = ?', issue.team_id, value);
         assert(status, `${issue.identifier} does not have that status.`);
-        applyIssueEdit(actor, issue, { status_id: status.id });
+        transitions.push({ before: issue, after: applyIssueEdit(actor, issue, { status_id: status.id }) });
       } else {
         applyIssueEdit(actor, issue, { [property]: value });
       }
     }
+    if (transitions.length) completeIssueHierarchy(actor, transitions);
     return { count: issues.length, teamIds: [...new Set(issues.map(issue => issue.team_id))] };
   });
 }
@@ -515,8 +709,13 @@ function comment(actor, id, input) {
   return transaction(() => {
     const issue = activeIssue(actor, id);
     const root = Object.hasOwn(input, 'reply_to_id') ? commentThread(issue, input.reply_to_id) : null;
+    const { quote, before } = commentQuote(input, root);
     const activityId = recordActivity(issue.id, actor.id, body, 'comment');
-    if (root) run('UPDATE activity SET reply_to_id = ? WHERE id = ?', root.id, activityId);
+    if (quote) run('UPDATE activity SET quote = ?, quote_before = ? WHERE id = ?', quote, before, activityId);
+    if (root) {
+      run('UPDATE activity SET reply_to_id = ? WHERE id = ?', root.id, activityId);
+      reopenThread('activity', root);
+    }
     saveCommentAttachments(actor, activityId, body);
     linkIssueReferences(actor, issue.id, body);
     run('UPDATE issues SET triage_snoozed_until = NULL, updated_at = ? WHERE id = ?', nextIssueTimestamp(issue), issue.id);
@@ -541,6 +740,17 @@ function commentThread(issue, id) {
   assert(!root.reply_to_id, 'Reply in the parent thread.');
   assert(!root.deleted_at || one('SELECT id FROM activity WHERE reply_to_id = ? AND deleted_at IS NULL LIMIT 1', root.id), 'Comment thread not found.', 404);
   return root;
+}
+
+function setThreadResolved(actor, issueId, commentId, input) {
+  return transaction(() => {
+    const issue = activeIssue(actor, issueId);
+    const entry = issueComment(issue, commentId, true);
+    const root = commentThread(issue, entry.reply_to_id ?? entry.id);
+    assert(!entry.reply_to_id || !entry.deleted_at, 'Comment not found.', 404);
+    resolveThread('activity', actor, root, entry.reply_to_id && entry, input.resolved, now());
+    return issue.team_id;
+  });
 }
 
 function setCommentReaction(actor, issueId, commentId, input) {
@@ -569,6 +779,8 @@ function changeComment(actor, issueId, commentId, input, method) {
       run('DELETE FROM comment_versions WHERE activity_id = ?', entry.id);
       run('DELETE FROM comment_reactions WHERE activity_id = ?', entry.id);
       run('DELETE FROM inbox_notifications WHERE activity_id = ?', entry.id);
+      run('UPDATE activity SET quote = NULL, quote_before = NULL WHERE id = ?', entry.id);
+      clearResolution('activity', entry.id);
     }
     else {
       saveCommentAttachments(actor, entry.id, body, entry.revision);
@@ -841,22 +1053,28 @@ function saveCycle(actor, input, id) {
   });
 }
 
-function issueViewConfig(actor, { scope, layout, tab, filters, attached }) {
+function issueViewConfig(actor, { scope, layout, tab, filters, display, attached }) {
   const tabs = ['all', 'active', 'backlog', 'assigned', 'created', 'subscribed'];
   if (scope === 'mine') tabs.push('activity');
   assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && tabs.includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = ['query', 'status', 'priority', 'assignee', 'label', 'project', 'projectLabel', 'projectTeam', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'sort', 'group', 'swimlane'];
-  assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
-  const groups = ['status', 'assignee', 'priority', 'team', 'none'];
+  const allowed = ['query', 'querySyntax', 'status', 'priority', 'assignee', 'label', 'project', 'projectLabel', 'projectTeam', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'sort', 'sortDirection', 'group', 'swimlane'];
+  const { rules, ...fields } = filters;
+  assert(Object.entries(fields).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
+  assert(rules === undefined || validFilterRules(rules), 'Choose valid filter conditions.');
+  const groups = ['status', 'assignee', 'priority', 'team', 'project', 'cycle', 'none'];
   if (scope.startsWith('projects/')) groups.push('milestone');
   assert(!filters.group || groups.includes(filters.group), 'Choose a valid grouping.');
   assert(!filters.swimlane || groups.filter(group => group !== 'none').includes(filters.swimlane), 'Choose a valid swimlane grouping.');
+  assert(!filters.sortDirection || filters.sortDirection === 'reverse', 'Choose a valid sort direction.');
+  assert(!filters.querySyntax || filters.querySyntax === 'operators', 'Choose a valid query mode.');
   assert(!filters.dependency || ['blocked', 'blocking'].includes(filters.dependency), 'Choose a valid dependency filter.');
   assert(!filters.estimate || /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/.test(filters.estimate), 'Choose a valid estimate filter.');
   assert(attached === undefined || attached === false || attached === true && scope.startsWith('projects/'), 'Attach the view to a project.');
   assert(!filters.projectTeam || scope.startsWith('projects/'), 'Choose a team for a project issue view.');
-  const config = { scope, layout, tab, filters, ...(attached === true ? { attached } : {}) };
+  const settings = issueDisplaySettings(display);
+  assert(display === undefined || isDeepStrictEqual(display, settings), 'Invalid issue display settings.');
+  const config = { scope, layout, tab, filters, ...(display === undefined ? {} : { display: settings }), ...(attached === true ? { attached } : {}) };
   assert(canSeeView(actor, config), 'Saved view is unavailable.', 404);
   return config;
 }
@@ -1025,15 +1243,30 @@ if (process.env.RELAY_MCP_RESOURCE_URL) {
       FROM accounts AS account JOIN active_workspace_members AS member ON member.person_id = account.person_id
       WHERE account.email = ?`, email),
     mutations: {
-      create: (actor, input) => publishIssue(createIssue(actor, input)),
-      update: (actor, id, input) => publishIssue(editIssue(actor, id, input)),
-      archive: (actor, id, input) => publishIssue(archiveIssue(actor, id, input)),
-      comment: (actor, id, input) => publishIssue(comment(actor, id, input).issue),
+      create: (actor, input) => requestActor.run(actor, () => publishIssue(createIssue(actor, input))),
+      update: (actor, id, input) => requestActor.run(actor, () => publishIssue(editIssue(actor, id, input))),
+      archive: (actor, id, input) => requestActor.run(actor, () => publishIssue(archiveIssue(actor, id, input))),
+      comment: (actor, id, input) => requestActor.run(actor, () => publishIssue(comment(actor, id, input).issue)),
     },
   });
 }
 
-const server = createServer(async (req, res) => {
+const publicIssues = {
+  find: findIssue, create: createIssue, update: editIssue, archive: archiveIssue, remove: setIssueDeleted, comment,
+};
+
+async function answerPublicApi(req, res, url) {
+  const key = apiKeyActor(req);
+  requestActor.getStore().id = key.actor.id;
+  const input = ['POST', 'PATCH'].includes(req.method) ? await jsonBody(req) : {};
+  const { status = 200, body, teams = [] } = handlePublicApi(key, req.method, url.pathname, url.searchParams, input, publicIssues);
+  if (teams.length && req.method !== 'GET') publish({ teams });
+  json(res, status, body);
+}
+
+const server = createServer((req, res) => requestActor.run({ id: null }, () => answer(req, res)));
+
+async function answer(req, res) {
   res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -1043,6 +1276,7 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     if (handleOAuthMcp && await handleOAuthMcp(req, res, path)) return;
+    if (path.startsWith('/api/v1/')) return await answerPublicApi(req, res, url);
     const method = req.method;
     if (path === '/rich-editor.js' && ['GET', 'HEAD'].includes(method)) {
       const bundle = await loadRichEditorBundle();
@@ -1083,7 +1317,7 @@ const server = createServer(async (req, res) => {
         return sendCustomerMessage(res, null, { token }, await jsonBody(req));
       }
     }
-    const input = ['POST', 'PATCH', 'DELETE'].includes(method) ? await jsonBody(req, /^\/api\/documents(?:\/[0-9a-f-]{36})?$/.test(path) ? 256 * 1024 : undefined) : null;
+    const input = ['POST', 'PATCH', 'DELETE'].includes(method) ? await jsonBody(req, path === '/api/issues/import' ? 4 * 1024 * 1024 : /^\/api\/documents(?:\/[0-9a-f-]{36})?$/.test(path) ? 256 * 1024 : undefined) : null;
     if (method === 'POST' && ['/api/setup', '/api/sign-in', '/api/invitations/accept'].includes(path)) {
       allowAuthentication(req.socket.remoteAddress);
       const authorize = path === '/api/setup' ? setupOwner : path === '/api/sign-in' ? signIn : acceptInvitation;
@@ -1103,6 +1337,8 @@ const server = createServer(async (req, res) => {
     }
     const actor = sessionActor(req);
     assert(actor, 'Sign in to access this workspace.', 401);
+    requestActor.getStore().id = actor.id;
+    recordSessionRequest(req);
     const fileId = attachmentId(path);
     if (fileId && ['GET', 'HEAD'].includes(method)) {
       return downloadAttachment(actor, fileId, req, res, url.searchParams.has('download'));
@@ -1121,6 +1357,9 @@ const server = createServer(async (req, res) => {
         intakeSources: intakeIssueSources(actor, state.issues),
         homeLayouts: homeLayouts(state.teams),
         reviewSetup: reviewSetup(actor),
+        releases: releaseSnapshot(state.teams, state.issues),
+        ...automationSnapshot(actor, state.teams),
+        ...githubSnapshot(actor, state.issues),
         insightDashboards: insightDashboards(actor, state.teams),
         cycleForecastHistory: actor.role === 'guest' ? [] : cycleForecastHistory(state.cycles),
         documents, deletedDocuments, projectDocumentLinks: visibleProjectDocumentLinks(state.projects, documents), projectFiles: projectFileSnapshot(state.projects),
@@ -1173,6 +1412,60 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="relay-insights.csv"', 'Cache-Control': 'no-store' });
       return res.end(insightsCsv(report));
     }
+    if (path === '/api/issues/export' && method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="relay-issues.csv"', 'Cache-Control': 'no-store' });
+      return res.end(issuesCsv(snapshot(actor)));
+    }
+    if (path === '/api/issues/import' && method === 'POST') {
+      const result = importIssues(actor, input, {
+        people: team => assignablePeople(one('SELECT * FROM teams WHERE id = ?', team)).map(id => one('SELECT id, name FROM people WHERE id = ?', id)),
+        check: values => { issueValues(actor, values); validateLabels(values.label_ids, values.team_id); },
+        insert: values => insertIssue(actor, values),
+      });
+      if (result.imported && !result.repeated) publish({ teams: [input.team_id] });
+      return json(res, 200, result);
+    }
+    const automationRoute = path.match(/^\/api\/automations(?:\/([0-9a-f-]{36}))?$/);
+    if (automationRoute && (automationRoute[1] ? ['PATCH', 'DELETE'] : ['POST']).includes(method)) {
+      const [, id] = automationRoute;
+      const result = method === 'DELETE' ? removeAutomation(actor, id, input) : saveAutomation(actor, input, id);
+      publish({ teams: [result.teamId] });
+      return json(res, id ? 200 : 201, { id: result.id });
+    }
+    if (path === '/api/api-keys' && method === 'GET') return json(res, 200, listApiKeys(actor));
+    if (path === '/api/api-keys' && method === 'POST') return json(res, 201, createApiKey(actor, input));
+    const apiKeyRoute = path.match(/^\/api\/api-keys\/([0-9a-f-]{36})$/);
+    if (apiKeyRoute && method === 'DELETE') return json(res, 200, revokeApiKey(actor, apiKeyRoute[1]));
+    if (path === '/api/webhooks' && method === 'GET') return json(res, 200, { webhooks: listWebhooks(actor), keys: listApiKeys(actor, true) });
+    if (path === '/api/webhooks' && method === 'POST') return json(res, 201, saveWebhook(actor, input));
+    const webhookRoute = path.match(/^\/api\/webhooks\/([0-9a-f-]{36})(?:\/(secret|test))?$/);
+    if (webhookRoute) {
+      const [, id, action] = webhookRoute;
+      if (!action && method === 'PATCH') return json(res, 200, saveWebhook(actor, input, id));
+      if (!action && method === 'DELETE') return json(res, 200, removeWebhook(actor, id));
+      if (action === 'secret' && method === 'POST') return json(res, 200, replaceWebhookSecret(actor, id));
+      if (action === 'test' && method === 'POST') return json(res, 200, await testWebhook(actor, id));
+    }
+    const repositoryRoute = path.match(/^\/api\/github\/repositories(?:\/([0-9a-f-]{36}))?$/);
+    if (repositoryRoute && method === (repositoryRoute[1] ? 'DELETE' : 'POST')) {
+      const [, id] = repositoryRoute;
+      const result = id ? disconnectRepository(actor, id) : await connectRepository(actor, input, applyPullRequestStatus);
+      publishToWorkspaceMembers(null);
+      return json(res, id ? 200 : 201, result);
+    }
+    const releaseRoute = path.match(/^\/api\/releases(?:\/([0-9a-f-]{36})(\/issues)?)?$/);
+    if (releaseRoute) {
+      const [, id, issues] = releaseRoute;
+      const change = !id && method === 'POST' ? () => saveRelease(actor, input)
+        : issues && method === 'PATCH' ? () => setReleaseIssues(actor, id, input)
+          : id && !issues && method === 'PATCH' ? () => saveRelease(actor, input, id)
+            : id && !issues && method === 'DELETE' ? () => removeRelease(actor, id, input) : null;
+      if (change) {
+        const result = change();
+        publish({ teams: [result.teamId] });
+        return json(res, id ? 200 : 201, { id: result.id });
+      }
+    }
     if (path === '/api/reviews/navigation' && method === 'PATCH') {
       setReviewNavigation(actor, input.hidden);
       publish({ people: [actor.id] });
@@ -1186,6 +1479,29 @@ const server = createServer(async (req, res) => {
       const owner = one("SELECT person_id FROM active_workspace_members WHERE role = 'owner'");
       publish({ people: [...new Set([requester || actor.id, owner?.person_id].filter(Boolean))] });
       return json(res, 200, reviewSetup(actor));
+    }
+    if (path === '/api/account/password' && method === 'POST') {
+      allowAuthentication(req.socket.remoteAddress);
+      const result = await changePassword(actor, req, input);
+      publish({ people: [actor.id] });
+      return json(res, 200, result);
+    }
+    if (path === '/api/sessions' && method === 'GET') return json(res, 200, accountSessions(actor, req));
+    const accountSession = path.match(/^\/api\/sessions\/([a-z0-9-]+)$/i);
+    if (accountSession && method === 'DELETE') {
+      const result = revokeAccountSessions(actor, req, accountSession[1]);
+      publish({ people: [actor.id] });
+      return json(res, 200, result);
+    }
+    if (path === '/api/appearance' && method === 'PATCH') {
+      const result = saveAppearance(actor, input);
+      publish({ people: [actor.id] });
+      return json(res, 200, result);
+    }
+    if (path === '/api/profile' && method === 'PATCH') {
+      const person = saveProfile(actor, input);
+      publish({ people: all('SELECT person_id FROM active_workspace_members').map(row => row.person_id) });
+      return json(res, 200, person);
     }
     if (path === '/api/notification-preferences') {
       if (method === 'GET') return json(res, 200, notificationPreferences(actor.id));
@@ -1256,7 +1572,8 @@ const server = createServer(async (req, res) => {
         return json(res, id ? 200 : 201, saved);
       }
     }
-    if (method === 'GET' && path === '/api/documents/search') return json(res, 200, searchDocuments(actor, url.searchParams.get('q') ?? '', url.searchParams.get('team')));
+    if (method === 'GET' && path === '/api/documents/search') return json(res, 200,
+      searchDocuments(actor, url.searchParams.get('q') ?? '', url.searchParams.get('team'), url.searchParams.get('syntax') === 'workspace'));
     if (method === 'POST' && path === '/api/documents/mentionable') return json(res, 200, newDocumentMentionable(actor, input));
     if (method === 'POST' && path === '/api/documents') {
       const item = createDocument(actor, input);
@@ -1275,10 +1592,10 @@ const server = createServer(async (req, res) => {
       return json(res, 200, result);
     }
     const documentRoute = path.match(/^\/api\/documents\/([0-9a-f-]{36})(?:\/(access|archive|deleted|history|move|visits|comments)(?:\/([0-9a-f-]+))?)?$/i);
-    const documentReaction = path.match(/^\/api\/documents\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})\/reaction$/i);
-    if (documentReaction && method === 'PATCH') {
-      const [, id, commentId] = documentReaction;
-      const result = changeDocumentReaction(actor, id, commentId, input);
+    const documentThread = path.match(/^\/api\/documents\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})\/(reaction|resolution)$/i);
+    if (documentThread && method === 'PATCH') {
+      const [, id, commentId, action] = documentThread;
+      const result = (action === 'reaction' ? changeDocumentReaction : changeDocumentResolution)(actor, id, commentId, input);
       if (result.updated) publish({ people: documentAudience([id]) });
       return json(res, 200, result);
     }
@@ -1596,7 +1913,7 @@ const server = createServer(async (req, res) => {
       const issue = findIssue(actor, issueRoute[1]);
       return json(res, 200, readIntakeAnswers(actor, issue.id));
     }
-    const commentRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)\/comments\/(\d+)(?:\/(history|reaction))?$/i);
+    const commentRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)\/comments\/(\d+)(?:\/(history|reaction|resolution))?$/i);
     const relationRoute = path.match(/^\/api\/issues\/([a-z0-9-]+)\/relations(?:\/([a-z0-9-]+))?$/i);
     const viewRoute = path.match(/^\/api\/views\/([a-z0-9-]+)$/i);
     const planningRoute = path.match(/^\/api\/(projects|cycles)\/([a-z0-9-]+)$/i);
@@ -1715,6 +2032,18 @@ const server = createServer(async (req, res) => {
       publish({ people: [actor.id] });
       return json(res, 200, { updated: true });
     }
+    if (method === 'PATCH' && path === '/api/issues/bulk-subscription') {
+      const count = transaction(() => {
+        assert(Array.isArray(input.ids) && input.ids.length > 0 && input.ids.length <= 500
+          && input.ids.every(id => typeof id === 'string') && new Set(input.ids).size === input.ids.length, 'Select up to 500 distinct issues.');
+        assert(typeof input.subscribed === 'boolean', 'Choose whether to subscribe.');
+        const issues = input.ids.map(id => findIssue(actor, id));
+        for (const issue of issues) setSubscription(actor, issue, input.subscribed);
+        return issues.length;
+      });
+      publish({ people: [actor.id] });
+      return json(res, 200, { count });
+    }
     if (method === 'PATCH' && path === '/api/issues/bulk-move') {
       const { count, teams } = moveSelectedIssues(actor, input);
       publish({ teams });
@@ -1725,15 +2054,35 @@ const server = createServer(async (req, res) => {
       publish({ teams: teamIds });
       return json(res, 200, { count });
     }
+    if (method === 'PATCH' && path === '/api/issues/bulk-deleted') {
+      const issues = setSelectedIssuesDeleted(actor, input);
+      publish({ teams: [...new Set(issues.map(issue => issue.team_id))] });
+      return json(res, 200, { issues });
+    }
     if (method === 'POST' && path === '/api/issues/order') {
       const result = reorderSelectedIssues(actor, input);
       publish({ teams: result.teams });
       return json(res, 200, { count: result.count });
     }
+    const subIssueOrder = method === 'PATCH' && path.match(/^\/api\/issues\/([a-z0-9-]+)\/sub-issues\/order$/i);
+    if (subIssueOrder) {
+      const teams = reorderSubIssues(actor, subIssueOrder[1], input);
+      if (teams.length) publish({ teams });
+      return json(res, 200, { moved: Boolean(teams.length) });
+    }
     if (method === 'POST' && path === '/api/issues') {
       const issue = createIssue(actor, input);
       publish({ teams: [issue.team_id], people: input.draft_id ? [actor.id] : [] });
       return json(res, 201, visibleIssue(actor, issue));
+    }
+    const issueResource = path.match(/^\/api\/issues\/([a-z0-9-]+)\/resources(?:\/([a-z0-9-]+))?$/i);
+    if (issueResource) {
+      const [, issueId, id] = issueResource;
+      if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
+        const result = changeIssueResource(actor, issueId, input, id, method === 'DELETE');
+        publish({ teams: [result.teamId] });
+        return json(res, id ? 200 : 201, { id: result.id });
+      }
     }
     if (relationRoute) {
       const [, issueId, relationId] = relationRoute;
@@ -1777,6 +2126,10 @@ const server = createServer(async (req, res) => {
     if (commentRoute) {
       const [, issueId, commentId, action] = commentRoute;
       if (action === 'history' && method === 'GET') return json(res, 200, commentHistory(actor, issueId, commentId));
+      if (action === 'resolution' && method === 'PATCH') {
+        publish({ teams: [setThreadResolved(actor, issueId, commentId, input)] });
+        return json(res, 200, { resolved: input.resolved });
+      }
       if (action === 'reaction' && method === 'PATCH') {
         const team = setCommentReaction(actor, issueId, commentId, input);
         publish({ teams: [team] });
@@ -1803,14 +2156,26 @@ const server = createServer(async (req, res) => {
       publish({ teams: result.teams });
       return json(res, 200, visibleIssue(actor, result.issue));
     }
+    const issueMerge = path.match(/^\/api\/issues\/([a-z0-9-]+)\/merge(?:\/(preview))?$/i);
+    if (method === 'POST' && issueMerge) {
+      if (issueMerge[2]) return json(res, 200, issueMergePlan(actor, issueMerge[1], input.target_id).review);
+      const target = mergeIssues(actor, issueMerge[1], input);
+      publish({ teams: [target.team_id] });
+      return json(res, 200, { id: target.id, identifier: target.identifier });
+    }
     if (method === 'PATCH' && issueRoute?.[2] === 'move') {
       const result = moveIssue(actor, issueRoute[1], input);
       publish({ teams: [result.source, result.issue.team_id] });
       return json(res, 200, visibleIssue(actor, result.issue));
     }
+    if (method === 'GET' && issueRoute?.[2] === 'subscription') {
+      return json(res, 200, issueSubscribers(actor, findIssue(actor, issueRoute[1])));
+    }
     if (method === 'PATCH' && issueRoute?.[2] === 'subscription') {
-      setSubscription(actor, findIssue(actor, issueRoute[1]), input.subscribed);
-      publish({ people: [actor.id] });
+      const personId = input.person_id ?? actor.id;
+      const issue = findIssue(actor, issueRoute[1]);
+      manageIssueSubscription(actor, issue, personId, input.subscribed);
+      publish({ teams: [issue.team_id] });
       return json(res, 200, { subscribed: input.subscribed });
     }
     if (method === 'POST' && path === '/api/projects') {
@@ -1850,9 +2215,11 @@ const server = createServer(async (req, res) => {
         for (const team of audience.includes(null) ? [null] : audience) publishToWorkspaceMembers(team);
         return json(res, 200, { updated: audience.length > 0 });
       }
+      if (section === 'subscription' && method === 'GET') return json(res, 200, initiativeSubscribers(actor, id));
       if (section === 'subscription' && method === 'PATCH') {
-        const result = changeInitiativeSubscription(actor, id, input.subscribed);
-        publish({ people: [actor.id] });
+        const personId = input.person_id ?? actor.id;
+        const result = changeInitiativeSubscription(actor, id, input.subscribed, personId);
+        publish({ people: [actor.id, personId] });
         return json(res, 200, result);
       }
       if ((section === 'archive' || section === 'deleted') && method === 'PATCH') {
@@ -1981,9 +2348,10 @@ const server = createServer(async (req, res) => {
     if (error.status === 413 && !req.complete) res.setHeader('Connection', 'close');
     json(res, error.status || 500, { error: error.status ? error.message : 'The workspace couldn’t complete the request.' });
   }
-});
+}
 
 server.listen(Number(process.env.PORT || 4173), '127.0.0.1', () => {
+  setRecordAddress(`http://127.0.0.1:${server.address().port}`);
   console.log(`Relay is running at http://127.0.0.1:${server.address().port}`);
 });
 
@@ -2041,6 +2409,45 @@ export function maintainIssueRules(time = Date.now()) {
 
 maintainIssueRules();
 setInterval(maintainIssueRules, 5 * 60_000).unref();
+
+export function maintainAutomations(time = Date.now()) {
+  try {
+    const teams = runOverdueAutomations(applyAutomation, time);
+    if (teams.length) publish({ teams });
+    return teams;
+  } catch (error) {
+    console.error('Automation maintenance failed', error);
+    return [];
+  }
+}
+
+maintainAutomations();
+setInterval(maintainAutomations, 5 * 60_000).unref();
+
+export async function maintainRepositories(fetcher, time) {
+  try {
+    const { teams, changed } = await syncRepositories(applyPullRequestStatus, fetcher, time);
+    if (teams.length) publish({ teams });
+    if (changed) publishToWorkspaceMembers(null);
+    return teams;
+  } catch (error) {
+    console.error('GitHub maintenance failed', error);
+    return [];
+  }
+}
+
+maintainRepositories();
+setInterval(maintainRepositories, 60_000).unref();
+
+export async function maintainWebhooks(fetcher, time) {
+  try {
+    await deliverWebhooks(fetcher, time);
+  } catch (error) {
+    console.error('Webhook delivery failed', error);
+  }
+}
+
+setInterval(maintainWebhooks, 2_000).unref();
 
 function maintainResponseAlerts() {
   try {

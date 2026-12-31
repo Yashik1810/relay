@@ -1,5 +1,5 @@
 import { escape } from './accounts.js';
-import { attachmentLimit } from './markdown-config.js';
+import { attachmentLimit, normalizedEditorLink } from './markdown-config.js';
 import { renderMarkdown } from './markdown.js';
 
 const commands = {
@@ -25,6 +25,7 @@ const commands = {
 const primary = ['bold', 'italic', 'link', 'bullet', 'task'];
 const more = Object.keys(commands).filter(key => !primary.includes(key));
 let referenceSuggestions;
+let linkPickerSequence = 0;
 const uploads = new WeakMap();
 const richSurfaces = new Map();
 const richRanges = new WeakMap();
@@ -52,6 +53,7 @@ function formatButton(key, label) {
 
 export function markdownEditor({ name, label, value, id = '', placeholder = '', rows = 3, max = 20_000, required = false, hiddenLabel = false, mentionTeam, mentionDocument = false, attachments = false }) {
   const inputId = id || `markdown-${name}`;
+  const linkOptionsId = `editor-link-options-${++linkPickerSequence}`;
   return `<div class="markdown-editor"${mentionTeam === undefined ? '' : ` data-mention-team="${escape(mentionTeam)}"`}${mentionDocument ? ' data-mention-document' : ''}>
     <label for="${inputId}" id="${inputId}-label" class="${hiddenLabel ? 'visually-hidden' : 'markdown-label'}">${escape(label)}</label>
     <div class="markdown-toolbar" role="group" aria-label="${escape(label)} formatting">
@@ -70,8 +72,10 @@ export function markdownEditor({ name, label, value, id = '', placeholder = '', 
       aria-autocomplete="list" aria-controls="${inputId}-suggestions" ${required ? 'required' : ''}>${escape(value)}</textarea>
     <div class="rich-surface" hidden></div>
     <div class="rich-link-panel" hidden aria-label="Edit link">
-      <label>Link address<input type="text" inputmode="url" placeholder="https://example.com" maxlength="2048" data-rich-href></label>
+      <label>Link address<input type="text" placeholder="Paste a URL or find an issue or document" maxlength="2048" autocomplete="off" role="combobox"
+        aria-autocomplete="list" aria-expanded="false" aria-controls="${linkOptionsId}" data-rich-href></label>
       <label data-rich-link-text>Link text<input type="text" maxlength="160" data-rich-link-label></label>
+      <div id="${linkOptionsId}" class="editor-link-options" role="listbox" aria-label="Link suggestions" hidden></div>
       <div><button type="button" class="button compact primary" data-rich-link="apply">Apply link</button>
         <button type="button" class="button compact" data-rich-link="remove">Remove link</button>
         <button type="button" class="button compact" data-rich-link="close">Cancel</button></div></div>
@@ -281,10 +285,37 @@ function openRichLink(editor, selection) {
   panel.querySelector('[data-rich-link="remove"]').hidden = !selection.href;
   href.value = selection.href || '';
   showRichStatus(editor, '');
-  hideSuggestions(richSurfaces.get(editor).dom);
+  hideSuggestions(richSurfaces.get(editor)?.dom || editor.querySelector('textarea'));
+  editor.querySelector('.markdown-more').open = false;
   panel.hidden = false;
+  renderLinkSuggestions(panel);
   href.focus();
   href.select();
+}
+
+function renderLinkSuggestions(panel) {
+  const address = panel.querySelector('[data-rich-href]');
+  const list = panel.querySelector('.editor-link-options');
+  const query = address.value.trim();
+  const normalized = normalizedEditorLink(query);
+  const choices = normalized?.startsWith('https://') && normalized !== query ? [{ value: normalized, label: normalized }] : [];
+  if (query && !/^(?:https?:|mailto:|tel:|[#/])/i.test(query)) choices.push(...(referenceSuggestions?.('links', query.toLowerCase()) || []));
+  list.innerHTML = choices.map((item, i) => `<button type="button" role="option" tabindex="-1" aria-selected="false"
+    id="${list.id}-${i}" data-link-option="${escape(item.value)}" data-link-label="${escape(item.identifier ? item.label : '')}">
+    ${item.identifier ? `<small>${escape(item.identifier)}</small>` : ''}<span>${escape(item.label)}</span></button>`).join('');
+  list.hidden = !choices.length;
+  address.setAttribute('aria-expanded', String(Boolean(choices.length)));
+  address.removeAttribute('aria-activedescendant');
+}
+
+function chooseLinkOption(option) {
+  const panel = option.closest('.rich-link-panel');
+  const address = panel.querySelector('[data-rich-href]');
+  const name = panel.querySelector('[data-rich-link-label]');
+  address.value = option.dataset.linkOption;
+  if (!name.value) name.value = option.dataset.linkLabel;
+  renderLinkSuggestions(panel);
+  address.focus();
 }
 
 function finishRichLink(editor, action) {
@@ -292,15 +323,31 @@ function finishRichLink(editor, action) {
   const panel = editor.querySelector('.rich-link-panel');
   const href = panel.querySelector('[data-rich-href]');
   const value = href.value.trim();
-  if (action !== 'close' && (action === 'apply' && !value || !surface.setLink(action === 'remove' ? '' : value,
-    linkSelections.get(editor), panel.querySelector('[data-rich-link-label]').value))) {
+  const label = panel.querySelector('[data-rich-link-label]').value;
+  const selection = linkSelections.get(editor);
+  const input = editor.querySelector('textarea');
+  const destination = normalizedEditorLink(value);
+  let applied = action === 'close';
+  if (!applied && surface && (action === 'remove' || destination)) {
+    applied = surface.setLink(action === 'remove' ? '' : destination, selection, label);
+  } else if (!applied && action === 'apply' && destination && selection.source === input.value) {
+    const caption = (input.value.slice(selection.from, selection.to) || label.trim() || destination).replace(/\s+/g, ' ').replace(/[\\[\]]/g, '\\$&');
+    const encoded = destination.replace(/[<>\\]/g, character => encodeURIComponent(character));
+    const markdown = `[${caption}](<${encoded}>)`;
+    if (input.value.length - (selection.to - selection.from) + markdown.length <= input.maxLength) {
+      input.setRangeText(markdown, selection.from, selection.to, 'end');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      applied = true;
+    }
+  }
+  if (!applied) {
     showRichStatus(editor, 'Enter a valid link address.');
     href.focus();
     return;
   }
   panel.hidden = true;
   showRichStatus(editor, '');
-  surface.focus();
+  (surface || input).focus();
 }
 
 function richMarks(editor, values = {}) {
@@ -392,10 +439,12 @@ function insertFormat(editor, key, slash = false) {
   let selectionStart;
   let selectionEnd;
   if (key === 'link') {
-    const caption = selected || 'link text';
-    result = `[${caption}](https://)`;
-    selectionStart = selected ? caption.length + 3 : 1;
-    selectionEnd = selected ? result.length - 1 : caption.length + 1;
+    if (range) {
+      input.setRangeText('', start, end, 'end');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    openRichLink(editor, { from: start, to: range ? start : end, source: input.value });
+    return;
   } else if (command.prefix) {
     if (!range) start = start > 0 ? input.value.lastIndexOf('\n', start - 1) + 1 : 0;
     const lines = range ? '' : input.value.slice(start, end);
@@ -429,6 +478,8 @@ function insertReference(input, value) {
 }
 
 document.addEventListener('click', event => {
+  const linkOption = event.target.closest?.('[data-link-option]');
+  if (linkOption) return chooseLinkOption(linkOption);
   const richLink = event.target.closest?.('[data-rich-link]');
   if (richLink) {
     finishRichLink(richLink.closest('.markdown-editor'), richLink.dataset.richLink);
@@ -446,8 +497,12 @@ document.addEventListener('click', event => {
   const editor = button.closest('.markdown-editor');
   const surface = richSurfaces.get(editor);
   const command = button.dataset.format;
-  if (button.dataset.markdownMode === 'visual') showVisual(editor);
-  else if (button.dataset.markdownMode === 'source') showMarkdownSource(editor);
+  if (button.dataset.markdownMode === 'visual' || button.dataset.markdownMode === 'source') {
+    editor.querySelector('.rich-link-panel').hidden = true;
+    showRichStatus(editor, '');
+    if (button.dataset.markdownMode === 'visual') showVisual(editor);
+    else showMarkdownSource(editor);
+  }
   else if (surface && button.dataset.reference) {
     const range = richRanges.get(editor);
     if (range) surface.insertReference({ value: button.dataset.reference }, range);
@@ -499,6 +554,7 @@ document.addEventListener('submit', event => {
 }, true);
 
 document.addEventListener('input', event => {
+  if (event.target.matches?.('[data-rich-href]') && !event.isComposing) renderLinkSuggestions(event.target.closest('.rich-link-panel'));
   const input = event.target.closest?.('.markdown-source');
   if (input && !event.isComposing && !richSurfaces.has(input.closest('.markdown-editor'))) showSuggestions(input);
 });
@@ -544,6 +600,29 @@ function navigateSuggestions(event, control) {
 
 document.addEventListener('keydown', event => {
   const link = event.target.closest?.('.rich-link-panel');
+  if (link && event.isComposing) return;
+  if (link && event.target.matches('[data-rich-href]')) {
+    const address = event.target;
+    const options = [...link.querySelectorAll('[data-link-option]')];
+    const current = options.findIndex(option => option.id === address.getAttribute('aria-activedescendant'));
+    if (options.length && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const offset = event.key === 'ArrowDown' ? 1 : -1;
+      const next = options[(current < 0 && offset < 0 ? options.length - 1 : current + offset + options.length) % options.length];
+      options[current]?.setAttribute('aria-selected', 'false');
+      next.setAttribute('aria-selected', 'true');
+      address.setAttribute('aria-activedescendant', next.id);
+      next.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (options.length && event.key === 'Enter' && (current >= 0 || !/^(?:https?:|mailto:|tel:|[#/])/i.test(address.value.trim()))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      chooseLinkOption(options[Math.max(0, current)]);
+      return;
+    }
+  }
   if (link && ['Enter', 'Escape'].includes(event.key)) {
     event.preventDefault();
     event.stopImmediatePropagation();

@@ -6,7 +6,7 @@ export const notificationEvents = [
   { id: 'assignments', name: 'Assignments', kinds: ['assigned'] },
   { id: 'comments', name: 'Comments on followed issues', kinds: ['comment'] },
   { id: 'issue_mentions', name: 'Issue mentions', kinds: ['mention'] },
-  { id: 'thread_replies', name: 'Thread replies', kinds: ['reply'] },
+  { id: 'thread_replies', name: 'Thread replies', kinds: ['reply', 'document_reply'] },
   { id: 'issue_status', name: 'Issue completion and cancellation', kinds: ['completed', 'canceled'] },
   { id: 'automation', name: 'Automatic closure and archive', kinds: ['auto_closed', 'auto_archived'] },
   { id: 'document_mentions', name: 'Document mentions', kinds: ['document_mention'] },

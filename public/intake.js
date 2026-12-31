@@ -36,25 +36,27 @@ function responseFields(config, values = {}, preview = false) {
       ${config.fields.map(field => answerField(field, values.answers?.[field.id], preview)).join('')}`;
 }
 
-export function requestPage(state, publicLink) {
+export function requestPage(state, publicLink, embedded = false) {
   const brand = publicLink ? `<div class="intake-brand">${relayMark}<span>Relay</span></div>` : '';
+  const heading = embedded ? 'h3' : 'h1';
+  const linkTarget = embedded ? ' target="_blank" rel="noopener"' : '';
   if (state.error && !state.config) {
-    return `<div class="intake-page">${brand}<h1>Request form unavailable</h1><p role="alert">${escape(state.error)}</p>
-      ${publicLink ? '' : '<a href="#intake" class="button">Back to request forms</a>'}</div>`;
+    return `<div class="intake-page">${brand}<${heading}>Request form unavailable</${heading}><p role="alert">${escape(state.error)}</p>
+      ${publicLink || embedded ? '' : '<a href="#intake" class="button">Back to request forms</a>'}</div>`;
   }
   if (!state.config) return `<div class="intake-page">${brand}<p role="status">Loading request form…</p></div>`;
   const { config, result, values = {} } = state;
   if (result) return `<div class="intake-page">${brand}<section class="intake-card intake-success"><span class="intake-success-icon">${icon('check')}</span>
-    <h1>Request submitted</h1><p>Your request was sent to the team.</p>
-    ${result.issue ? `<a href="#issues?issue=${encodeURIComponent(result.issue)}" class="button primary">Open ${escape(result.issue)}</a>
-      <a href="#requests/${encodeURIComponent(state.key)}/${encodeURIComponent(result.receipt)}" class="button">Track request</a>` : ''}
+    <${heading}>Request submitted</${heading}><p>Your request was sent to the team.</p>
+    ${result.issue ? `<a href="#issues?issue=${encodeURIComponent(result.issue)}" class="button primary"${linkTarget}>Open ${escape(result.issue)}</a>
+      <a href="#requests/${encodeURIComponent(state.key)}/${encodeURIComponent(result.receipt)}" class="button"${linkTarget}>Track request</a>` : ''}
     ${result.followup ? `<p>Save the follow-up link to check this request or reply to the team.</p>
       <a class="button primary" href="#follow-up/${encodeURIComponent(result.followup)}">Track request</a>` : ''}
     <button type="button" class="button" data-intake-another>Submit another request</button></section></div>`;
   return `<div class="intake-page">${brand}<section class="intake-card">
-    ${publicLink ? '' : '<a class="intake-back" href="#intake">Request forms</a>'}<h1>${escape(config.name)}</h1>
+    ${publicLink || embedded ? '' : '<a class="intake-back" href="#intake">Request forms</a>'}<${heading}>${escape(config.name)}</${heading}>
     ${config.description ? `<p class="intake-introduction">${escape(config.description)}</p>` : ''}
-    <form id="intake-response"><div class="intake-fields">${responseFields(config, values)}
+    <form id="${embedded ? 'composer-intake-response' : 'intake-response'}" data-intake-response><div class="intake-fields">${responseFields(config, values)}
     ${publicLink ? `<fieldset class="intake-contact"><legend>Contact details <span class="muted">Optional</span></legend>
       <p class="field-hint">The team can use these details to follow up.</p><label class="form-field">Name<input name="contact_name" autocomplete="name" maxlength="100" value="${escape(values.contact_name || '')}"></label>
       <label class="form-field">Email<input name="contact_email" type="email" autocomplete="email" maxlength="254" value="${escape(values.contact_email || '')}"></label></fieldset>` : ''}</div>

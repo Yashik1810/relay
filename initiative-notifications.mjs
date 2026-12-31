@@ -3,19 +3,42 @@ import { canSeeInitiative } from './initiatives.mjs';
 import { deliverInboxNotice } from './inbox-delivery.mjs';
 import { assert } from './validation.mjs';
 
-export function changeInitiativeSubscription(actor, id, subscribed) {
+export function changeInitiativeSubscription(actor, id, subscribed, personId = actor.id) {
   assert(typeof subscribed === 'boolean', 'Choose whether to follow initiative updates.');
   return transaction(() => {
-    const initiative = one('SELECT team_id, deleted_at FROM initiatives WHERE id = ?', id);
+    const initiative = one('SELECT team_id, deleted_at, creator_id, owner_id FROM initiatives WHERE id = ?', id);
     assert(canSeeInitiative(actor, initiative), 'Initiative not found.', 404);
-    if (subscribed) run('INSERT OR IGNORE INTO initiative_subscriptions VALUES (?, ?)', id, actor.id);
+    if (personId !== actor.id) {
+      assert(canManageSubscribers(actor, initiative), 'Only an initiative owner or creator can manage subscribers.', 403);
+      const person = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', personId);
+      assert(person && canSeeInitiative(person, initiative), 'Choose a person with access to this initiative.');
+    }
+    if (subscribed) run('INSERT OR IGNORE INTO initiative_subscriptions VALUES (?, ?)', id, personId);
     else {
-      run('DELETE FROM initiative_subscriptions WHERE initiative_id = ? AND person_id = ?', id, actor.id);
+      run('DELETE FROM initiative_subscriptions WHERE initiative_id = ? AND person_id = ?', id, personId);
       run(`DELETE FROM pending_inbox_notices WHERE person_id = ? AND initiative_update_key IN
-        (SELECT update_key FROM initiative_activity WHERE initiative_id = ? AND update_key IS NOT NULL)`, actor.id, id);
+        (SELECT update_key FROM initiative_activity WHERE initiative_id = ? AND update_key IS NOT NULL)`, personId, id);
     }
     return { subscribed };
   });
+}
+
+function canManageSubscribers(actor, initiative) {
+  return actor.role === 'owner' || [initiative.creator_id, initiative.owner_id].includes(actor.id);
+}
+
+export function initiativeSubscribers(actor, id) {
+  const initiative = one('SELECT * FROM initiatives WHERE id = ?', id);
+  assert(canSeeInitiative(actor, initiative), 'Initiative not found.', 404);
+  const canManage = canManageSubscribers(actor, initiative);
+  const people = all(`SELECT member.person_id AS id, member.role, person.name,
+    CASE WHEN follow.person_id IS NULL THEN 0 ELSE 1 END AS subscribed
+    FROM active_workspace_members AS member JOIN people AS person ON person.id = member.person_id
+    LEFT JOIN initiative_subscriptions AS follow ON follow.person_id = member.person_id AND follow.initiative_id = ?
+    ORDER BY person.name COLLATE NOCASE`, id)
+    .filter(person => canSeeInitiative(person, initiative) && (canManage || person.subscribed))
+    .map(({ role, ...person }) => person);
+  return { people, can_manage: canManage };
 }
 
 export function notifyInitiativeUpdate(actor, initiative, key) {

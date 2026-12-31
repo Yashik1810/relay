@@ -29,6 +29,10 @@ Type `#` and part of an issue name or identifier to insert an issue reference. I
 
 Use **Reply** below an issue comment to start a thread. Participants receive reply links in Inbox. Use **Add reaction** to choose or paste an emoji on a comment or reply.
 
+To comment on part of a description, select the text and choose **Comment**, or press **⌘⌥M** (**Ctrl Alt M** on Windows and Linux). The text stays highlighted while the thread is open. If the text is later edited or removed, the comment keeps the original wording and says so.
+
+When a question is settled, choose **Resolve thread** from the comment’s menu, or **Resolve with this reply** on the reply that answered it. Resolved threads fold to one line with that reply still showing. **Reopen thread** or a new reply opens the thread again. Anyone who can comment can resolve or reopen.
+
 Use **Attach** in an issue description, comment, or reply to upload files up to 10 MB. You can also paste an image or drop files onto the editor. PNG, JPEG, GIF, and WebP uploads preview inline. Published files are available from **Attachments** on the issue. Draft uploads stay private until published.
 
 Use **Delete issue** from an issue or row menu. **Undo** recovers the issue immediately. The **Recently deleted** tab under **Archive** lets workspace members recover issues from teams they can access for 30 days. An issue that was archived before deletion returns to the Archive.
@@ -49,7 +53,7 @@ Create a document from **Documents**, a team page, or a project or initiative ov
 
 Changes to an existing document save automatically. When someone saves a newer version, review it before choosing which version to keep. **Move document** can change the document's location or parent. Relay asks you to confirm moves that change access for the document and its subpages.
 
-Type **@** in a document or comment to mention someone who can read it. They’ll receive an Inbox link to the document or comment. Mentions in drafts are delivered when the draft is published. Use **Add reaction** below a comment to choose or paste an emoji.
+Type **@** in a document or comment to mention someone who can read it. They’ll receive an Inbox link to the document or comment. Mentions in drafts are delivered when the draft is published. Use **Add reaction** below a comment to choose or paste an emoji. Select text to comment on it, reply to a comment to start a thread, and resolve the thread when it’s settled, just as you can on an issue. People in a thread get an Inbox notice when someone replies.
 
 Use **Version history** to preview and restore earlier text. The author retains private draft revisions after publication. Use **Archive → Documents** to restore archived documents or recover deleted documents and their subpages for 30 days. Project and initiative documents follow their container’s retention window if it’s deleted.
 
@@ -77,6 +81,54 @@ The workspace owner can manage workspace resources. Team members with a standard
 - Use **Hierarchy** on an initiative overview to manage its parents and children or create a child in context. An initiative can have multiple parents in a hierarchy of up to five levels. Project totals count shared projects once, and the Projects tab can show only directly linked projects.
 - Edit the summary directly on the initiative overview. Initiative managers can add and maintain shared URLs under **Resources**, alongside the initiative’s documents.
 - In a project’s update section, choose **Reminders** to set a recurring date, time zone, and recipient. Preview the next three dates before saving. Relay skips periods that already have an update, and posting clears an outstanding reminder. Reminder delivery follows the recipient’s Inbox preferences.
+
+## Releases
+
+Open **More → Releases** to group a team's issues under a version. Set a stage and target date, use **Choose issues** to link work, and follow progress on the release. **Draft from completed issues** adds a line to the notes for each finished issue so you can edit it before saving. Releases follow the team's access. Deleting a release is permanent and keeps its issues.
+
+## Advanced filters
+
+Open **Filters → Advanced filter** in an issue view, or press `Shift F`, to combine conditions. Each group matches all or any of its conditions, a condition can include or exclude several values, and groups nest up to three levels. An advanced filter applies together with the quick filters and is saved with the view.
+
+## Automations
+
+Workspace and team owners can open **Automations** to pair a trigger with one or more actions. A rule runs when an issue is created, changes status, or passes its due date, and can be limited by status, priority, label, or title text. It can move the issue, set its priority or assignee, add a label, and post a comment. Changes made by an automation do not start other automations. **Recent runs** shows what ran and why a run failed.
+
+## GitHub pull requests
+
+The workspace owner can open **Reviews** and choose **Connect repository** to link pull requests to issues. Relay links a pull request when an issue ID such as `ENG-123` is in its branch, title or description, or when its address is added under the issue's **Links**. Use **Copy branch name** in an issue's menu, or press `⌘/Ctrl Shift .`, to start a branch that links itself.
+
+| In the pull request | On merge |
+| --- | --- |
+| ID in the branch or title | Moves the issue |
+| `Fixes ENG-123`, `Closes ENG-123` and similar in the title or description | Moves the issue |
+| `Part of ENG-123`, `Refs ENG-123` and similar | Links only, even if the ID is also in the branch |
+
+A merge moves the issue to the team's first completed status. An issue with several pull requests moves after the last one closes. Under **Issue rules** in team settings, choose another status, turn this off, or also move issues when a pull request opens. Issues in Triage stay there until someone accepts them.
+
+Connecting a repository links up to 1,000 of its most recently updated pull requests without moving any issues. After that, Relay checks GitHub on a schedule, because GitHub can't send updates to a server on your own computer. Merges that happen while Relay is off are picked up when it starts again.
+
+Public repositories work without a token and are checked every 5 minutes. For private repositories and checks every minute:
+
+1. In GitHub, create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) for the repositories you want, with read-only access to **Pull requests**.
+2. Add it to a file named `.env` in the Relay folder as `RELAY_GITHUB_TOKEN=your-token`. Git ignores this file.
+3. Restart Relay with `npm start`.
+
+Titles of linked pull requests are visible to everyone who can see the issue, including those from private repositories.
+
+Press **G** and then a letter to jump between pages. **?** lists every shortcut.
+
+## Import and export issues
+
+In **Workspace settings → Import and export**, choose a CSV with a Title column to import up to 500 issues into a team. Preview lists the rows that need changes, and an import saves every row or none. **Export issues** downloads the issues you can access.
+
+## Bring in a Linear workspace
+
+1. In Linear, open **Settings → Security & access → Personal API keys** and create a key with read access.
+2. Run `node linear-import.mjs fetch` in a terminal and paste the key. It stays hidden and is not saved. The command only reads from Linear and writes `data/linear-snapshot.json`.
+3. Run `node linear-import.mjs load --dry-run` to check the result, then `node linear-import.mjs load`. Loading backs up the database first and saves everything or nothing.
+
+Loading again updates the same records, and Linear’s values replace local edits to them. Teammates are added without a working password or their email address. Status changes carry over only if the snapshot includes them (`statusHistory` on an issue); `fetch` doesn’t collect them. Other issue history, custom views, templates, reactions, customer requests, automations and comments on project updates are not brought in. Images and files stay hosted by Linear.
 
 ## Milestones and cycle rollover
 
@@ -107,5 +159,11 @@ Choose **Save as draft** to resume an issue later from **Drafts** in the same br
 ## Verify
 
 Run `npm test` to check invitations, live updates, access rules, triage, Inbox, milestones, project updates, and cycle schedules with temporary databases.
+
+## API and webhooks
+
+Scripts and other tools can read and change issues through the [Relay API](API.md). Owners and members create keys from the account menu under **API keys**. A key acts as the person who made it, and can be limited to reading.
+
+The workspace owner can open **Workspace settings → API and webhooks** to send changes to another service as they happen, see recent deliveries, and revoke anyone's key. Relay only accepts API requests from this computer. Webhooks can reach any `https` address.
 
 The optional [Relay MCP connector](integrations/mcp/README.md) supports local read access and OAuth-authenticated issue changes over HTTP.

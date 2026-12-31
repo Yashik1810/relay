@@ -6,6 +6,12 @@ import { icon } from './icons.js';
 import { filterSettingsNavigation, settingsNavigation, workspaceSetupStatus } from './settings-navigation.js';
 import { auditFilters, auditLink, auditResults } from './audit-log.js';
 import { reviewsPage } from './reviews.js';
+import { markQuotes, quoteBlock, resolvedThread, selectedQuote, showQuotedText } from './text-comments.js';
+import { apiKeyFields, developerPage, keyList, secretReady, webhookFields } from './developer.js';
+import { branchName, connectRepositoryFields, issuePullRequests } from './github.js';
+import { automationFields, automationInput, automationsPage } from './automations.js';
+import { importFields, importPreview, readIssueCsv } from './issue-transfer.js';
+import { draftReleaseNotes, releaseDetail, releaseDirectory, releaseFields, releaseIssueFields } from './releases.js';
 import { dashboardLink, insightDashboardList, insightDashboardPage, insightsNavigation, insightsPage, insightsParams, insightsResults, syncInsightsFilters } from './insights.js';
 import { cycleCapacityLink, cycleCapacityPage, cycleCapacityResults } from './cycle-report.js';
 import { connectCycleProgress, disconnectCycleProgress } from './cycle-progress.js';
@@ -19,8 +25,12 @@ import { documentAutosave, documentDetail, documentDirectory, documentDirectoryR
 import { intakeBuilder, intakeDirectory, intakeFormLink, intakeSettingsLink, intakeTeamLink, manageIntakePage, readIntakeBuilder, rebuildIntakeFields, requestPage, syncResponseFields, updateIntakeBuilderPreview } from './intake.js';
 import { followupLink, publicFollowupPage, requestDetail, requestDirectory, requestLink, requestRows, responseBadge, trackingIssueOptions } from './customer-requests.js';
 import { notificationEvents } from './notification-events.js';
-import { matchesTerms, searchTerms } from './search-query.js';
+import { matchesTerms, matchesSearchOperator, matchesWorkspaceSearch, searchTerms, workspaceSearchQuery } from './search-query.js';
 import { defaultHomeLayout, homeSections } from './home-layout.js';
+import { boardOnlyProperties, issueDisplayProperties, issueDisplaySettings, issueSortFields, orderIssueLanes } from './issue-display.js';
+import { connectIssueTouchDrag } from './issue-touch-drag.js';
+import { describeFilterRules, filterConditions, issueFilterFields, matchesFilterRules } from './issue-filters.js';
+import { connectFilterEditor } from './filter-editor.js';
 
 const main = document.querySelector('#main');
 const sidebar = document.querySelector('#sidebar');
@@ -48,19 +58,21 @@ const dueOptions = [
 ];
 const relationNames = { 'blocked-by': 'Blocked by', blocks: 'Blocks', related: 'Related' };
 const dependencyOptions = [{ id: 'blocked', name: 'Blocked' }, { id: 'blocking', name: 'Blocking' }];
-const displayProperties = { labels: 'Labels', estimate: 'Estimate', project: 'Project', assignee: 'Assignee', due: 'Due date' };
 const selection = new Set();
+const deletedIssueSelection = new Set();
 const projectSelection = new Set();
 const inboxSelection = new Set();
 const personalActivity = new WeakMap();
 const commentDrafts = new Map();
 const replyDrafts = new Map();
 const openThreads = new Set();
+const openResolved = new Set();
 const quickReactions = [['👍', 'Thumbs up'], ['❤️', 'Heart'], ['🎉', 'Celebrate'], ['👀', 'Eyes'], ['🚀', 'Rocket'], ['✅', 'Check mark'], ['🙌', 'Raised hands'], ['😄', 'Smile']];
 const personalTabs = [['assigned', 'Assigned'], ['created', 'Created'], ['subscribed', 'Subscribed'], ['activity', 'Activity']];
 const projectHealth = { on_track: { label: 'On track', color: 'green' }, at_risk: { label: 'At risk', color: 'gold' }, off_track: { label: 'Off track', color: 'rose' } };
 const projectDisplays = new Map();
 let projectViewDraft;
+let issueDisplayDraft;
 
 let data;
 const documentDisplay = { query: '', sort: 'updated', layout: 'table', favorites: false };
@@ -69,6 +81,7 @@ let lastDocumentVisit;
 let lastDocumentFocus;
 let inboxDocumentLoad;
 let documentSearchTimer;
+let searchFocusOrigin;
 let intakeRequest;
 let intakeManagement;
 let customerPage;
@@ -104,6 +117,8 @@ let inboxListOnly = localStorage.getItem('relay-inbox-list-only') === 'true';
 let focusInboxTitle = false;
 let snoozeTimer;
 let navigationPrefix = 0;
+const pageShortcuts = { i: 'inbox', a: 'issues', m: 'mine', h: 'home', p: 'projects', d: 'documents', c: 'cycles', v: 'views', r: 'releases', s: 'settings' };
+const pageShortcut = page => { const key = Object.keys(pageShortcuts).find(letter => pageShortcuts[letter] === page); return key && `G then ${key.toUpperCase()}`; };
 let relationPrefix = 0;
 let showProjectProperties = matchMedia('(min-width: 701px)').matches;
 let detailExpanded = false;
@@ -120,14 +135,25 @@ let initiativeViewDraft;
 let initiativePreviewId;
 let initiativePreviewOrigin;
 let roadmap = { id: '', layout: 'timeline', zoom: 'year', pivot: todayDay(), status: '' };
-let darkTheme = localStorage.getItem('relay-theme') !== 'light';
+let themePreference = localStorage.getItem('relay-theme') || 'dark';
+const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+let darkTheme = themePreference === 'system' ? systemTheme.matches : themePreference !== 'light';
+let densityPreference = localStorage.getItem('relay-density') === 'comfortable' ? 'comfortable' : 'compact';
 
 function applyTheme() {
+  darkTheme = themePreference === 'system' ? systemTheme.matches : themePreference !== 'light';
   document.documentElement.dataset.theme = darkTheme ? 'dark' : 'light';
+  document.documentElement.dataset.density = densityPreference;
   document.querySelector('meta[name="theme-color"]').content = darkTheme ? '#08080a' : '#f7f7f8';
 }
 
 applyTheme();
+systemTheme.addEventListener('change', () => {
+  if (themePreference !== 'system') return;
+  applyTheme();
+  if (data) renderSidebar();
+  main.querySelector('[data-cycle-progress]')?.dispatchEvent(new Event('cycle-progress-theme'));
+});
 
 const get = (kind, id) => data[kind].find(item => item.id === id);
 const projectStatusName = id => get('projectStatuses', id)?.name || id;
@@ -195,6 +221,16 @@ connectMarkdownReferences({
 
 connectEditorReferences((kind, query, team, documentMention) => {
   if (!data) return [];
+  if (kind === 'links') {
+    const documents = data.documents.filter(item => item.published_at && !item.effectively_archived && item.title.toLowerCase().includes(query))
+      .map(item => ({ label: item.title, identifier: 'Document', value: `#documents/${encodeURIComponent(item.id)}` }));
+    const found = new Map();
+    for (const [identifier, issue] of markdownDirectory().issues) {
+      if (!issue || issue.archived_at || !identifier.includes(query) && !issue.title.toLowerCase().includes(query)) continue;
+      found.set(issue.id, { label: issue.title, identifier: issue.identifier, value: issueLink(issue, 'issues') });
+    }
+    return [...found.values(), ...documents].slice(0, 7);
+  }
   if (kind === 'people') {
     if (documentMention) return (editing?.mentionable || []).filter(person => person.name.toLowerCase().includes(query))
       .slice(0, 8).map(person => ({ label: person.name, value: mentionText(person) }));
@@ -270,6 +306,7 @@ function teamIssueLanding(route, workspace = data) {
 }
 
 function applyIssueRouteConfig(config) {
+  issueDisplayDraft = undefined;
   tab = config?.tab || 'all';
   layout = config?.layout || (localStorage.getItem('relay-layout') === 'board' ? 'board' : 'list');
   filters = { ...config?.filters };
@@ -291,7 +328,14 @@ function replaceRouteParameter(name, value) {
 }
 
 function updateRoute() {
+  let composerLink;
+  if (currentRoute().page === 'compose') {
+    if (formDialog.open || searchDialog.open) return;
+    composerLink = new URLSearchParams(location.hash.split('?')[1]);
+    history.replaceState(null, '', homeLayoutFor(null).landing === 'home' ? '#home' : '#issues');
+  }
   const route = currentRoute();
+  if (route.page !== scope) cancelIssueTouchDrag();
   if (route.page !== 'settings' && !route.page.startsWith('settings/')) backFromSettings = location.hash || '#issues';
   if (route.page !== 'settings') currentSettingsAnchor = undefined;
   if (route.page === 'requests' && route.team) customerFilters.team = route.team;
@@ -312,6 +356,7 @@ function updateRoute() {
     scope = route.page;
     quickIssue = undefined;
     selection.clear();
+    deletedIssueSelection.clear();
     projectSelection.clear();
     inboxSelection.clear();
     selectionAnchor = rangeBase = previewId = highlightedIssueId = undefined;
@@ -379,6 +424,7 @@ function updateRoute() {
   }
   if (page === 'initiatives' && route.focus?.startsWith('initiative-update-')) main.querySelector(`#${CSS.escape(route.focus)}`)?.focus();
   if (scope === 'settings' && data.role === 'owner') refreshSettings();
+  if (composerLink) openIssueFromLink(composerLink);
 }
 
 function savedView() {
@@ -460,13 +506,31 @@ function archiveNavigation(deleted, resource = 'issues') {
 function recentlyDeletedPage() {
   const team = get('teams', currentRoute().team);
   const items = data.deletedIssues.filter(issue => !team || issue.team_id === team.id);
+  const recoverable = new Set(items.filter(issue => !issueInRetiredTeam(issue)).map(issue => issue.id));
+  for (const id of deletedIssueSelection) if (!recoverable.has(id)) deletedIssueSelection.delete(id);
   return `<section class="tracker" aria-label="Recently deleted issues">
     <div class="tracker-bar">${archiveNavigation(true)}</div>
+    ${recoverable.size ? `<div class="deleted-selection-bar" role="group" aria-label="Recently deleted selection">
+      <label><input type="checkbox" id="select-deleted-issues" ${deletedIssueSelection.size === recoverable.size ? 'checked' : ''}> Select all</label>
+      <strong id="deleted-issue-selection-count" role="status">${deletedIssueSelection.size ? `${deletedIssueSelection.size} selected` : ''}</strong>
+      <button type="button" class="button compact" data-action="recover-selected-issues" ${deletedIssueSelection.size ? '' : 'disabled'}>Recover selected</button></div>` : ''}
     ${items.length ? `<ul class="deleted-issues">${items.map(issue => `<li>
+      ${recoverable.has(issue.id) ? `<input type="checkbox" data-select-deleted-issue value="${escape(issue.id)}" aria-label="Select ${escape(issue.identifier)}" ${deletedIssueSelection.has(issue.id) ? 'checked' : ''}>` : ''}
       <a href="${issueLink(issue)}"><span class="issue-id">${escape(issue.identifier)}</span> <strong>${escape(issue.title)}</strong>
         <small>${escape(get('teams', issue.team_id).name)} · Recover by ${escape(dateLabel(issue.recover_until, true))}</small></a>
-      <button class="button compact" type="button" data-action="recover-issue" data-id="${escape(issue.id)}" aria-label="Recover ${escape(issue.identifier)}">Recover</button></li>`).join('')}</ul>`
+      ${recoverable.has(issue.id) ? `<button class="button compact" type="button" data-action="recover-issue" data-id="${escape(issue.id)}" aria-label="Recover ${escape(issue.identifier)}">Recover</button>` : ''}</li>`).join('')}</ul>`
       : empty('No recently deleted issues', 'Deleted issues can be recovered here for 30 days.')}</section>`;
+}
+
+function updateDeletedIssueSelection() {
+  const selectAll = main.querySelector('#select-deleted-issues');
+  if (!selectAll) return;
+  const total = main.querySelectorAll('[data-select-deleted-issue]').length;
+  const count = deletedIssueSelection.size;
+  selectAll.checked = Boolean(total && count === total);
+  selectAll.indeterminate = count > 0 && count < total;
+  main.querySelector('#deleted-issue-selection-count').textContent = count ? `${count} selected` : '';
+  main.querySelector('[data-action="recover-selected-issues"]').disabled = !count;
 }
 
 function planningArchivePage(resource, deleted) {
@@ -565,15 +629,15 @@ function renderDocument(container, item) {
     });
   }
   container.classList.add('document-detail-page');
-  container.innerHTML = documentLoad.detail ? documentDetail(item, documentLoad.detail, data, commentReactions)
+  container.innerHTML = documentLoad.detail ? documentDetail(item, documentLoad.detail, data, commentReactions, openResolved)
     : documentLoad.error ? empty('Document unavailable', documentLoad.error) : '<p class="document-loading" role="status">Loading document…</p>';
+  if (documentLoad.detail) markQuotes(container.querySelector('#document-content'), documentLoad.detail.comments, container);
   const focus = currentRoute().focus;
   if (focus && lastDocumentFocus !== focus) {
     const target = document.getElementById(focus);
     if (target && container.contains(target) && target.matches('.document-comment, .document-content')) {
       lastDocumentFocus = focus;
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: 'nearest' });
+      focusDiscussionTarget(target);
     }
   } else if (!focus) lastDocumentFocus = undefined;
 }
@@ -586,7 +650,7 @@ function context() {
     if (cycle) return { page: 'cycles', id: cycle.id, item: cycle };
     return { page, id, section, item: team, cycleShortcut: subsection };
   }
-  return { page, id, section, item: get({ team: 'teams', triage: 'teams', initiatives: 'initiatives', projects: 'projects', cycles: 'cycles', documents: 'documents' }[page] || 'teams', id) };
+  return { page, id, section, item: get({ team: 'teams', triage: 'teams', initiatives: 'initiatives', projects: 'projects', cycles: 'cycles', documents: 'documents', releases: 'releases' }[page] || 'teams', id) };
 }
 
 function projectCollection() {
@@ -626,7 +690,7 @@ function projectDisplay(collection) {
 }
 
 function navLink(page, label, symbol, count = 0, accessibleLabel = label) {
-  const selected = scope === page || ['initiatives', 'projects', 'archive', 'documents', 'intake', 'requests'].includes(page) && scope.startsWith(`${page}/`)
+  const selected = scope === page || ['initiatives', 'projects', 'archive', 'documents', 'intake', 'requests', 'releases'].includes(page) && scope.startsWith(`${page}/`)
     || page.endsWith('/projects') && scope === `${page}/timeline`;
   const name = accessibleLabel !== label ? `aria-label="${escape(accessibleLabel)}${count ? `, ${count} pending` : ''}"` : '';
   return `<a class="nav-link ${selected ? 'selected' : ''}" href="#${escape(page)}" ${selected ? 'aria-current="page"' : ''} ${name}>
@@ -693,11 +757,17 @@ function favoriteNavigation(preferences) {
 function avatar(person, className = '') {
   return person
     ? `<span class="avatar ${person.color} ${className}" title="${escape(person.name)}" aria-label="${escape(person.name)}">${escape(person.initials)}</span>`
-    : `<span class="avatar vacant ${className}" title="Unassigned" aria-label="Unassigned">·</span>`;
+    : `<span class="avatar vacant ${className}" title="Unassigned" aria-label="Unassigned"></span>`;
 }
 
 const sidebarStorageKey = () => `relay-sidebar:${data.workspace.id}:${data.viewer}`;
 const groupStorageKey = () => `relay-collapsed-groups:${data.workspace.id}:${data.viewer}`;
+function toggleCollapsedGroup(key) {
+  if (collapsedGroups.has(key)) collapsedGroups.delete(key);
+  else collapsedGroups.add(key);
+  try { localStorage.setItem(groupStorageKey(), JSON.stringify([...collapsedGroups])); } catch { /* Keep the current group state if browser storage is unavailable. */ }
+  return collapsedGroups.has(key);
+}
 
 function sidebarPreferences() {
   try { return JSON.parse(localStorage.getItem(sidebarStorageKey())) || {}; }
@@ -719,6 +789,10 @@ mobileNavQuery.addEventListener('change', event => {
   if (!event.matches && mobileNavigation) setMobileNavigation(false);
 });
 
+function automationTeams() {
+  return data.teams.filter(team => team.can_manage_team && !team.retired_at);
+}
+
 function navSection(id, label, body, preferences) {
   return `<details class="nav-section" data-nav-group="${id}" ${preferences[id] !== false ? 'open' : ''}>
     <summary class="nav-label">${label}<span class="nav-disclosure" aria-hidden="true"></span></summary>
@@ -731,7 +805,7 @@ function teamNavigation(team, preferences, activeTeam) {
   const inTeam = activeTeam === team.id;
   return `<details class="team-nav" data-nav-group="${escape(route)}" ${preferences[route] !== false ? 'open' : ''}>
     <summary class="nav-link team-nav-summary ${inTeam ? 'team-nav-active' : ''}">
-      ${icon(team.visibility === 'private' ? 'lock' : 'settings', `nav-icon ${escape(team.color)}`)}
+      ${icon(team.visibility === 'private' ? 'lock' : 'team', `nav-icon ${escape(team.color)}`)}
       <span class="nav-link-label">${escape(team.name)}</span><span class="nav-disclosure" aria-hidden="true"></span></summary>
     <div class="team-nav-child">
       ${navLink(`${route}/home`, 'Home', 'home', 0, `${team.name} home`)}
@@ -764,6 +838,13 @@ sidebar.addEventListener('toggle', event => {
 }, true);
 
 function renderSidebar() {
+  if (data.appearance) {
+    themePreference = data.appearance.theme;
+    densityPreference = data.appearance.density;
+    localStorage.setItem('relay-theme', themePreference);
+    localStorage.setItem('relay-density', densityPreference);
+    applyTheme();
+  }
   const person = get('people', data.viewer);
   const initials = workspaceBadge(data.workspace);
   const preferences = sidebarPreferences();
@@ -815,10 +896,11 @@ function renderSidebar() {
     ${navSection('workspace', 'Workspace', `${navLink('home', 'Home', 'home')}
       ${data.role !== 'guest' ? navLink('initiatives', 'Initiatives', 'initiative') : ''}
       ${navLink('projects', 'Projects', 'project')}${navLink('documents', 'Documents', 'document')}${navLink('views', 'Views', 'views')}
+      ${automationTeams().length ? navLink('automations', 'Automations', 'automation') : ''}
       ${data.intakeForms.length || scope.startsWith('intake') ? navLink('intake', 'Request forms', 'document') : ''}
       <button class="nav-link nav-more" type="button" popovertarget="workspace-more">${icon('overflow', 'nav-icon')}<span class="nav-link-label">More</span></button>
       <nav id="workspace-more" class="nav-more-menu" popover aria-label="More workspace pages">
-        ${navLink('requests', 'Customer requests', 'inbox')}${navLink('cycles', 'Cycles', 'cycle')}${navLink('archive', 'Archive', 'archive')}
+        ${navLink('releases', 'Releases', 'project')}${navLink('requests', 'Customer requests', 'inbox')}${navLink('cycles', 'Cycles', 'cycle')}${navLink('archive', 'Archive', 'archive')}
         ${data.role !== 'guest' ? navLink('insights', 'Insights', 'views') : ''}
         ${data.reviewSetup?.hidden ? navLink('reviews', 'Reviews', 'reviews', data.reviewSetup.requests?.length) : ''}
         <button type="button" class="nav-link" data-action="open-command-menu">Command menu</button>
@@ -829,10 +911,17 @@ function renderSidebar() {
     </div>
     <div class="sidebar-end">
       ${data.role === 'owner' ? navLink('settings', 'Workspace settings', 'settings') : ''}
-      <button type="button" class="nav-link" data-action="notification-preferences">${icon('inbox', 'nav-icon')}<span class="nav-link-label">Notification preferences</span></button>
-      <div class="profile">${avatar(person)}<div><strong>${escape(person.name)}</strong><span>${roleNames[data.role]}</span></div>
-        <button type="button" class="profile-sign-out theme-toggle" data-action="toggle-theme" aria-label="${darkTheme ? 'Use light theme' : 'Use dark theme'}" title="${darkTheme ? 'Use light theme' : 'Use dark theme'}">${icon(darkTheme ? 'sun' : 'moon')}</button>
-        <button type="button" class="profile-sign-out" data-action="sign-out" aria-label="Sign out" title="Sign out">${icon('signout')}</button></div>
+      <button type="button" class="profile-trigger" popovertarget="account-menu" aria-label="Account menu for ${escape(person.name)}">${avatar(person)}
+        <span class="profile-identity"><strong>${escape(person.name)}</strong><span>${roleNames[data.role]}</span></span>${icon('overflow', 'nav-icon')}</button>
+      <div id="account-menu" class="nav-more-menu account-menu" popover aria-label="Account">
+        <button type="button" class="nav-link" data-action="edit-profile">${icon('person', 'nav-icon')}<span class="nav-link-label">Edit profile</span></button>
+        <button type="button" class="nav-link" data-action="appearance-preferences">${icon('settings', 'nav-icon')}<span class="nav-link-label">Appearance</span></button>
+        <button type="button" class="nav-link" data-action="notification-preferences">${icon('inbox', 'nav-icon')}<span class="nav-link-label">Notification preferences</span></button>
+        <button type="button" class="nav-link" data-action="account-sessions">${icon('lock', 'nav-icon')}<span class="nav-link-label">Account sessions</span></button>
+        ${data.role === 'guest' ? '' : `<button type="button" class="nav-link" data-action="api-keys">${icon('link', 'nav-icon')}<span class="nav-link-label">API keys</span></button>`}
+        <button type="button" class="nav-link" data-action="toggle-theme">${icon(darkTheme ? 'sun' : 'moon', 'nav-icon')}<span class="nav-link-label">${darkTheme ? 'Use light theme' : 'Use dark theme'}</span></button>
+        <hr><button type="button" class="nav-link" data-action="sign-out">${icon('signout', 'nav-icon')}<span class="nav-link-label">Sign out</span></button>
+      </div>
     </div>`;
   sidebar.querySelector('.sidebar-links').scrollTop = scroll;
   if (focusedGroup) [...sidebar.querySelectorAll('details[data-nav-group]')]
@@ -842,7 +931,7 @@ function renderSidebar() {
 
 function themeControl() {
   return `<div class="sidebar-end"><button type="button" class="nav-link" data-action="toggle-theme">${icon(darkTheme ? 'sun' : 'moon', 'nav-icon')}
-    ${darkTheme ? 'Use light theme' : 'Use dark theme'}</button></div>`;
+    ${darkTheme ? 'Use light theme' : 'Use dark theme'}</button><button type="button" class="nav-link" data-action="appearance-preferences">Appearance</button></div>`;
 }
 
 function render() {
@@ -860,6 +949,10 @@ function render() {
     focusInsightChart = { dashboard: focusedDashboard, chart: focusedChart.id };
   }
   const focusedIssueId = document.activeElement?.dataset.issueLink;
+  const focusedGroupControl = document.activeElement?.closest('#issue-results .lane-toggle, #issue-results [data-select-issue-group]');
+  const groupFocusSelector = focusedGroupControl?.matches('.lane-toggle')
+    ? `.lane-toggle[data-action="${CSS.escape(focusedGroupControl.dataset.action)}"][data-key="${CSS.escape(focusedGroupControl.dataset.key)}"]`
+    : focusedGroupControl && `[data-select-issue-group][value="${CSS.escape(focusedGroupControl.value)}"]`;
   const focusedProperty = document.activeElement?.matches('[data-action="edit-project-property"]') && document.activeElement.dataset.field;
   const focusedConnection = document.activeElement?.matches('.roadmap-connect') && document.activeElement.dataset.id;
   const focusedConnector = document.activeElement?.matches('.dependency-point') && document.activeElement.dataset;
@@ -871,6 +964,7 @@ function render() {
   const focusedCycleAdd = document.activeElement?.matches('[data-action="add-issues-to-cycle"]');
   const reviewDemoOpen = main.querySelector('.reviews-demo')?.open;
   const focusedReview = document.activeElement?.closest('.reviews-page') && document.activeElement;
+  const focusedComment = document.activeElement?.closest('.document-comment')?.id;
   const focusedProjectCheck = document.activeElement?.dataset.projectCheck;
   const focusedProjectGroup = focusedProjectCheck && document.activeElement.closest('tbody')?.dataset.projectGroup;
   const focusedMilestone = document.activeElement?.closest('.milestone-row .settings-actions')?.closest('.milestone-row')?.dataset.milestoneId;
@@ -887,6 +981,10 @@ function render() {
   const previousViewport = main.querySelector('.roadmap-viewport');
   const focusedViewport = previousViewport === document.activeElement;
   const previousBoard = main.querySelector('.project-board');
+  const previousIssueBoard = main.querySelector('#issue-results .board');
+  const focusedIssueBoard = previousIssueBoard === document.activeElement;
+  const issueBoardScroll = previousIssueBoard?.scrollLeft;
+  const issueBoardTop = previousIssueBoard?.scrollTop;
   const previousProjectTable = main.querySelector('.project-table-scroll');
   const initiativeScroll = main.querySelector('.initiative-directory[tabindex]')?.scrollLeft;
   const previewFocus = document.activeElement?.closest('#initiative-directory-preview') && document.activeElement;
@@ -923,10 +1021,13 @@ function render() {
   const settingsTeam = settingsTeamId && get('teams', settingsTeamId);
   const title = page === 'settings' && id === 'audit' ? 'Audit log'
     : page === 'settings' && id === 'deleted-teams' ? 'Recently deleted teams'
+    : page === 'settings' && id === 'api' ? 'API and webhooks'
     : cycleArchive ? 'Archived cycles' : planningArchive || documentArchive ? `${section === 'deleted' ? 'Recently deleted' : 'Archived'} ${id}`
     : intakeSettings || page === 'intake' ? 'Request forms'
     : page === 'requests' ? 'Customer requests'
     : page === 'reviews' ? 'Reviews'
+    : page === 'automations' ? 'Automations'
+    : page === 'releases' ? item?.name || 'Releases'
     : page === 'insights' ? 'Insights'
     : page === 'documents' ? item?.title || deletedDocument?.title || 'Documents'
     : projectTemplateSettings ? 'Project templates'
@@ -934,14 +1035,14 @@ function render() {
     : page === 'archive' && id === 'deleted' ? 'Recently deleted' : page === 'triage' ? 'Triage' : labelSettings ? projectLabelSettings ? 'Project labels' : 'Issue labels' : templateSettings ? 'Issue templates' : workflow ? 'Team workflow' : view?.name || item?.name || ({ home: 'Home', inbox: 'Inbox', issues: 'All issues', mine: 'My issues', drafts: 'Drafts', archive: 'Archive', initiatives: 'Initiatives', projects: 'Projects', cycles: 'Cycles', views: 'Saved views', settings: 'Workspace settings' })[page] || 'Workspace';
   const newAction = documentList ? 'document' : collection ? 'project' : teamCycleDirectory ? 'cycle'
     : (!id && page === 'views') || (teamPage && section === 'views') ? 'view'
-    : page === 'initiatives' && !id ? 'initiative' : page === 'cycles' && !id && !view ? 'cycle' : 'issue';
+    : page === 'automations' ? 'automation' : page === 'releases' ? 'release' : page === 'initiatives' && !id ? 'initiative' : page === 'cycles' && !id && !view ? 'cycle' : 'issue';
   const canCreate = !['archive', 'settings', 'intake', 'requests', 'reviews', 'insights'].includes(page) && !['recurrences', 'insights', 'settings'].includes(section) && !project?.archived_at && !deletedPlanning
-    && !(page === 'cycles' && item?.archived_at) && (page !== 'initiatives' || !id) && (page !== 'triage' || item?.can_triage)
+    && !(page === 'cycles' && item?.archived_at) && (!['initiatives', 'releases'].includes(page) || !id) && (page !== 'automations' || automationTeams().length) && (page !== 'triage' || item?.can_triage)
     && (documentList ? documentsState.canCreate : page !== 'documents'
       && (newAction === 'issue' ? data.teams.length : data.role !== 'guest' && (newAction !== 'cycle' || data.teams.length)));
   const inlineTitle = Boolean(collection || project) || !['projects', 'cycles', 'settings'].includes(page);
   const cycleTeam = page === 'cycles' && item ? get('teams', item.team_id) : null;
-  const kind = id && !collection ? ({ initiatives: 'Initiatives', projects: 'Projects', cycles: 'Cycles', triage: item?.name, documents: 'Documents' })[page] : '';
+  const kind = id && !collection ? ({ initiatives: 'Initiatives', projects: 'Projects', cycles: 'Cycles', triage: item?.name, documents: 'Documents', releases: 'Releases' })[page] : '';
   const projectCrumb = project && view?.config.attached ? `<a href="#projects/${escape(item.id)}">${escape(item.name)}</a><span class="breadcrumb-separator" aria-hidden="true">›</span>` : '';
   const titleMarkup = projectCrumb + (inlineTitle ? `<h1>${escape(title)}</h1>` : `<strong>${escape(title)}</strong>`);
   const teamSuffix = teamPage ? `<span class="breadcrumb-separator" aria-hidden="true">›</span><span>${({ home: 'Home', cycles: 'Cycles', documents: 'Documents', projects: 'Projects', views: 'Views', recurrences: 'Recurring issues', insights: 'Insights' })[section] || 'Issues'}</span>` : '';
@@ -956,7 +1057,7 @@ function render() {
     ${item.archived_at ? '' : '<button type="button" class="icon-button" data-action="manage-initiative-projects" aria-label="Manage initiative projects" title="Manage initiative projects">+</button>'}` : ''}` : '';
   main.innerHTML = `<header class="topbar">
       <button type="button" class="button mobile-menu" data-action="toggle-nav" aria-controls="sidebar" aria-expanded="${mobileNavigation}" aria-label="Workspace navigation">${icon('menu')}</button>
-      <div class="breadcrumb">${teamPage ? icon(item.visibility === 'private' ? 'lock' : 'settings', `team-header-icon ${escape(item.color)}`) : ''}${kind ? `${cycleTeam ? `<a href="#team/${cycleTeam.id}/cycles" title="${escape(cycleTeam.name)} cycles">Cycles</a>` : ['documents', 'initiatives'].includes(page) || project ? `<a href="#${page}">${escape(kind)}</a>` : `<span>${escape(kind)}</span>`}<span class="breadcrumb-separator" aria-hidden="true">›</span>` : ''}${titleMarkup}${teamSuffix}${favorite}</div>
+      <div class="breadcrumb">${teamPage ? icon(item.visibility === 'private' ? 'lock' : 'team', `team-header-icon ${escape(item.color)}`) : ''}${kind ? `${cycleTeam ? `<a href="#team/${cycleTeam.id}/cycles" title="${escape(cycleTeam.name)} cycles">Cycles</a>` : ['documents', 'initiatives'].includes(page) || project ? `<a href="#${page}">${escape(kind)}</a>` : `<span>${escape(kind)}</span>`}<span class="breadcrumb-separator" aria-hidden="true">›</span>` : ''}${titleMarkup}${teamSuffix}${favorite}</div>
       <span class="sync-status" id="sync-status" role="status" data-active="${liveStatus === 'Live'}">${liveStatus}</span>
       <button class="button search-button" data-action="search" aria-label="Search workspace"><span class="search-icon" aria-hidden="true"></span> <span>Search</span> <span class="shortcut">${hint('Control or Command K', /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K')}</span></button>
       ${canCreate ? `<button class="button new-resource" data-action="create-${newAction}">${icon('plus')} New ${newAction}</button>` : ''}
@@ -969,6 +1070,7 @@ function render() {
     const back = '<a class="button" href="#settings">Workspace settings</a>';
     if (id === 'audit') showAuditLog(pageContent, back);
     else if (id === 'deleted-teams') showDeletedTeams(pageContent);
+    else if (id === 'api') showDeveloperSettings(pageContent, back);
     else if (settingsTeam?.retired_at || workflow && item.retired_at) {
       const retiredTeam = settingsTeam || item;
       pageContent.innerHTML = heading(retiredTeam.name, 'Restore this team before changing its settings.',
@@ -1003,7 +1105,7 @@ function render() {
     if (data.role === 'guest') pageContent.innerHTML = empty('Insights unavailable', 'Insights are available to workspace members.');
     else showInsights(pageContent, teamPage ? id : undefined);
   } else if (page === 'reviews' && !id) {
-    pageContent.innerHTML = data.reviewSetup ? reviewsPage(data.reviewSetup, reviewDemoOpen) : empty('Reviews unavailable', 'Reviews are available to workspace members.');
+    pageContent.innerHTML = data.reviewSetup ? reviewsPage(data.reviewSetup, reviewDemoOpen, data, issue => issueLink(issue)) : empty('Reviews unavailable', 'Reviews are available to workspace members.');
     if (focusedReview && data.reviewSetup) {
       const action = focusedReview.dataset.action;
       const next = action && Array.from(pageContent.querySelectorAll('[data-action]')).find(button =>
@@ -1013,6 +1115,12 @@ function render() {
       (next || pageContent.querySelector(fallback))
         ?.focus({ preventScroll: true });
     }
+  } else if (page === 'automations' && !id) {
+    pageContent.innerHTML = automationsPage(data, issue => issueLink(issue, 'automations'));
+  } else if (page === 'releases') {
+    pageContent.innerHTML = !id ? releaseDirectory(data)
+      : item ? releaseDetail(item, data, { issueHref: issue => issueLink(issue, `releases/${id}`), statusIcon, renderMarkdown })
+        : empty('Release unavailable', 'The release may have been deleted or your access may have changed.');
   } else if (page === 'requests') {
     showCustomerPage(pageContent, id, section);
   } else if (page === 'intake') {
@@ -1022,6 +1130,7 @@ function render() {
   } else if (page === 'archive' && id === 'deleted' && data.role !== 'guest') {
     pageContent.classList.add('work-list-page');
     pageContent.innerHTML = recentlyDeletedPage();
+    updateDeletedIssueSelection();
   } else if (planningArchive && (!section || section === 'deleted' && data.role !== 'guest')) {
     pageContent.classList.add('work-list-page');
     pageContent.innerHTML = planningArchivePage(id, section === 'deleted');
@@ -1037,7 +1146,11 @@ function render() {
   } else if (page === 'documents') {
     if (deletedDocument) pageContent.innerHTML = heading(deletedDocument.title, `Deleted. Recover by ${dateLabel(deletedDocument.recover_until, true)}.`,
       `<button type="button" class="button primary" data-action="recover-document" data-id="${escape(id)}">Recover document</button>`);
-    else if (item) renderDocument(pageContent, item);
+    else if (item) {
+      renderDocument(pageContent, item);
+      const comment = focusedComment && document.activeElement === document.body && document.getElementById(focusedComment);
+      if (comment) (comment.querySelector('.resolved-thread > summary') || comment).focus({ preventScroll: true });
+    }
     else pageContent.innerHTML = empty('Document unavailable', 'The document may have moved or your access may have changed.');
   } else if (deletedPlanning) {
     const kind = page === 'projects' ? 'project' : 'initiative';
@@ -1127,6 +1240,14 @@ function render() {
   } else {
     renderIssuePage(pageContent, title, view);
   }
+  const issueBoard = main.querySelector('#issue-results .board');
+  if (issueBoard && previousIssueBoard?.dataset.boardScope === issueBoard.dataset.boardScope
+    && previousIssueBoard.dataset.grouping === issueBoard.dataset.grouping
+    && previousIssueBoard.dataset.swimlaneGroup === issueBoard.dataset.swimlaneGroup) {
+    issueBoard.scrollLeft = issueBoardScroll;
+    issueBoard.scrollTop = issueBoardTop;
+    if (focusedIssueBoard) issueBoard.focus({ preventScroll: true });
+  }
   renderDetail(page === 'inbox' ? null : currentRoute().issue);
   if (page === 'inbox' && focusInboxTitle) {
     focusInboxTitle = false;
@@ -1135,6 +1256,7 @@ function render() {
     target?.focus({ preventScroll: true });
   }
   if (focusedIssueId && !issueDialog.open) visibleIssueLinks().find(link => link.dataset.issueLink === focusedIssueId)?.focus({ preventScroll: true });
+  if (groupFocusSelector && !issueDialog.open) main.querySelector(`#issue-results ${groupFocusSelector}`)?.focus({ preventScroll: true });
   if (focusedRowActionId && !issueDialog.open) rowActionTrigger(focusedRowActionId)?.focus({ preventScroll: true });
   if (focusedCycleAdd) pageContent.querySelector('[data-action="add-issues-to-cycle"]')?.focus({ preventScroll: true });
   if (focusedListMenu) main.querySelector(`[popovertarget="${CSS.escape(focusedListMenu)}"]`)?.focus({ preventScroll: true });
@@ -1186,6 +1308,7 @@ function renderQueuePage(container, title, team) {
 }
 
 function activeIntakeRequest(state) {
+  if (state.container) return formDialog.open && state.container.isConnected && editing?.composerIntake === state;
   return intakeRequest === state && currentRoute().page === `${state.publicLink ? 'request' : 'intake'}/${state.key}`;
 }
 
@@ -1587,17 +1710,24 @@ function intakeResponseContainer(publicLink) {
 }
 
 function renderIntakeRequest(state) {
-  const container = intakeResponseContainer(state.publicLink);
+  const container = state.container || intakeResponseContainer(state.publicLink);
   if (!container || !activeIntakeRequest(state)) return;
-  container.innerHTML = requestPage(state, state.publicLink);
-  const form = container.querySelector('#intake-response');
+  const focused = container.contains(document.activeElement);
+  container.innerHTML = requestPage(state, state.publicLink, Boolean(state.container));
+  const form = container.querySelector('[data-intake-response]');
   if (form) syncResponseFields(form, state.config);
+  if (focused && state.container) {
+    const target = container.querySelector('[data-intake-reload], [name="request-title"], h3, [role="status"]');
+    if (target && !target.matches('input, button')) target.tabIndex = -1;
+    target?.focus({ preventScroll: true });
+  }
 }
 
 async function loadIntakeRequest(state) {
   state.loading = true;
   try {
-    state.config = await api(`/api/intake/${state.publicLink ? 'public/' : ''}${encodeURIComponent(state.key)}`);
+    const config = await api(`/api/intake/${state.publicLink ? 'public/' : ''}${encodeURIComponent(state.key)}`);
+    if (!state.unlisted) state.config = config;
   } catch (error) {
     state.config = undefined;
     state.error = error.message;
@@ -1628,7 +1758,7 @@ function showIntakeRequest(key, publicLink = false) {
 }
 
 async function submitIntakeRequest(form) {
-  const state = intakeRequest;
+  const state = requestState(form);
   if (!state?.config || !activeIntakeRequest(state) || state.conflict) return;
   state.values = syncResponseFields(form, state.config);
   state.error = undefined;
@@ -1644,6 +1774,76 @@ async function submitIntakeRequest(form) {
   if (state.result && !state.publicLink) {
     data = await api();
     render();
+  }
+}
+
+function requestState(element) {
+  return formDialog.contains(element) ? editing?.composerIntake : intakeRequest;
+}
+
+function composerIntakeForms(form) {
+  const teamId = form.elements.team_id.value;
+  return data.intakeForms.filter(item => item.team_id === teamId);
+}
+
+function showComposerIntake(form, id) {
+  if (!form || writePending) return;
+  const panel = formDialog.querySelector('.composer-intake');
+  const container = panel.querySelector('[data-composer-intake-content]');
+  const forms = composerIntakeForms(form);
+  const selected = forms.find(item => item.id === id);
+  const heading = panel.querySelector('h2');
+  panel.querySelector('[data-action="choose-composer-intake"]').hidden = !selected;
+  panel.hidden = false;
+  form.hidden = true;
+  formDialog.setAttribute('aria-labelledby', heading.id);
+  heading.focus({ preventScroll: true });
+  formDialog.scrollTop = 0;
+  if (!selected) {
+    editing.composerIntake = undefined;
+    container.innerHTML = forms.length ? `<ul class="intake-form-list">${forms.map(item => `<li>
+      <button type="button" data-action="open-composer-intake" data-id="${escape(item.id)}">${icon('document')}
+      <span><strong>${escape(item.name)}</strong>${item.description ? `<small>${escape(item.description)}</small>` : ''}</span><span aria-hidden="true">›</span></button></li>`).join('')}</ul>`
+      : '<p role="status">No request forms are available for this team.</p>';
+    return;
+  }
+  const states = editing.composerIntakeStates ??= new Map();
+  if (!states.has(id)) states.set(id, { key: id, container, requestId: crypto.randomUUID(), values: { title: form.elements.title.value } });
+  const state = editing.composerIntake = states.get(id);
+  if (state.unlisted) {
+    state.unlisted = false;
+    state.error = undefined;
+  }
+  renderIntakeRequest(state);
+  if (!state.config && !state.loading) loadIntakeRequest(state);
+}
+
+function backToIssueComposer() {
+  if (writePending) return;
+  const panel = formDialog.querySelector('.composer-intake');
+  if (!panel || panel.hidden) return;
+  editing.composerIntake = undefined;
+  panel.hidden = true;
+  const form = formDialog.querySelector('#editor-form');
+  form.hidden = false;
+  formDialog.setAttribute('aria-labelledby', 'form-title');
+  (form.querySelector('[data-action="choose-composer-intake"]:not([hidden])') || form.elements.title).focus();
+}
+
+function syncComposerIntake(forms) {
+  const entry = formDialog.open && formDialog.querySelector('.composer-intake-entry');
+  if (!entry || JSON.stringify(data.intakeForms) === JSON.stringify(forms)) return;
+  data.intakeForms = forms;
+  entry.hidden = !composerIntakeForms(entry.form).length;
+  const panel = formDialog.querySelector('.composer-intake');
+  const state = editing.composerIntake;
+  if (!panel.hidden && !state) showComposerIntake(entry.form);
+  for (const cached of editing.composerIntakeStates?.values() || []) {
+    if (cached.result || cached.unlisted || forms.some(item => item.id === cached.key)) continue;
+    cached.config = undefined;
+    cached.error = 'This form is unavailable or its access has changed.';
+    cached.unlisted = true;
+    renderIntakeRequest(cached);
   }
 }
 
@@ -2087,6 +2287,32 @@ function showAuditLog(container, back) {
     .catch(error => finish(`<p role="alert" tabindex="-1">${escape(error.message)}</p>`));
 }
 
+let developerSettings;
+
+async function showDeveloperSettings(container = main.querySelector('#page-content'), back = '<a class="button" href="#settings">Workspace settings</a>') {
+  const show = markup => { container.innerHTML = heading('API and webhooks', data.workspace.name, back) + markup; };
+  const open = [...container.querySelectorAll('details[data-webhook][open]')].map(item => item.dataset.webhook);
+  if (!container.querySelector('#webhooks')) show('<p class="muted" role="status">Loading…</p>');
+  try {
+    developerSettings = await api('/api/webhooks');
+    if (!container.isConnected || currentRoute().page !== 'settings/api') return;
+    show(developerPage(developerSettings, data.teams));
+    for (const id of open) container.querySelector(`details[data-webhook="${CSS.escape(id)}"]`)?.setAttribute('open', '');
+  } catch (error) {
+    if (container.isConnected) show(`<p role="alert">${escape(error.message)}</p>`);
+  }
+}
+
+async function showApiKeys() {
+  openForm('API keys', 'api-keys', `${keyList(await api('/api/api-keys'))}<button type="button" class="button" data-action="create-api-key">New API key</button>`, 'Done');
+}
+
+function showSecret(title, help, value) {
+  formDialog.innerHTML = secretReady(title, help, value);
+  formDialog.addEventListener('close', () => formDialog.replaceChildren(), { once: true });
+  formDialog.querySelector('#new-secret').select();
+}
+
 function focusedSettingsAction() {
   const focused = document.activeElement?.closest('#workspace-settings button[data-action]');
   if (!focused) return;
@@ -2177,6 +2403,10 @@ async function refreshLive() {
     const updated = await api();
     if (live !== connection || !data) return;
     const lostAccess = data.role !== updated.role || data.teams.some(team => !updated.teams.some(current => current.id === team.id));
+    if (!lostAccess && !writePending) {
+      syncComposerIntake(updated.intakeForms);
+      syncComposerTemplates(updated);
+    }
     const previousLanding = teamIssueLanding(currentRoute());
     const nextLanding = teamIssueLanding(currentRoute(), updated);
     const lostDefaultView = previousLanding?.view && !updated.views.some(view => view.id === previousLanding.view.id);
@@ -2233,7 +2463,7 @@ async function refreshLive() {
     const noticeId = scope === 'inbox' && currentRoute().notice;
     const lostNotice = noticeId && findInboxNotice(noticeId) && !updated.inbox.some(notice => inboxNoticeId(notice) === noticeId);
     const focused = document.activeElement;
-    if (!lostAccess && !lostDefaultView && !lostTeamAdministration && !lostDocument && !lostSearchDocument && !lostHomeDocument && !lostHomeLayout && !lostCycleAssignment && !lostNotice && !lostView && !lostProjectEdit && !lostOwnership && !lostProjectDocument && !lostProjectFile && !lostProjectTab && !lostDependency && !lostConnection && !lostConnectorMenu && !lostSchedule && (writePending || formDialog.open || searchDialog.open || dragged || scheduleDrag || dependencyDrag || projectEditor || connectorMenu || document.querySelector('#inline-issue-form, #initiative-summary-form, .queue-resizing, #row-issue-actions:popover-open, .reaction-picker:popover-open, [data-uploading]') || focused?.matches('input, textarea, select, [contenteditable]'))) {
+    if (!lostAccess && !lostDefaultView && !lostTeamAdministration && !lostDocument && !lostSearchDocument && !lostHomeDocument && !lostHomeLayout && !lostCycleAssignment && !lostNotice && !lostView && !lostProjectEdit && !lostOwnership && !lostProjectDocument && !lostProjectFile && !lostProjectTab && !lostDependency && !lostConnection && !lostConnectorMenu && !lostSchedule && (writePending || formDialog.open || searchDialog.open || dragged || scheduleDrag || dependencyDrag || projectEditor || connectorMenu || commentableSelection() || document.querySelector('#inline-issue-form, #initiative-summary-form, .queue-resizing, #row-issue-actions:popover-open, .reaction-picker:popover-open, [data-uploading]') || focused?.matches('input, textarea, select, [contenteditable]'))) {
       liveDirty = true;
       deferred = true;
       return;
@@ -2277,6 +2507,7 @@ async function refreshLive() {
     }
     if (lostNotice) inboxDocumentLoad = undefined;
     if (lostView) {
+      issueDisplayDraft = undefined;
       formDialog.close();
       searchDialog.close();
       initiativePreviewId = initiativePreviewOrigin = undefined;
@@ -2285,6 +2516,7 @@ async function refreshLive() {
     const changedSharedView = nextView && ((!nextView.can_manage && JSON.stringify(currentView?.config) !== JSON.stringify(nextView.config))
       || (lostAccess && nextView.config.attached));
     if (changedSharedView) {
+      issueDisplayDraft = undefined;
       filters = { ...nextView.config.filters };
       tab = nextView.config.tab || 'all';
       layout = nextView.config.layout || 'list';
@@ -2318,7 +2550,9 @@ async function refreshLive() {
     if (scope.startsWith('settings/intake/')) intakeManagement = undefined;
     if (scope === 'requests' || scope.startsWith('requests/')) customerPage = undefined;
     const projectAction = focused?.closest('.initiative-project-toolbar button[data-action]')?.dataset.action;
+    const automationAction = focused?.closest('.automations-page button[data-action]')?.dataset;
     render();
+    if (automationAction) main.querySelector(`.automations-page [data-action="${automationAction.action}"][data-id="${CSS.escape(automationAction.id)}"]`)?.focus({ preventScroll: true });
     if (projectAction) main.querySelector(`.initiative-project-toolbar [data-action="${CSS.escape(projectAction)}"]`)?.focus({ preventScroll: true });
     if (scope === 'settings') await refreshSettings();
   } catch (error) {
@@ -2362,6 +2596,7 @@ async function initialize() {
       commentDrafts.clear();
       replyDrafts.clear();
       openThreads.clear();
+      openResolved.clear();
       clearTimeout(notifyTimer);
       notice.replaceChildren();
       selection.clear();
@@ -2868,14 +3103,21 @@ function renderProject(container, project, section, view) {
   if (page === 'issues' || view) renderIssuePage(container.querySelector('.project-detail-body'), view?.name || project.name, view, true);
 }
 
+function canEditResourceLinks(kind, item) {
+  if (!item) return false;
+  if (kind === 'issue') return !issueReadOnly(item);
+  return kind === 'project' ? item.can_edit : item.can_manage && !item.archived_at;
+}
+
 function resourceLinks(kind, item) {
   const resources = data[kind + 'Resources'].filter(link => link[kind + '_id'] === item.id);
   const documents = kind === 'project' ? data.projectDocumentLinks.filter(link => link.project_id === item.id)
     .map(link => get('documents', link.document_id)).filter(Boolean) : [];
   const files = kind === 'project' ? data.projectFiles.filter(file => file.project_id === item.id) : [];
-  const editable = kind === 'project' ? item.can_edit : item.can_manage && !item.archived_at;
+  const editable = canEditResourceLinks(kind, item);
+  const heading = kind === 'issue' ? 'h3' : 'h2';
   if (!resources.length && !documents.length && !files.length && !editable) return '';
-  return `<section class="settings-section project-resources" aria-labelledby="${kind}-resources"><header><h2 id="${kind}-resources">Resources</h2>
+  return `<section class="${kind === 'issue' ? 'detail-section issue-resources' : 'settings-section project-resources'}" aria-labelledby="${kind}-resources"><header class="${kind === 'issue' ? 'detail-section-heading' : ''}"><${heading} id="${kind}-resources">${kind === 'issue' ? 'Links' : 'Resources'}</${heading}>
     ${editable ? `<div class="settings-actions"><button class="button compact" type="button" data-action="add-${kind}-resource">+ Add link</button>
       ${kind === 'project' ? '<button type="button" class="button compact" data-action="link-project-document">Link document</button><button type="button" class="button compact" data-action="upload-project-file">Upload file</button>' : ''}</div>` : ''}</header>
     ${resources.length || documents.length || files.length ? `<ul class="settings-list">${resources.map((resource, index) => {
@@ -2897,7 +3139,7 @@ function resourceLinks(kind, item) {
         <span class="muted">Document · ${escape(documentScopeName(data, document))}</span></div>
       ${editable ? `<button type="button" class="icon-button" data-action="unlink-project-document" data-id="${escape(document.id)}" aria-label="Unlink ${escape(document.title)}" title="Unlink document">${icon('close')}</button>` : ''}</li>`).join('')}
     ${files.map(file => projectFileRow(file, editable)).join('')}</ul>`
-      : '<p class="milestone-empty">No resources yet.</p>'}</section>`;
+      : kind === 'issue' ? '' : '<p class="milestone-empty">No resources yet.</p>'}</section>`;
 }
 
 function projectFileRow(file, editable) {
@@ -2968,27 +3210,27 @@ function workspaceHome(team) {
   const views = team ? data.views.filter(view => view.config.scope === teamRoute) : data.views;
   const current = team && teamCycle(team.id, 'current');
   const upcoming = team && teamCycle(team.id, 'upcoming');
-  const card = (label, route, icon, detail) => `<a class="directory-card home-card" href="#${escape(route)}"><span class="home-card-icon" aria-hidden="true">${icon}</span>
+  const card = (label, route, glyph, detail) => `<a class="directory-card home-card" href="#${escape(route)}"><span class="home-card-icon" aria-hidden="true">${glyph}</span>
     <div><h3>${escape(label)}</h3><span>${escape(detail)}</span></div><span class="home-card-arrow" aria-hidden="true">›</span></a>`;
   const layout = homeLayoutFor(team?.id);
   const sections = {
     summary: () => summary(issues),
     resources: () => homeResourcesSection(team),
     shortcuts: () => `<section class="directory-section home-section" aria-labelledby="home-work-title"><h2 id="home-work-title">${team ? 'Team work' : 'Workspace work'}</h2><div class="directory">
-    ${card('Issues', teamRoute || 'issues', '▤', `${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}`)}
-    ${card('Projects', team ? `${teamRoute}/projects` : 'projects', '◇', `${projects.length} ${projects.length === 1 ? 'project' : 'projects'}`)}
-    ${card('Documents', team ? `${teamRoute}/documents` : 'documents', '▤', 'Browse documents')}
-    ${card('Views', team ? `${teamRoute}/views` : 'views', '▱', `${views.length} saved`)}
-    ${team?.can_triage ? card('Triage', `triage/${team.id}`, '◇', `${teamQueue(team.id).filter(issue => !isSnoozed(issue.triage_snoozed_until)).length} awaiting review`) : ''}
-    ${!team && data.role !== 'guest' ? card('Initiatives', 'initiatives', '◈', `${data.initiatives.filter(item => !item.archived_at).length} initiatives`) : ''}
+    ${card('Issues', teamRoute || 'issues', icon('issues'), `${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}`)}
+    ${card('Projects', team ? `${teamRoute}/projects` : 'projects', icon('project'), `${projects.length} ${projects.length === 1 ? 'project' : 'projects'}`)}
+    ${card('Documents', team ? `${teamRoute}/documents` : 'documents', icon('document'), 'Browse documents')}
+    ${card('Views', team ? `${teamRoute}/views` : 'views', icon('views'), `${views.length} saved`)}
+    ${team?.can_triage ? card('Triage', `triage/${team.id}`, icon('triage'), `${teamQueue(team.id).filter(issue => !isSnoozed(issue.triage_snoozed_until)).length} awaiting review`) : ''}
+    ${!team && data.role !== 'guest' ? card('Initiatives', 'initiatives', icon('initiative'), `${data.initiatives.filter(item => !item.archived_at).length} initiatives`) : ''}
     </div></section>`,
     cycles: () => `<section class="directory-section home-section" aria-labelledby="home-cycles-title"><h2 id="home-cycles-title">Cycles</h2><div class="directory">
-      ${card('Current', `${teamRoute}/cycles/current`, '◷', current?.name || 'No current cycle')}
-      ${card('Upcoming', `${teamRoute}/cycles/upcoming`, '◷', upcoming?.name || 'No upcoming cycle')}
+      ${card('Current', `${teamRoute}/cycles/current`, icon('cycle'), current?.name || 'No current cycle')}
+      ${card('Upcoming', `${teamRoute}/cycles/upcoming`, icon('cycle'), upcoming?.name || 'No upcoming cycle')}
     </div></section>`,
     roster: () => homeRoster(team),
     teams: () => data.teams.length ? `<section class="directory-section home-section" aria-labelledby="home-teams-title"><h2 id="home-teams-title">Your teams</h2><div class="directory">
-      ${activeTeams().map(group => card(group.name, `team/${group.id}/home`, group.visibility === 'private' ? '◈' : '⚙', group.code)).join('')}
+      ${activeTeams().map(group => card(group.name, `team/${group.id}/home`, group.visibility === 'private' ? icon('lock') : icon('team'), group.code)).join('')}
     </div></section>` : '',
   };
   const visibleSections = layout.order.filter(section => !layout.hidden.includes(section))
@@ -3168,7 +3410,7 @@ function cycleDirectory(team) {
   if (!teams.some(group => cyclesFor(group.id).length)) return empty('No cycles yet', 'Scheduled cycles will appear here.');
   return teams.map(group => `<section class="directory-section">${team ? '' : `<h2><a href="#team/${group.id}/cycles">${escape(group.name)}</a></h2>`}<div class="directory">${cyclesFor(group.id).map(cycle => {
     const issues = issuesInCycle(cycle.id);
-    return `<a href="#cycles/${cycle.id}" class="directory-card cycle-card"><div class="card-heading"><span class="project-icon ${escape(group.color)}" aria-hidden="true">◷</span><span class="subtle-tag">${cycleState(cycle)}</span></div>
+    return `<a href="#cycles/${cycle.id}" class="directory-card cycle-card"><div class="card-heading"><span class="project-icon ${escape(group.color)}" aria-hidden="true">${icon('cycle')}</span><span class="subtle-tag">${cycleState(cycle)}</span></div>
       <h3>${escape(cycle.name)}</h3><p>${dateLabel(cycle.start_date)} – ${dateLabel(cycle.end_date, true)}</p>${progress(issues, rolloverFor(cycle.id), [group.id])}${cycleCapacity(cycle, issues)}</a>`;
   }).join('')}</div></section>`).join('');
 }
@@ -3362,49 +3604,107 @@ function dependencies() {
   return result;
 }
 
-function shownIssues(issueDependencies = dependencies()) {
-  const sort = issueOrdering();
-  const activity = tab === 'activity' && sort === 'activity' ? latestPersonalActivity() : null;
+// One test per field, used by quick filters and by nested conditions.
+function issueFilterTests(issueDependencies) {
   const day = today();
   const endOfWeek = new Date(Date.parse(day) + 7 * 86_400_000).toISOString().slice(0, 10);
-  const selectedLabel = filters.label && get('labels', filters.label);
-  const matchingProjects = filters.projectLabel && new Set(data.projects
-    .filter(project => matchesProjectLabel(project, filters.projectLabel)).map(project => project.id));
-  const assignee = resolvePersonFilter(filters.assignee, data.viewer);
-  const sharedLabelName = selectedLabel && !selectedLabel.archived_at && trackerTeamIds().length > 1 ? selectedLabel.name.toLowerCase() : null;
+  const severalTeams = trackerTeamIds().length > 1;
+  const person = value => resolvePersonFilter(value, data.viewer);
+  const labels = new Map();
+  const projects = new Map();
+  const remember = (cache, value, find) => {
+    if (!cache.has(value)) cache.set(value, find(value));
+    return cache.get(value);
+  };
+  const sharedLabelName = value => {
+    const label = get('labels', value);
+    return label && !label.archived_at && severalTeams ? label.name.toLowerCase() : null;
+  };
+  const labeledProjects = value => new Set(data.projects.filter(project => matchesProjectLabel(project, value)).map(project => project.id));
+  return {
+    status: (issue, value) => statusMatchesFilter(get('statuses', issue.status_id), value),
+    priority: (issue, value) => value === 'high' ? [1, 2].includes(issue.priority) : issue.priority === Number(value),
+    assignee: (issue, value) => (issue.assignee_id || 'none') === person(value),
+    creator: (issue, value) => issue.creator_id === person(value),
+    label: (issue, value) => {
+      if (value === 'none') return !labelsFor(issue).length;
+      const shared = remember(labels, value, sharedLabelName);
+      return labelsFor(issue).some(label => label.id === value || shared && !label.archived_at && label.name.toLowerCase() === shared);
+    },
+    team: (issue, value) => issue.team_id === value,
+    project: (issue, value) => (issue.project_id || 'none') === value,
+    projectLabel: (issue, value) => remember(projects, value, labeledProjects).has(issue.project_id),
+    milestone: (issue, value) => (issue.milestone_id || 'none') === value,
+    cycle: (issue, value) => (issue.cycle_id || 'none') === value,
+    template: (issue, value) => issue.template_id === value,
+    estimate: (issue, value) => Boolean(get('teams', issue.team_id)?.estimate_enabled)
+      && (value === 'none' ? issue.estimate === null : issue.estimate === Number(value)),
+    due: (issue, value) => value === 'overdue' ? Boolean(overdue(issue, day))
+      : value === 'week' ? isOpen(issue) && issue.due_date >= day && issue.due_date <= endOfWeek : !issue.due_date,
+    dependency: (issue, value) => issueDependencies[value].has(issue.id),
+  };
+}
+
+function shownIssues(issueDependencies = dependencies(), rules = filters.rules) {
+  const day = today();
+  const advanced = filters.query && filters.querySyntax === 'operators' ? workspaceSearchQuery(filters.query) : null;
+  const tests = issueFilterTests(issueDependencies);
+  const quick = Object.keys(tests).filter(field => filters[field]);
   return baseIssues().filter(issue => {
     const status = get('statuses', issue.status_id);
     return (tab !== 'active' || activeStatus(status))
       && (tab !== 'backlog' || status.category === 'backlog')
-      && statusMatchesFilter(status)
-      && (!filters.priority || (filters.priority === 'high' ? [1, 2].includes(issue.priority) : issue.priority === Number(filters.priority)))
-      && (!assignee || (issue.assignee_id || 'none') === assignee)
-      && (!filters.label || labelsFor(issue).some(label => label.id === filters.label || sharedLabelName && !label.archived_at && label.name.toLowerCase() === sharedLabelName))
-      && (!filters.project || issue.project_id === filters.project)
-      && (!matchingProjects || matchingProjects.has(issue.project_id))
-      && (!filters.milestone || issue.milestone_id === filters.milestone)
-      && (!filters.cycle || issue.cycle_id === filters.cycle)
-      && (!filters.template || issue.template_id === filters.template)
-      && (!filters.estimate || get('teams', issue.team_id)?.estimate_enabled &&
-        (filters.estimate === 'none' ? issue.estimate === null : issue.estimate === Number(filters.estimate)))
-      && (!filters.dependency || issueDependencies[filters.dependency].has(issue.id))
-      && (filters.due !== 'overdue' || overdue(issue, day))
-      && (filters.due !== 'week' || isOpen(issue) && issue.due_date >= day && issue.due_date <= endOfWeek)
-      && (filters.due !== 'none' || !issue.due_date)
-      && (!filters.query || matchesSearch(issue, filters.query));
-  }).sort((a, b) => {
-    if (activity) return activityOrder(activity.get(a.id), activity.get(b.id));
-    if (sort === 'manual') return a.manual_rank - b.manual_rank;
-    if (sort === 'updated') return b.updated_at.localeCompare(a.updated_at);
-    if (sort === 'newest') return b.created_at.localeCompare(a.created_at);
-    if (sort === 'title') return a.title.localeCompare(b.title);
-    if (sort === 'due') return (a.due_date || '9999').localeCompare(b.due_date || '9999') || a.title.localeCompare(b.title);
-    return (a.priority || 5) - (b.priority || 5) || b.updated_at.localeCompare(a.updated_at);
-  });
+      && quick.every(field => tests[field](issue, filters[field]))
+      && (!rules || matchesFilterRules(rules, (field, value) => tests[field](issue, value)))
+      && (!filters.query || (advanced ? matchesSearchProperties('issues', issue, advanced.operators, day)
+        && matchesTerms(issueSearchText(issue), advanced.terms) : matchesSearch(issue, filters.query)));
+  }).sort(issueComparator());
 }
 
 function issueOrdering() {
   return filters.sort || (tab === 'activity' ? 'activity' : layout === 'board' ? 'manual' : 'priority');
+}
+
+function issueComparator() {
+  const sort = issueOrdering();
+  const direction = filters.sortDirection === 'reverse' ? -1 : 1;
+  if (sort === 'manual') return (a, b) => a.manual_rank - b.manual_rank;
+  if (sort === 'activity' && tab === 'activity') {
+    const activity = latestPersonalActivity();
+    return (a, b) => direction * activityOrder(activity.get(a.id), activity.get(b.id));
+  }
+  const status = sort === 'status' ? new Map(data.statuses.map(item => [item.id, item])) : null;
+  const links = new Map();
+  if (sort === 'links') {
+    for (const { source_id, target_id } of data.issueRelations) {
+      if (!links.has(source_id)) links.set(source_id, new Set());
+      if (!links.has(target_id)) links.set(target_id, new Set());
+      links.get(source_id).add(target_id);
+      links.get(target_id).add(source_id);
+    }
+  }
+  const updated = (a, b) => b.updated_at.localeCompare(a.updated_at);
+  const priority = (a, b) => a.priority - b.priority;
+  const title = (a, b) => a.title.localeCompare(b.title);
+  const comparators = {
+    updated, priority, title,
+    newest: (a, b) => b.created_at.localeCompare(a.created_at),
+    due: (a, b) => (a.due_date || '').localeCompare(b.due_date || ''),
+    status: (a, b) => sortStatuses(status.get(a.status_id), status.get(b.status_id)),
+    links: (a, b) => (links.get(b.id)?.size || 0) - (links.get(a.id)?.size || 0),
+  };
+  const compare = Object.hasOwn(comparators, sort) ? comparators[sort] : priority;
+  return (a, b) => {
+    if (sort === 'due') {
+      const unset = Number(!a.due_date) - Number(!b.due_date);
+      if (unset) return unset;
+    }
+    if (compare === priority) {
+      const unset = Number(!a.priority) - Number(!b.priority);
+      if (unset) return unset;
+    }
+    return direction * compare(a, b) || (sort === 'due' ? title(a, b) : 0) || updated(a, b) || a.identifier.localeCompare(b.identifier);
+  };
 }
 
 function canReorderIssue(issue) {
@@ -3418,8 +3718,8 @@ function trackerTeamIds() {
     : page === 'projects' ? projectIssueTeams(id).filter(candidate => !team || candidate.id === team).map(candidate => candidate.id) : data.teams.map(team => team.id);
 }
 
-function statusMatchesFilter(status) {
-  return !filters.status || status.name === filters.status || `id:${status.id}` === filters.status;
+function statusMatchesFilter(status, value = filters.status) {
+  return !value || status.name === value || `id:${status.id}` === value;
 }
 
 function lanes() {
@@ -3477,15 +3777,20 @@ function renderIssuePage(container, title, view, projectTracker = false) {
           <button type="button" class="view-control" data-action="find-in-view" aria-label="Find in view" aria-expanded="${viewSearchOpen}" aria-controls="issue-search-bar" title="Find in view"><span class="search-icon" aria-hidden="true"></span></button>
           <button type="button" class="view-control" popovertarget="property-filters" aria-label="Filters" title="Filters"><span class="filter-glyph" aria-hidden="true"></span><span id="filter-count" class="count-badge" hidden></span></button>
           <section class="toolbar-popover" id="property-filters" popover aria-label="Issue filters"><div class="popover-header"><strong>Filters</strong><button data-action="clear-filters" class="text-button" id="clear-filters">Clear all</button></div>
-            <div class="filter-fields">${Object.entries(filterDefinitions()).map(([key, [name, items]]) => filterField(key, name, items, 'Any')).join('')}</div></section>
+            <div class="filter-fields">${Object.entries(filterDefinitions()).map(([key, [name, items]]) => filterField(key, name, items, 'Any')).join('')}</div>
+            <button type="button" class="button compact advanced-filter" data-action="edit-filter-rules">Advanced filter…</button></section>
           <button type="button" class="view-control" popovertarget="display-options" aria-label="Display" title="Display"><span class="display-glyph" aria-hidden="true"></span></button>
           <section class="toolbar-popover" id="display-options" popover aria-label="Display options"><div class="popover-header"><strong>Display</strong></div><div class="filter-fields">
             <div class="segmented" aria-label="Layout"><button title="List layout" aria-pressed="${layout === 'list'}" data-layout="list"><span aria-hidden="true">▤</span> List</button><button title="Board layout" aria-pressed="${layout === 'board'}" data-layout="board"><span aria-hidden="true">▥</span> Board</button></div>
             ${filterField('group', 'Group by', [...issueGroupOptions(), { id: 'none', name: 'None' }], tab === 'activity' ? 'None (default)' : 'Status (default)')}
             ${layout === 'board' ? swimlaneField() : ''}
-            ${filterField('sort', 'Sort by', [{ id: 'manual', name: 'Manual' }, { id: 'priority', name: 'Priority' }, { id: 'updated', name: 'Recently updated' }, { id: 'newest', name: 'Newest' }, { id: 'title', name: 'Title' }, { id: 'due', name: 'Due date' }],
+            ${filterField('sort', 'Sort by', issueSortFields,
               tab === 'activity' ? 'My latest activity' : layout === 'board' ? 'Manual (default)' : 'Priority (default)')}
+            <label><span>Sort direction</span><select data-filter="sortDirection" class="filter-select" ${issueOrdering() === 'manual' ? 'disabled' : ''}>
+              ${placeholder('Default', [{ id: 'reverse', name: 'Reverse' }], filters.sortDirection || '')}</select></label>
             ${displayFields()}
+            ${layout === 'board' && (issueGrouping() !== 'none' || issueSwimlane())
+              ? '<button type="button" class="button compact" data-action="arrange-issue-lanes">Arrange lanes</button>' : ''}
             ${workList ? overview : ''}
             ${!view ? '<button class="button compact" data-action="save-view">Save view</button>' : ''}
             ${view ? '<button type="button" class="button compact" data-action="reset-issue-view">Reset to saved settings</button>' : ''}
@@ -3495,6 +3800,11 @@ function renderIssuePage(container, title, view, projectTracker = false) {
       </div>
       <div class="filter-bar" id="issue-search-bar" ${viewSearchOpen ? '' : 'hidden'}>
         <label class="filter-query"><span class="search-icon" aria-hidden="true"></span><span class="visually-hidden">Find in view</span><input id="issue-query" type="search" placeholder="Find in view…" maxlength="160" value="${escape(filters.query || '')}"></label>
+        <label class="issue-query-mode"><span class="visually-hidden">Find in view mode</span><select id="issue-query-mode" class="filter-select">${options([
+          { id: '', name: 'Text' }, { id: 'operators', name: 'Operators' },
+        ], filters.querySyntax || '')}</select></label>
+        <button type="button" class="button compact" popovertarget="issue-query-syntax">Syntax</button>
+        <div id="issue-query-syntax" popover><p><code>status:todo status:"In progress" -label:bug</code></p><p><code>due:overdue</code>, <code>due:week</code>, <code>due:2026-12-30</code>, <code>-has:assignee</code>, <code>priority:urgent</code> and <code>assignee:me</code> work in Operators mode. Repeat a field to match any of its values.</p></div>
         <span class="result-count" id="result-count" aria-live="polite"></span>
       </div>
       <div id="active-filters" class="active-filters" hidden></div>
@@ -3505,17 +3815,110 @@ function renderIssuePage(container, title, view, projectTracker = false) {
   renderResults();
 }
 
+function issueDisplayConfig() {
+  const config = savedView()?.config || teamIssueLanding(currentRoute())?.view?.config;
+  return config?.layout ? config : null;
+}
+
 function displayPreferences() {
+  if (issueDisplayDraft) return issueDisplayDraft;
+  const config = issueDisplayConfig();
+  if (config?.display) return config.display;
   try {
-    return JSON.parse(localStorage.getItem(`relay-display:${data.viewer}:${scope}`)) || {};
+    return issueDisplaySettings(JSON.parse(localStorage.getItem(`relay-display:${data.viewer}:${scope}`)));
   } catch { return {}; }
+}
+
+function saveIssueDisplay(preferences) {
+  const display = issueDisplaySettings(preferences);
+  if (issueDisplayConfig()) issueDisplayDraft = display;
+  else localStorage.setItem(`relay-display:${data.viewer}:${scope}`, JSON.stringify(display));
+}
+
+function issuePropertyVisible(fields, key) {
+  if (key === 'status') return fields.status ?? (issueGrouping() !== 'status' && issueSwimlane() !== 'status');
+  return fields[key] ?? (key !== 'cycle' && key !== 'milestone');
 }
 
 function displayFields() {
   const fields = displayPreferences();
-  const properties = Object.entries(displayProperties).filter(([key]) => key !== 'estimate' || trackerTeamIds().some(id => get('teams', id)?.estimate_enabled));
-  return `<fieldset class="display-fields"><legend>Properties</legend>${properties.map(([key, name]) => `<label>${name}<input type="checkbox" data-display="${key}" ${fields[key] === false ? '' : 'checked'}></label>`).join('')}</fieldset>
+  const properties = Object.entries(issueDisplayProperties).filter(([key]) => (layout === 'board' || !boardOnlyProperties.includes(key))
+    && (key !== 'estimate' || trackerTeamIds().some(id => get('teams', id)?.estimate_enabled)));
+  return `<fieldset class="display-fields"><legend>Properties</legend>${properties.map(([key, name]) => `<label>${name}<input type="checkbox" data-display="${key}" ${issuePropertyVisible(fields, key) ? 'checked' : ''}></label>`).join('')}</fieldset>
     <label class="display-empty">Show empty groups<input type="checkbox" data-display="empty" ${(fields.empty ?? layout === 'board') ? 'checked' : ''}></label>`;
+}
+
+function arrangeIssueLanes() {
+  const display = displayPreferences();
+  const columns = issueGrouping();
+  const swimlanes = issueSwimlane();
+  const axes = [
+    ['columnOrder', 'Columns', columns === 'none' ? '' : columns],
+    ['swimlaneOrder', 'Swimlanes', swimlanes],
+  ].filter(([, , group]) => group).map(([key, label, group]) =>
+    ({ key, label, group, lanes: orderIssueLanes(groupedIssues([], group), display[key]?.[group]) }));
+  openForm('Arrange lanes', 'issue-lane-order', '<div data-lane-order></div>', 'Apply order');
+  editing.laneAxes = axes;
+  editing.laneOrderChanged = new Set();
+  renderLaneOrder();
+}
+
+function renderLaneOrder(focus) {
+  const panel = formDialog.querySelector('[data-lane-order]');
+  panel.innerHTML = editing.laneAxes.map(({ key, label, lanes }) => `<section aria-label="${label}"><h3>${label}</h3>
+    <ol class="settings-list issue-lane-order">${lanes.map((lane, index) => `<li>
+      <span>${escape(lane.name)}</span><div class="settings-actions">${[-1, 1].map(step => `<button type="button" class="button compact"
+        data-action="shift-issue-lane" data-axis="${key}" data-key="${escape(lane.key)}" data-step="${step}"
+        aria-label="Move ${escape(lane.name)} ${step < 0 ? 'earlier' : 'later'}" ${!lanes[index + step] ? 'disabled' : ''}>${step < 0 ? 'Earlier' : 'Later'}</button>`).join('')}</div></li>`).join('')}</ol>
+    <button type="button" class="text-button" data-action="reset-issue-lanes" data-axis="${key}">Reset ${label.toLowerCase()}</button></section>`).join('');
+  if (!focus) return;
+  const buttons = [...panel.querySelectorAll('button')].filter(button => !button.disabled && button.dataset.axis === focus.axis);
+  (buttons.find(button => button.dataset.key === focus.key && button.dataset.step === focus.step)
+    || buttons.find(button => button.dataset.key === focus.key) || buttons.at(-1))?.focus();
+}
+
+function shiftIssueLane(control) {
+  const axis = editing.laneAxes.find(axis => axis.key === control.dataset.axis);
+  if (!axis) return;
+  const reset = control.dataset.action === 'reset-issue-lanes';
+  if (reset) axis.lanes = groupedIssues([], axis.group);
+  else {
+    const index = axis.lanes.findIndex(lane => lane.key === control.dataset.key);
+    const to = index + Number(control.dataset.step);
+    if (index < 0 || !axis.lanes[to]) return;
+    [axis.lanes[index], axis.lanes[to]] = [axis.lanes[to], axis.lanes[index]];
+  }
+  axis.reset = reset;
+  editing.laneOrderChanged.add(axis.key);
+  renderLaneOrder(control.dataset);
+}
+
+function submitIssueLaneOrder() {
+  const display = { ...displayPreferences() };
+  for (const { key, group, lanes, reset } of editing.laneAxes) {
+    if (!editing.laneOrderChanged.has(key)) continue;
+    const orders = { ...display[key] };
+    if (reset) delete orders[group];
+    else {
+      const known = new Set(lanes.flatMap(lane => lane.orderKeys || [lane.key]));
+      const next = lanes.flatMap(lane => lane.orderKeys || [lane.key]);
+      const prior = orders[group] || [];
+      const replacements = next.filter(id => prior.includes(id));
+      // Preserve positions for lanes omitted by the active filters.
+      const merged = prior.map(id => known.has(id) ? replacements.shift() : id);
+      for (const id of next) {
+        if (merged.includes(id)) continue;
+        const later = next.slice(next.indexOf(id) + 1).find(key => merged.includes(key));
+        merged.splice(later ? merged.indexOf(later) : merged.length, 0, id);
+      }
+      orders[group] = merged;
+    }
+    display[key] = orders;
+  }
+  saveIssueDisplay(display);
+  formDialog.close();
+  renderResults();
+  main.querySelector('[popovertarget="display-options"]')?.focus();
 }
 
 function filterDefinitions() {
@@ -3572,19 +3975,75 @@ function renderFilterChips() {
   const active = Object.entries(filterDefinitions()).filter(([key]) => filters[key]);
   const count = document.querySelector('#filter-count');
   const chips = document.querySelector('#active-filters');
-  count.hidden = !active.length;
-  count.textContent = active.length;
-  chips.hidden = !active.length;
+  const total = active.length + Number(Boolean(filters.query)) + Number(Boolean(filters.rules));
+  count.hidden = !total;
+  count.textContent = total;
+  chips.hidden = !total;
   chips.innerHTML = active.map(([key, [name, items]]) => {
     const value = items.find(item => String(item.id) === filters[key])?.name || filters[key];
     return `<button class="filter-chip" data-action="remove-filter" data-key="${key}" aria-label="Remove ${escape(name.toLowerCase())} filter"><span>${name}</span> ${escape(value)} <span aria-hidden="true">×</span></button>`;
   }).join('');
-  document.querySelector('#clear-filters').hidden = !active.length && !filters.query;
+  if (filters.query) chips.insertAdjacentHTML('beforeend', `<button class="filter-chip" data-action="remove-filter" data-key="query" aria-label="Remove search filter" title="${escape(filters.query)}"><span>${filters.querySyntax === 'operators' ? 'Operators' : 'Search'}</span> <span class="filter-query-value">${escape(filters.query)}</span> <span aria-hidden="true">×</span></button>`);
+  if (filters.rules) {
+    const text = describeFilterRules(filters.rules, filterValueNames());
+    chips.insertAdjacentHTML('beforeend', `<span class="filter-chip filter-rules-chip"><button type="button" data-action="edit-filter-rules" aria-label="Edit advanced filter: ${escape(text)}" title="${escape(text)}">${escape(text)}</button>
+      <button type="button" data-action="remove-filter-rules" aria-label="Remove advanced filter">×</button></span>`);
+  }
+  document.querySelector('#clear-filters').hidden = !total;
+}
+
+// Quick filter fields plus the ones only nested conditions offer.
+function filterRuleFields() {
+  const fields = filterDefinitions();
+  const teams = trackerTeamIds();
+  const none = name => ({ id: 'none', name });
+  return { ...fields, creator: ['Creator', [{ id: currentUserFilter, name: 'Me' }, ...data.people]],
+    label: ['Label', [none('No label'), ...fields.label[1]]], milestone: ['Milestone', [none('No milestone'), ...fields.milestone[1]]],
+    project: ['Project', [none('No project'), ...fields.project[1]]], cycle: ['Cycle', [none('No cycle'), ...fields.cycle[1]]],
+    ...(teams.length > 1 ? { team: ['Team', data.teams.filter(team => teams.includes(team.id))] } : {}) };
+}
+
+function filterValueNames(fields = filterRuleFields()) {
+  const names = new Map(Object.entries(fields).map(([field, [, items]]) => [field, new Map(items.map(item => [String(item.id), item.name]))]));
+  return (field, value) => {
+    const name = names.get(field)?.get(value);
+    if (name) return name;
+    if (field === 'status') {
+      const status = value.startsWith('id:') ? get('statuses', value.slice(3)) : { name: value };
+      if (status) return status.name;
+    }
+    return get({ label: 'labels', team: 'teams' }[field] || 'projects', value)?.name || `Unavailable ${issueFilterFields[field].toLowerCase()}`;
+  };
+}
+
+function filterRulesForm() {
+  const fields = filterRuleFields();
+  const others = Object.keys(filterDefinitions()).some(key => filters[key]) || filters.query;
+  openForm('Advanced filter', 'filter-rules', `<div id="filter-rules-editor"></div>
+    ${others ? '<p class="field-hint">Your other filters stay on. Issues must match those too.</p>' : ''}<p class="filter-match" role="status"></p>`, 'Apply filter');
+  formDialog.classList.add('filter-dialog');
+  const issueDependencies = dependencies();
+  const editor = connectFilterEditor(formDialog.querySelector('#filter-rules-editor'), filters.rules, {
+    fields, valueName: filterValueNames(fields),
+    onChange: () => {
+      const count = shownIssues(issueDependencies, editor.value()).length;
+      formDialog.querySelector('.filter-match').textContent = `${count} matching ${count === 1 ? 'issue' : 'issues'}`;
+    },
+  });
+  editing.rules = editor;
+}
+
+function setFilterRules(rules) {
+  const { rules: _previous, ...rest } = filters;
+  filters = rules ? { ...rest, rules } : rest;
+  renderResults();
+  main.querySelector('[popovertarget="property-filters"]')?.focus();
 }
 
 function issueGroupOptions() {
   const { page, id } = context();
   return [{ id: 'status', name: 'Status' }, { id: 'assignee', name: 'Assignee' }, { id: 'priority', name: 'Priority' }, { id: 'team', name: 'Team' },
+    { id: 'project', name: 'Project' }, { id: 'cycle', name: 'Cycle' },
     ...(page === 'projects' && id ? [{ id: 'milestone', name: 'Milestone' }] : [])];
 }
 
@@ -3602,6 +4061,8 @@ function issueSwimlane() {
 function groupedIssues(issues, group = issueGrouping()) {
   if (group === 'none') return [{ key: 'all', name: 'Issues', issues }];
   if (group === 'status') {
+    const teamIds = new Set(trackerTeamIds());
+    const statusKeys = Map.groupBy(data.statuses.filter(item => teamIds.has(item.team_id)), statusLaneKey);
     const exactStatus = filters.status?.startsWith('id:') && get('statuses', filters.status.slice(3));
     const filterName = exactStatus?.name || filters.status;
     const groups = lanes().filter(status => (!filters.status || filterName === status.name)
@@ -3614,7 +4075,8 @@ function groupedIssues(issues, group = issueGrouping()) {
       const key = statusLaneKey(status);
       const duplicateName = groups.some(other => other !== status && other.name === status.name);
       const name = duplicateName ? `${status.name} · ${workflowCategories.find(category => category.id === status.category)?.name}` : status.name;
-      return { key, name, category: status.category, icon: statusIcon(status), issues: issues.filter(issue => statusLaneKey(get('statuses', issue.status_id)) === key) };
+      return { key, name, orderKeys: statusKeys.get(key).map(item => item.id),
+        category: status.category, icon: statusIcon(status), issues: issues.filter(issue => statusLaneKey(get('statuses', issue.status_id)) === key) };
     });
   }
   if (group === 'assignee') {
@@ -3632,6 +4094,25 @@ function groupedIssues(issues, group = issueGrouping()) {
     return milestones.filter(milestone => !filters.milestone || milestone.id === filters.milestone)
       .map(milestone => ({ key: milestone.id, name: milestone.name, target: milestone.target_date, issues: byMilestone.get(milestone.id) || [] }));
   }
+  if (group === 'project' || group === 'cycle') {
+    const field = `${group}_id`;
+    const members = Map.groupBy(issues, issue => issue[field] || 'none');
+    const teams = new Set(trackerTeamIds());
+    const { page, id } = context();
+    const forced = page === (group === 'project' ? 'projects' : 'cycles') ? id : null;
+    const selected = forced || filters[group];
+    const projectIds = group === 'project' && new Set(data.projectTeams.filter(link => teams.has(link.team_id)).map(link => link.project_id));
+    const pool = group === 'cycle' ? data.cycles.filter(cycle => teams.has(cycle.team_id)) : data.projects.filter(project => projectIds.has(project.id));
+    const included = pool.filter(item => (!selected || item.id === selected) && (!item.archived_at || item.id === selected || members.has(item.id)));
+    if (group === 'project') included.sort((a, b) => a.name.localeCompare(b.name));
+    else included.sort((a, b) => b.start_date.localeCompare(a.start_date) || a.name.localeCompare(b.name));
+    const names = Map.groupBy(included, item => item.name);
+    return [...included, ...(!selected ? [{ id: 'none', name: `No ${group}` }] : [])].map(item => ({
+      key: item.id, name: group === 'cycle' && names.get(item.name)?.length > 1
+        ? `${item.name} · ${get('teams', item.team_id)?.name || ''}` : item.name,
+      issues: members.get(item.id) || [],
+    }));
+  }
   return data.teams.map(team => ({ key: team.id, name: team.name, issues: issues.filter(issue => issue.team_id === team.id) }));
 }
 
@@ -3639,6 +4120,18 @@ function renderSelection(issues, redraw = false) {
   const bulk = document.querySelector('#bulk-actions');
   const selectAll = document.querySelector('#select-all');
   const chosen = issues.filter(issue => selection.has(issue.id));
+  const checkboxes = chosen.length || redraw ? main.querySelectorAll('[data-select-issue-group]') : [];
+  if (checkboxes.length) {
+    const groups = chosen.length ? new Map(groupedIssues(issues, issueSwimlane() || issueGrouping()).map(group => [group.key, group.issues])) : null;
+    for (const input of checkboxes) {
+      const members = groups?.get(input.value) || [];
+      const count = members.filter(issue => selection.has(issue.id)).length;
+      input.checked = Boolean(members.length && count === members.length);
+      input.indeterminate = count > 0 && count < members.length;
+      const summary = input.closest('.issue-group-selection').querySelector('.group-selection-count');
+      summary.textContent = count ? `${count} selected` : '';
+    }
+  }
   if (selectAll) {
     selectAll.closest('label').hidden = !chosen.length;
     selectAll.checked = Boolean(issues.length && chosen.length === issues.length);
@@ -3652,19 +4145,26 @@ function renderSelection(issues, redraw = false) {
   }
   bulk.hidden = !chosen.length;
   if (!chosen.length) return;
+  const visible = new Set(visibleIssueLinks().map(link => link.dataset.issueLink));
+  const collapsed = chosen.filter(issue => !visible.has(issue.id)).length;
   const statuses = lanes().filter(status => status.category !== 'triage' && chosen.every(issue => !issue.is_duplicate && !awaitingTriage(issue)
     && statusesFor(issue.team_id).some(candidate => statusLaneKey(candidate) === statusLaneKey(status))));
   const assignees = data.people.filter(person => chosen.every(issue => data.assignable[issue.team_id]?.includes(person.id)));
   const cycles = cyclesFor(chosen[0].team_id).filter(cycle => chosen.every(issue => cycleAssignmentAllowed(issue, cycle)));
   const cycleChoices = [...(chosen.some(issue => issue.cycle_id) ? [{ id: 'none', name: 'No cycle' }] : []), ...cycles];
   const archive = context().page === 'archive';
-  bulk.querySelector('.bulk-controls').innerHTML = `<strong role="status">${chosen.length} selected</strong>${archive ? '' : `
+  bulk.querySelector('.bulk-controls').innerHTML = `<strong role="status">${chosen.length} selected${collapsed ? ` <span class="muted">· ${collapsed} collapsed</span>` : ''}</strong>
+    ${collapsed ? '<button type="button" class="text-button" data-action="clear-collapsed-selection">Deselect collapsed</button>' : ''}${archive ? '' : `
     ${statuses.length ? `<select data-bulk="status" aria-label="Change status of selected issues">${placeholder('Status', statuses.map(status => ({ id: status.name, name: status.name })))}</select>` : ''}
     <select data-bulk="priority" aria-label="Change priority of selected issues">${placeholder('Priority', priorityNames.map((name, id) => ({ id, name })))}</select>
     <select data-bulk="assignee_id" aria-label="Assign selected issues">${placeholder('Assignee', [{ id: 'none', name: 'Unassigned' }, ...assignees])}</select>
     ${cycleChoices.length ? `<select data-bulk="cycle_id" aria-label="Change cycle of selected issues">${placeholder('Cycle', cycleChoices)}</select>` : ''}
+    ${chosen.every(issue => !issueReadOnly(issue)) ? '<button type="button" class="button compact" data-action="edit-selected-issues">Edit properties</button>' : ''}
     ${moveDestinations(chosen).length ? '<button type="button" class="button compact" data-action="move-selected-issues">Move</button>' : ''}`}
+    <button type="button" class="button compact" data-action="bulk-issue-subscription" data-subscribed="true" ${chosen.every(issue => data.subscriptions.includes(issue.id)) ? 'disabled' : ''}>Subscribe</button>
+    <button type="button" class="button compact" data-action="bulk-issue-subscription" data-subscribed="false" ${chosen.every(issue => !data.subscriptions.includes(issue.id)) ? 'disabled' : ''}>Unsubscribe</button>
     <button class="button compact" data-action="bulk-archive">${archive ? 'Restore' : 'Archive'}</button>
+    ${data.role !== 'guest' && chosen.every(issue => !issueInRetiredTeam(issue)) ? '<button type="button" class="button compact delete-issue-action" data-action="delete-selected-issues">Delete</button>' : ''}
     <button class="text-button" data-action="clear-selection">Clear selection</button>`;
 }
 
@@ -3672,7 +4172,9 @@ function renderResults() {
   const results = document.querySelector('#issue-results');
   if (!results) return displayQueue();
   const previousBoard = results.querySelector('.board');
+  const focusedBoard = previousBoard === document.activeElement;
   const scrollLeft = previousBoard?.scrollLeft;
+  const scrollTop = previousBoard?.scrollTop;
   const planning = document.querySelector('#planning-progress');
   if (planning) planning.innerHTML = planningProgress();
   const issueDependencies = dependencies();
@@ -3685,58 +4187,69 @@ function renderResults() {
   document.querySelector('#result-count').textContent = `${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}`;
   const board = layout === 'board';
   const display = displayPreferences();
-  for (const key of Object.keys(displayProperties)) results.classList.toggle(`hide-${key}`, display[key] === false);
+  for (const key of Object.keys(issueDisplayProperties)) results.classList.toggle(`hide-${key}`, display[key] === false);
   const showEmpty = display.empty ?? board;
   if (!issues.length && !showEmpty && !quickIssue) {
-    const unfilteredActivity = tab === 'activity' && !Object.entries(filters).some(([key, value]) => !['sort', 'group', 'swimlane'].includes(key) && value);
+    const unfilteredActivity = tab === 'activity' && !Object.entries(filters).some(([key, value]) => !['sort', 'sortDirection', 'group', 'swimlane', 'querySyntax'].includes(key) && value);
     results.innerHTML = unfilteredActivity ? empty('No issue activity yet', 'Issues you create, update, or comment on will appear here.')
       : empty('No issues found', context().page === 'archive' ? 'Archived issues will appear here.' : 'Adjust your filters or create a new issue.');
     renderSelection(issues);
     renderPreview();
     return;
   }
-  const groups = groupedIssues(issues).filter(group => showEmpty || group.issues.length || quickIssue?.key === group.key);
   const groupType = issueGrouping();
+  const eligible = groupedIssues(issues).filter(group => showEmpty || group.issues.length || quickIssue?.key === group.key);
+  const groups = board ? orderIssueLanes(eligible, display.columnOrder?.[groupType]) : eligible;
   const swimlane = issueSwimlane();
-  const canDrop = board && [groupType, swimlane].some(type => ['status', 'assignee', 'priority', 'milestone'].includes(type))
+  const canDrop = board && [groupType, swimlane].some(type => ['status', 'assignee', 'priority', 'milestone', 'project', 'cycle'].includes(type))
     && (groupType !== 'milestone' || !context().item?.archived_at);
-  const view = { groupType, swimlane, canDrop, board, blocked: issueDependencies.blocked };
+  const view = { groupType, swimlane, canDrop, board, display, blocked: issueDependencies.blocked };
   if (!groups.length) results.innerHTML = empty('No matching groups', 'Adjust your filters to show issues.');
   else if (swimlane) results.innerHTML = renderIssueSwimlanes(issues, groups, view, showEmpty);
-  else results.innerHTML = `<div class="${board ? 'board' : 'issue-list'}" data-grouping="${groupType}">
+  else results.innerHTML = `<div class="${board ? 'board' : 'issue-list'}" data-grouping="${groupType}" ${board ? 'role="region" tabindex="0" aria-label="Issue board"' : ''}>
     ${groups.map(group => renderIssueLane(group, view)).join('')}</div>`;
   const nextBoard = board ? results.querySelector('.board') : null;
+  if (nextBoard) nextBoard.dataset.boardScope = scope;
   if (nextBoard?.dataset.columnCount) nextBoard.style.setProperty('--issue-board-columns', nextBoard.dataset.columnCount);
   if (nextBoard && previousBoard?.dataset.grouping === groupType && (previousBoard.dataset.swimlaneGroup || '') === swimlane) {
     nextBoard.scrollLeft = scrollLeft;
+    nextBoard.scrollTop = scrollTop;
+    if (focusedBoard) nextBoard.focus({ preventScroll: true });
   }
   renderSelection(issues);
   renderPreview();
 }
 
 function renderIssueLane(group, view, row) {
-  const { groupType, swimlane, canDrop, board, blocked } = view;
+  const { groupType, swimlane, canDrop, board, display, blocked } = view;
   const rowKey = row?.key ?? '';
   const collapsed = !board && collapsedGroups.has(JSON.stringify([scope, groupType, group.key]));
   const title = row ? '' : board ? `<h2>${escape(group.name)}</h2><span class="lane-count">${group.issues.length}</span>`
     : `<h2><button type="button" class="lane-toggle" data-action="toggle-group" data-key="${escape(group.key)}" aria-expanded="${!collapsed}"><span aria-hidden="true" class="lane-chevron"></span>${group.icon || ''}<span>${escape(group.name)}</span><span class="lane-count">${group.issues.length}</span></button></h2>`;
-  const teams = groupType === 'milestone' || groupType === 'status' && group.category !== 'triage' ? quickIssueTeams(group.key, rowKey) : [];
+  const teams = ['milestone', 'project', 'cycle'].includes(groupType) || groupType === 'status' && group.category !== 'triage'
+    ? quickIssueTeams(group.key, rowKey) : [];
   const add = teams.length > 0;
   const inline = add && quickIssue?.key === group.key && (quickIssue.rowKey ?? '') === rowKey ? quickIssueForm(group, teams) : '';
   const anchor = inline && group.issues.some(issue => issue.id === quickIssue.after) ? quickIssue.after : null;
   const quickAttributes = `data-key="${escape(group.key)}" data-swimlane-key="${escape(rowKey)}"`;
   return `<section class="lane ${board ? 'board-lane' : ''}" data-issue-lane ${canDrop ? `data-lane="${escape(group.key)}" data-swimlane-key="${escape(rowKey)}"` : ''}
     ${row ? `aria-label="${escape(row.name)} · ${escape(group.name)}"` : ''}>
-    ${row || groupType === 'none' && !board ? '' : `<div class="lane-title">${board ? group.icon || '' : ''}${title}
+    ${row || groupType === 'none' && !board ? '' : `<div class="lane-title">${issueGroupSelection(group)}${board ? group.icon || '' : ''}${title}
       ${group.target ? `<time class="milestone-date" datetime="${escape(group.target)}" title="Target ${dateLabel(group.target, true)}">${dateLabel(group.target)}</time>` : ''}
-      ${add ? `<button type="button" class="lane-add" data-action="add-to-group" ${quickAttributes} aria-label="Add issue to ${escape(group.name)}" title="Add issue">${icon('plus')}</button>` : ''}</div>`}
+      ${add ? `<button type="button" class="lane-add" data-action="${board ? 'add-to-group' : 'quick-add-issue'}" ${quickAttributes} aria-label="Add issue to ${escape(group.name)}" title="Add issue">${icon('plus')}</button>` : ''}</div>`}
     <div class="lane-issues" ${collapsed ? 'hidden' : ''}>${group.issues.map(issue => {
-      const card = board ? boardCard(issue, canDrop, blocked.has(issue.id)) : issueRow(issue, blocked.has(issue.id));
+      const card = board ? boardCard(issue, canDrop, blocked.has(issue.id), display) : issueRow(issue, blocked.has(issue.id));
       return card + (issue.id === anchor ? inline : '');
     }).join('')}${!group.issues.length && !inline && !swimlane ? '<p class="empty-lane">No issues</p>' : ''}
     ${inline && !anchor ? inline : ''}
-    ${add && !inline ? `<button type="button" class="lane-quick-add" data-action="quick-add-issue" ${quickAttributes}
+    ${add && !inline && (board || !group.issues.length) ? `<button type="button" class="lane-quick-add" data-action="quick-add-issue" ${quickAttributes}
       aria-label="Quick add issue to ${escape(group.name)}${row ? ` · ${escape(row.name)}` : ''}">${icon('plus')}<span>Add issue</span></button>` : ''}</div></section>`;
+}
+
+function issueGroupSelection(group) {
+  if (!group.issues.length) return '';
+  return `<label class="issue-group-selection"><input type="checkbox" data-select-issue-group value="${escape(group.key)}" aria-label="Select issues in ${escape(group.name)}">
+    <span class="group-selection-count muted" aria-hidden="true"></span></label>`;
 }
 
 function issueSwimlaneStorageKey(type, key) {
@@ -3744,17 +4257,19 @@ function issueSwimlaneStorageKey(type, key) {
 }
 
 function renderIssueSwimlanes(issues, columns, view, showEmpty) {
-  const rows = groupedIssues(issues, view.swimlane).filter(row => showEmpty || row.issues.length || quickIssue?.rowKey === row.key);
+  const rows = orderIssueLanes(groupedIssues(issues, view.swimlane).filter(row => showEmpty || row.issues.length || quickIssue?.rowKey === row.key),
+    view.display.swimlaneOrder?.[view.swimlane]);
   if (!rows.length) return empty('No matching swimlanes', 'Adjust your filters to show issues.');
   return `<div class="board board-swimlanes" role="region" tabindex="0" aria-label="Issue board with swimlanes"
     data-grouping="${view.groupType}" data-swimlane-group="${view.swimlane}" data-column-count="${columns.length}">
-    ${columns.map(column => `<div class="lane-title swimlane-column-title">${column.icon || ''}<h2>${escape(column.name)}</h2></div>`).join('')}
+    ${columns.map(column => `<div class="lane-title swimlane-column-title">${column.icon || ''}<h2>${escape(column.name)}</h2>
+      <span class="lane-count">${column.issues.length}</span></div>`).join('')}
     ${rows.map(row => {
       const collapsed = collapsedGroups.has(issueSwimlaneStorageKey(view.swimlane, row.key));
       const members = new Set(row.issues.map(issue => issue.id));
-      return `<h2 class="swimlane-title"><button type="button" class="lane-toggle" data-action="toggle-issue-swimlane" data-key="${escape(row.key)}"
+      return `<div class="swimlane-title"><div class="swimlane-heading">${issueGroupSelection(row)}<h2><button type="button" class="lane-toggle" data-action="toggle-issue-swimlane" data-key="${escape(row.key)}"
         aria-expanded="${!collapsed}"><span class="lane-chevron" aria-hidden="true"></span>${row.icon || ''}<span>${escape(row.name)}</span>
-        <span class="lane-count">${row.issues.length}</span></button></h2>${collapsed ? '' : columns.map(column =>
+        <span class="lane-count">${row.issues.length}</span></button></h2></div></div>${collapsed ? '' : columns.map(column =>
         renderIssueLane({ ...column, issues: column.issues.filter(issue => members.has(issue.id)) }, view, row)).join('')}`;
     }).join('')}</div>`;
 }
@@ -3763,17 +4278,27 @@ function quickIssueTeams(key, rowKey = '') {
   const { page, item } = context();
   if (page === 'archive' || ['projects', 'cycles'].includes(page) && item?.archived_at) return [];
   const secondary = rowKey ? issueSwimlane() : '';
+  const fits = (team, group, value) => {
+    if (group === 'team') return team.id === value;
+    if (group === 'assignee') return value === 'none' || data.assignable[team.id]?.includes(value);
+    if (group === 'status') return statusesFor(team.id).some(status => status.category !== 'triage' && statusLaneKey(status) === value);
+    if (group === 'project') return value === 'none' || projectsFor(team.id).some(project => project.id === value);
+    if (group === 'cycle') return value === 'none' || cyclesFor(team.id).some(cycle => cycle.id === value && !rolloverFor(cycle.id));
+    return true;
+  };
   return trackerTeamIds().map(id => get('teams', id)).filter(team => team && !team.retired_at
-    && (issueGrouping() === 'milestone' || statusesFor(team.id).some(status => statusLaneKey(status) === key))
-    && (secondary !== 'team' || team.id === rowKey)
-    && (secondary !== 'assignee' || rowKey === 'none' || data.assignable[team.id]?.includes(rowKey))
-    && (secondary !== 'status' || statusesFor(team.id).some(status => status.category !== 'triage' && statusLaneKey(status) === rowKey)));
+    && fits(team, issueGrouping(), key) && fits(team, secondary, rowKey));
 }
 
 function quickIssueContext(key, rowKey, id) {
   const preferred = id || (rowKey ? quickIssueTeams(key, rowKey)[0]?.id : undefined);
   const draft = issueCreationContext(null, key, preferred);
   const group = rowKey ? issueSwimlane() : '';
+  for (const [dimension, value] of [[issueGrouping(), key], [group, rowKey]]) {
+    if (dimension === 'project' || dimension === 'cycle') {
+      draft[`${dimension}_id`] = value === 'none' ? null : value;
+    }
+  }
   if (group === 'priority') draft.priority = Number(rowKey);
   if (group === 'assignee') draft.assignee_id = rowKey === 'none' ? null : rowKey;
   if (group === 'status') draft.status_id = statusesFor(draft.team_id).find(status => statusLaneKey(status) === rowKey)?.id;
@@ -3818,6 +4343,9 @@ async function submitQuickIssue(form) {
   const draft = quickIssueContext(current.key, current.rowKey, values.get('team_id'));
   const fields = Object.fromEntries(Object.entries(draft).filter(([, value]) => value != null));
   if (current.rowKey && issueSwimlane() === 'assignee') fields.assignee_id = draft.assignee_id;
+  for (const dimension of [issueGrouping(), current.rowKey && issueSwimlane()]) {
+    if (dimension === 'project' || dimension === 'cycle') fields[`${dimension}_id`] = draft[`${dimension}_id`];
+  }
   const issue = await api('/api/issues', 'POST', {
     ...fields, title: values.get('title'), template_id: defaultIssueTemplateId(fields.team_id),
   });
@@ -3877,9 +4405,23 @@ function selectIssueRange(link, anchor) {
 }
 
 function clearIssueSelection() {
+  const returnFocus = Boolean(document.activeElement?.closest('#bulk-actions'));
+  const links = returnFocus ? visibleIssueLinks() : [];
+  const anchor = links.find(link => link.dataset.issueLink === selectionAnchor) || links.find(link => selection.has(link.dataset.issueLink));
   selection.clear();
   selectionAnchor = rangeBase = undefined;
   renderSelection(shownIssues(), true);
+  if (returnFocus) (anchor || main.querySelector('#issue-results .lane-toggle, #issue-results .board') || main.querySelector('[data-action="find-in-view"]'))?.focus({ preventScroll: true });
+}
+
+function setIssueSelection(issues, ids, checked, anchor) {
+  selectionAnchor = anchor;
+  rangeBase = undefined;
+  for (const id of ids) {
+    if (checked) selection.add(id);
+    else selection.delete(id);
+  }
+  renderSelection(issues, true);
 }
 
 function statusIcon(status) {
@@ -3937,6 +4479,7 @@ function openRowIssueActions(control, point) {
   menu.innerHTML = `<a class="button compact" href="${issueLink(issue)}" autofocus>${icon('external')}Open issue</a>
     <button type="button" class="button compact" data-action="row-preview-issue" data-id="${id}">${icon('views')}Preview issue</button>
     <button type="button" class="button compact" data-action="copy-issue" data-id="${id}">${icon('link')}Copy link</button>
+    <button type="button" class="button compact" data-action="copy-issue-branch" data-id="${id}">${icon('reviews')}Copy branch name</button>
     ${Object.entries(neighbors).map(([direction, anchor]) => `<button type="button" class="button compact"
       data-action="reorder-issue" data-id="${id}" data-anchor="${escape(anchor.id)}" data-direction="${direction}">${direction === 'before' ? 'Move up' : 'Move down'}</button>`).join('')}
     ${issueReadOnly(issue) ? '' : `${control.closest('.board-item') && boardMoveAxes(issue).length
@@ -3962,7 +4505,7 @@ function openRowIssueActions(control, point) {
 
 main.addEventListener('beforetoggle', event => {
   if (event.target.id !== 'row-issue-actions' || event.newState !== 'closed') return;
-  main.querySelector('.issue-row-actions[aria-expanded="true"]')?.setAttribute('aria-expanded', 'false');
+  main.querySelector(':is(.issue-row-actions, .board-touch-handle)[aria-expanded="true"]')?.setAttribute('aria-expanded', 'false');
   setTimeout(refreshLive, 0);
 }, true);
 
@@ -4013,12 +4556,25 @@ function showViewSearch(open) {
   }
 }
 
-function boardCard(issue, canDrag, blocked) {
+function boardCard(issue, canDrag, blocked, display) {
   const project = get('projects', issue.project_id);
   const due = dateLabel(issue.due_date);
-  return `<div class="board-item ${selection.has(issue.id) ? 'row-selected' : ''}">${selectionCheckbox(issue)}<a class="board-card" data-issue-link="${issue.id}" href="${issueLink(issue)}" ${canReorderIssue(issue) || canDrag && !issueReadOnly(issue) ? `draggable="true" data-drag="${issue.id}"` : ''}>
-    <div class="board-meta"><span class="issue-id">${escape(issue.identifier)} ${issue.is_duplicate || issueGrouping() === 'milestone' ? issueStatusIcon(issue) : ''}${blockedMark(blocked)}</span>${priorityIcon(issue.priority)}</div>
-    <strong>${escape(issue.title)}</strong><div class="board-meta"><div>${issueLabels(issue)}${estimateBadge(issue)}${project ? `<span class="project-pill">${escape(project.name)}</span>` : ''}${due ? `<span class="board-due ${overdue(issue, today()) ? 'overdue' : ''}">${due}</span>` : ''}${tab === 'activity' ? activityDate(issue) : ''}</div><span class="row-owner">${avatar(get('people', issue.assignee_id))}</span></div></a>${rowActionControl(issue)}</div>`;
+  const cycle = get('cycles', issue.cycle_id);
+  const milestone = get('milestones', issue.milestone_id);
+  const visible = key => issuePropertyVisible(display, key);
+  const properties = `${visible('labels') ? issueLabels(issue) : ''}${visible('estimate') ? estimateBadge(issue) : ''}
+    ${visible('project') && project ? `<span class="project-pill">${escape(project.name)}</span>` : ''}
+    ${visible('cycle') && cycle ? `<span class="project-pill board-cycle">${escape(cycle.name)}</span>` : ''}
+    ${visible('milestone') && milestone ? `<span class="project-pill board-milestone">${escape(milestone.name)}</span>` : ''}
+    ${visible('due') && due ? `<span class="board-due ${overdue(issue, today()) ? 'overdue' : ''}">${due}</span>` : ''}
+    ${tab === 'activity' ? activityDate(issue) : ''}`.trim();
+  const assignee = visible('assignee') ? `<span class="row-owner">${avatar(get('people', issue.assignee_id))}</span>` : '';
+  const movable = canReorderIssue(issue) || canDrag && !issueReadOnly(issue);
+  return `<div class="board-item ${selection.has(issue.id) ? 'row-selected' : ''}">${selectionCheckbox(issue)}<a class="board-card" data-issue-link="${issue.id}" href="${issueLink(issue)}" ${movable ? `draggable="true" data-drag="${issue.id}"` : ''}>
+    <div class="board-meta"><span class="issue-id">${escape(issue.identifier)} ${visible('status') || issue.is_duplicate && display.status !== false ? issueStatusIcon(issue) : ''}${blockedMark(blocked)}</span>${visible('priority') ? priorityIcon(issue.priority) : ''}</div>
+    <strong>${escape(issue.title)}</strong>${properties || assignee ? `<div class="board-meta"><div>${properties}</div>${assignee}</div>` : ''}</a>${rowActionControl(issue)}
+    ${movable ? `<button type="button" class="icon-button board-touch-handle" data-issue-touch-handle data-action="open-row-issue-actions"
+      data-id="${escape(issue.id)}" aria-label="Drag or open actions for ${escape(issue.identifier)}" aria-controls="row-issue-actions" aria-expanded="false"><span aria-hidden="true">⠿</span></button>` : ''}</div>`;
 }
 
 function adjacentIssues(id) {
@@ -4052,7 +4608,14 @@ function renderDetail(identifier) {
   if (previewId) { previewId = undefined; renderPreview(); }
   const issue = findVisibleIssue(identifier);
   const focused = document.activeElement;
-  const focusedId = focused?.id;
+  const focusedId = focused?.matches('.resolved-thread > summary') ? focused.closest('li').id : focused?.id;
+  const focusedIssueResource = focused?.closest('.issue-resources [data-resource-link]')?.dataset.resourceLink;
+  const focusedAddResource = focused?.matches('[data-action="add-issue-resource"]');
+  const focusedSubIssue = focused?.matches('[data-action="move-sub-issue"]') && focused.closest('[data-child-issue]')?.dataset.childIssue;
+  const focusedSubToggle = focused?.matches('[data-action="toggle-sub-issues"]');
+  const focusedDueDateEdit = focused?.matches('[data-action="edit-issue-due-date"]');
+  const focusedLabelEdit = focused?.matches('[data-action="edit-issue-labels"]');
+  const focusedPropertySearch = focused?.matches('[data-action="search-issue-property"]') && focused.dataset.field;
   const reactionComment = focused?.matches('.reaction-chip') && focused.closest('li[id^="comment-"]');
   const restoreTitleFocus = focusedId === 'issue-title';
   const openedDifferentIssue = issueDialog.dataset.issue !== (issue?.id || identifier);
@@ -4076,7 +4639,7 @@ function renderDetail(identifier) {
     const template = get('issueTemplates', issue.template_id);
     const parent = get('issues', issue.parent_id);
     const copies = data.issues.filter(item => item.duplicate_of_id === issue.id);
-    const children = data.issues.filter(item => item.parent_id === issue.id && !item.archived_at);
+    const children = childIssues(issue);
     const assignee = get('people', issue.assignee_id);
     const activities = data.activity.filter(entry => entry.issue_id === issue.id);
     const archiveAction = issue.archived_at ? 'Restore issue' : 'Archive issue';
@@ -4092,6 +4655,7 @@ function renderDetail(identifier) {
       <button class="icon-button issue-menu-button" popovertarget="issue-actions" aria-label="Issue actions" title="Issue actions">${icon('overflow')}</button>
       <div id="issue-actions" class="issue-actions-menu" popover aria-label="Issue actions">
         <button class="button compact" data-action="copy-issue">Copy link</button>
+        <button class="button compact" data-action="copy-issue-branch">Copy branch name</button>
         ${issueReadOnly(issue) ? '' : '<button class="button compact" data-action="add-relation">Add relationship</button>'}
         ${issueInRetiredTeam(issue) ? '' : duplicateMenuActions(issue)}
         ${data.role !== 'guest' && !issueReadOnly(issue) ? '<button class="button compact" data-action="configure-recurrence">Repeat issue</button>' : ''}
@@ -4112,19 +4676,21 @@ function renderDetail(identifier) {
             ${detailProperty(issue, 'project_id', 'Project', projectsFor(team.id, issue.project_id), 'No project', project ? `<a href="#projects/${project.id}">${escape(project.name)}</a>` : 'No project')}
             ${project ? detailProperty(issue, 'milestone_id', 'Milestone', milestonesFor(project.id), 'No milestone', escape(milestone?.name || 'No milestone')) : ''}
             ${detailProperty(issue, 'cycle_id', 'Cycle', issueCycleChoices(issue), 'No cycle', cycle ? `<a href="#cycles/${cycle.id}">${escape(cycle.name)}</a>` : 'No cycle')}
-            <div><dt>Due date</dt><dd>${issueReadOnly(issue) ? dateLabel(issue.due_date, true) || 'No due date' : `<input type="date" aria-label="Due date" data-property="due_date" value="${issue.due_date || ''}">`}</dd></div>
+            <div><dt>Due date</dt><dd>${issueReadOnly(issue) ? dateLabel(issue.due_date, true) || 'No due date' : `<input type="date" aria-label="Due date" data-property="due_date" value="${issue.due_date || ''}"><button type="button" class="button compact" data-action="edit-issue-due-date" aria-keyshortcuts="D" title="Choose date (D)">Choose date</button>`}</dd></div>
             ${template ? `<div><dt>Template</dt><dd>${escape(template.name)}</dd></div>` : ''}
             ${recurrenceProperty(issue)}
-            ${labelsFor(issue).length ? `<div><dt>Labels</dt><dd>${issueLabels(issue)}</dd></div>` : ''}
+            <div><dt>Labels</dt><dd>${issueLabels(issue)}${issueReadOnly(issue) ? '' : '<button type="button" class="button compact" data-action="edit-issue-labels" aria-keyshortcuts="L" title="Edit labels (L)">Edit labels</button>'}</dd></div>
           </dl>${issueRelations(issue)}<p class="form-error" id="property-error" role="alert"></p>${issueInRetiredTeam(issue) ? '' : `<button class="button compact archive-action" data-action="archive-issue">${archiveAction}</button>`}</section>
           <div class="detail-main">
             <div class="detail-section-heading"><h3>Description</h3>${issue.description && !issueReadOnly(issue) ? '<button type="button" class="text-button" data-action="edit-description">Edit description</button>' : ''}</div>
             <div id="description-content" tabindex="-1" class="issue-description ${issue.description ? '' : 'muted'}">${issue.description || issueReadOnly(issue) ? `<div class="markdown-content">${renderMarkdown(issue.description || 'No description')}</div>` : '<button type="button" class="editable-text" data-action="edit-description">Add a description</button>'}</div>
             ${issueFileList(issue)}
+            ${issuePullRequests(issue, data.pullRequests)}
+            ${resourceLinks('issue', issue)}
             ${subIssuesSection(issue, children)}
             ${copies.length ? `<section class="detail-section issue-duplicates"><div class="detail-section-heading"><h3>Duplicates <span class="lane-count">${copies.length}</span></h3></div>
               ${copies.map(copy => `<a class="sub-issue" href="${issueLink(copy)}">${issueStatusIcon(copy)}<span class="issue-id">${escape(copy.identifier)}</span>${escape(copy.title)}</a>`).join('')}</section>` : ''}
-            <section class="detail-section"><div class="detail-section-heading"><h3>Activity</h3><button class="button compact" data-action="issue-subscription" aria-pressed="${subscribed}">${subscribed ? 'Unsubscribe' : 'Subscribe'}</button></div>
+            <section class="detail-section"><div class="detail-section-heading"><h3>Activity</h3><button class="button compact" data-action="issue-subscribers">Subscribers</button><button class="button compact" data-action="issue-subscription" aria-pressed="${subscribed}">${subscribed ? 'Unsubscribe' : 'Subscribe'}</button></div>
               <ol class="activity">${issueActivityRows(activities, { issue })}</ol>
               ${issueReadOnly(issue) ? '' : `<form id="comment-form">${markdownEditor({ name: 'body', id: 'comment-input', label: 'Comment', placeholder: 'Write a comment…', max: 5000, required: true, hiddenLabel: true, mentionTeam: issue.team_id, attachments: true })}
                 <div class="detail-section-heading"><p class="form-error" role="alert"></p><button type="submit" class="button">Post comment</button></div></form>`}
@@ -4133,6 +4699,7 @@ function renderDetail(identifier) {
         </div>
       </div>`;
   }
+  if (issue?.description) markQuotes(issueDialog.querySelector('#description-content .markdown-content'), data.activity.filter(entry => entry.issue_id === issue.id && entry.quote), issueDialog);
   const comment = issueDialog.querySelector('#comment-input');
   if (comment && commentDrafts.has(issue?.id)) comment.value = commentDrafts.get(issue.id);
   if (!issueDialog.open) issueDialog.showModal();
@@ -4146,9 +4713,21 @@ function renderDetail(identifier) {
     const target = issueDialog.querySelector(`#${focus}`);
     if (target) focusDiscussionTarget(target);
   } else if (!openedDifferentIssue && /^(comment-\d+|description-content)$/.test(focusedId || '')) {
-    issueDialog.querySelector(`#${focusedId}`)?.focus({ preventScroll: true });
+    (issueDialog.querySelector(`#${focusedId} > .activity-content > .resolved-thread > summary`) || issueDialog.querySelector(`#${focusedId}`))?.focus({ preventScroll: true });
   } else if (!openedDifferentIssue && reactionComment) {
     focusCommentReaction(reactionComment.id, focused.dataset.emoji);
+  } else if (!openedDifferentIssue && (focusedIssueResource || focusedAddResource)) {
+    focusResourceLink('issue', issue?.id, focusedIssueResource);
+  } else if (!openedDifferentIssue && focusedSubIssue) {
+    focusSubIssue(focusedSubIssue, focused.dataset.direction);
+  } else if (!openedDifferentIssue && focusedDueDateEdit) {
+    issueDialog.querySelector('[data-action="edit-issue-due-date"]')?.focus({ preventScroll: true });
+  } else if (!openedDifferentIssue && focusedLabelEdit) {
+    issueDialog.querySelector('[data-action="edit-issue-labels"]')?.focus({ preventScroll: true });
+  } else if (!openedDifferentIssue && focusedPropertySearch) {
+    issueDialog.querySelector(`[data-action="search-issue-property"][data-field="${focusedPropertySearch}"]`)?.focus({ preventScroll: true });
+  } else if (!openedDifferentIssue && focusedSubToggle) {
+    issueDialog.querySelector('[data-action="toggle-sub-issues"]')?.focus({ preventScroll: true });
   }
   detailAnchor = focus ? location.hash : undefined;
 }
@@ -4176,21 +4755,68 @@ function duplicateMenuActions(issue) {
   if (issueReadOnly(issue) || awaitingTriage(issue)) return '';
   const id = escape(issue.id);
   return `<button type="button" class="button compact" data-action="link-duplicate" data-id="${id}">${icon('views')}${issue.is_duplicate ? 'Change original issue' : 'Mark as duplicate'}</button>
+    ${!issue.is_duplicate && data.role !== 'guest' ? `<button type="button" class="button compact" data-action="merge-issue" data-id="${id}">Merge into issue</button>` : ''}
     ${issue.is_duplicate ? `<button type="button" class="button compact" data-action="unlink-duplicate" data-id="${id}">${icon('close')}Remove duplicate link</button>` : ''}`;
+}
+
+function childIssues(parent) {
+  return data.issues.filter(item => item.parent_id === parent.id && !item.archived_at)
+    .sort((a, b) => (a.sub_issue_rank ?? 0) - (b.sub_issue_rank ?? 0));
+}
+
+function subIssueCollapseKey(issue) {
+  return JSON.stringify(['sub-issues', issue.id]);
 }
 
 function subIssuesSection(issue, children) {
   if (issueReadOnly(issue) && !children.length) return '';
   const completed = countComplete(children);
+  const collapsed = collapsedGroups.has(subIssueCollapseKey(issue));
+  const movable = issueReadOnly(issue) ? [] : children.filter(child => !issueReadOnly(child));
+  const count = children.length ? `<span class="lane-count" aria-label="${completed} of ${children.length} completed" title="${completed} of ${children.length} completed">${completed}/${children.length}</span>` : '';
   return `<section class="detail-section issue-sub-issues"><div class="detail-section-heading">
-    <h3>Sub-issues ${children.length ? `<span class="lane-count" aria-label="${completed} of ${children.length} completed" title="${completed} of ${children.length} completed">${completed}/${children.length}</span>` : ''}</h3>
+    <h3>${children.length ? `<button type="button" class="lane-toggle sub-issue-toggle" data-action="toggle-sub-issues" aria-expanded="${!collapsed}" aria-controls="issue-sub-issue-list"><span class="lane-chevron" aria-hidden="true"></span>Sub-issues ${count}</button>` : 'Sub-issues'}</h3>
     ${issueReadOnly(issue) ? '' : `<div class="sub-issue-actions">
       <button type="button" class="text-button" data-action="add-existing-child">Add existing</button>
       <button type="button" class="text-button" data-action="create-child">New sub-issue</button></div>`}
-    </div>${children.map(child => `<div class="sub-issue-line">
+    </div><div id="issue-sub-issue-list" ${collapsed ? 'hidden' : ''}>${children.map(child => {
+      const index = movable.indexOf(child);
+      const order = index < 0 || movable.length < 2 ? '' : [['earlier', index === 0, '↑'], ['later', index === movable.length - 1, '↓']]
+        .map(([direction, disabled, glyph]) => `<button type="button" class="icon-button" data-action="move-sub-issue" data-direction="${direction}" ${disabled ? 'disabled' : ''}
+          aria-label="Move ${escape(child.identifier)} ${direction}" title="Move ${direction}">${glyph}</button>`).join('');
+      return `<div class="sub-issue-line" data-child-issue="${escape(child.id)}">
       <a class="sub-issue" href="${issueLink(child)}">${issueStatusIcon(child)}<span class="issue-id">${escape(child.identifier)}</span><span class="relation-title">${escape(child.title)}</span></a>
-      ${issueReadOnly(issue) ? '' : `<button type="button" class="icon-button" data-action="unlink-parent" data-id="${child.id}" aria-label="Remove ${escape(child.identifier)} from sub-issues" title="Remove from sub-issues">${icon('close')}</button>`}
-    </div>`).join('')}</section>`;
+      ${index < 0 ? '' : `${order}<button type="button" class="icon-button" data-action="unlink-parent" data-id="${escape(child.id)}" aria-label="Remove ${escape(child.identifier)} from sub-issues" title="Remove from sub-issues">${icon('close')}</button>`}
+    </div>`;
+    }).join('')}</div><p class="sub-issue-feedback muted" role="status"></p></section>`;
+}
+
+function focusSubIssue(childId, direction) {
+  const row = issueDialog.querySelector(`[data-child-issue="${CSS.escape(childId)}"]`);
+  (row?.querySelector(`[data-direction="${direction}"]:enabled`) || row?.querySelector('[data-action="move-sub-issue"]:enabled')
+    || row?.querySelector('a') || issueDialog.querySelector('[data-action="toggle-sub-issues"]'))?.focus({ preventScroll: true });
+}
+
+async function moveSubIssue(parent, control) {
+  const childId = control.closest('[data-child-issue]').dataset.childIssue;
+  const direction = control.dataset.direction;
+  const expected = childIssues(parent).filter(child => !issueReadOnly(child)).map(child => child.id);
+  try {
+    await api(`/api/issues/${parent.id}/sub-issues/order`, 'PATCH', { child_id: childId, direction, expected });
+  } catch (error) {
+    if (![404, 409].includes(error.status)) throw error;
+    await refreshQueueState();
+    if (openedIssue()?.id !== parent.id) return;
+    focusSubIssue(childId, direction);
+    const message = issueDialog.querySelector('.sub-issue-feedback');
+    if (message) message.textContent = error.message;
+    return;
+  }
+  await refreshQueueState();
+  if (openedIssue()?.id === parent.id) {
+    focusSubIssue(childId, direction);
+    issueDialog.querySelector('.sub-issue-feedback').textContent = 'Sub-issue order saved';
+  }
 }
 
 function issueActivityRows(activities, { dateTime = dateLabel, issue } = {}) {
@@ -4203,13 +4829,13 @@ function issueActivityRows(activities, { dateTime = dateLabel, issue } = {}) {
     const thread = children.length || !issue.archived_at && entry.kind === 'comment'
       ? `<details class="comment-thread" data-thread="${entry.id}" ${openThreads.has(`${issue.id}/${entry.id}`) ? 'open' : ''}>
         <summary>${children.length ? `${children.length} ${children.length === 1 ? 'reply' : 'replies'}` : 'Reply'}</summary>
-        ${children.length ? `<ol class="activity comment-replies">${children.map(child => activityItem(child, dateTime, issue, reactions.get(child.id))).join('')}</ol>` : ''}
+        ${children.length ? `<ol class="activity comment-replies">${children.map(child => activityItem(child, dateTime, issue, reactions.get(child.id), '', entry)).join('')}</ol>` : ''}
       </details>` : '';
-    return activityItem(entry, dateTime, issue, reactions.get(entry.id), thread);
+    return activityItem(entry, dateTime, issue, reactions.get(entry.id), thread, null, children.find(child => child.id === entry.resolution_id));
   }).join('');
 }
 
-function activityItem(entry, dateTime, issue, reactions = [], thread = '') {
+function activityItem(entry, dateTime, issue, reactions = [], thread = '', root = null, resolution = null) {
   const author = get('people', entry.actor_id);
   const isComment = entry.kind === 'comment';
   const writable = issue && !issueReadOnly(issue) && !entry.deleted_at;
@@ -4217,10 +4843,15 @@ function activityItem(entry, dateTime, issue, reactions = [], thread = '') {
     : `<strong>${escape(author?.name || 'Workspace member')}</strong>
       ${isComment ? '' : `<span> ${escape(entry.body)}</span>`}<time datetime="${escape(entry.created_at)}">${escape(dateTime(entry.created_at))}</time>
       ${entry.edited_at ? `<time datetime="${escape(entry.edited_at)}" title="${escape(timestamp(entry.edited_at))}">Edited</time>` : ''}
+      ${root?.resolution_id === entry.id ? '<span class="subtle-tag">Resolution</span>' : ''}${quoteBlock(entry)}
       ${isComment ? `<div class="activity-comment markdown-content">${renderMarkdown(entry.body)}</div>` : ''}`;
+  const contents = `${content}${isComment && (writable || reactions.length) ? commentReactions(entry.id, reactions, writable) : ''}${thread}`;
+  const key = issue && `${issue.id}/${entry.id}`;
   return `<li${isComment && issue ? ` id="comment-${entry.id}" tabindex="-1"` : ''}>${avatar(entry.deleted_at ? null : author)}
-    <div class="activity-content">${content}${isComment && (writable || reactions.length) ? commentReactions(entry.id, reactions, writable) : ''}${thread}</div>
-    ${writable && isComment && entry.actor_id === data.viewer ? commentActions(entry) : ''}</li>`;
+    <div class="activity-content">${issue && entry.resolved_at ? resolvedThread(entry, { contents, author: entry.deleted_at ? '' : author?.name,
+    resolver: get('people', entry.resolved_by_id)?.name, time: dateTime(entry.resolved_at), open: openResolved.has(key), writable: !issueReadOnly(issue), key,
+    resolution: resolution && { author: get('people', resolution.actor_id)?.name || 'Workspace member', body: resolution.body } }) : contents}</div>
+    ${writable && isComment ? commentActions(entry, root) : ''}</li>`;
 }
 
 function commentReactions(id, reactions, writable, action = 'react-comment') {
@@ -4248,6 +4879,11 @@ function commentReactions(id, reactions, writable, action = 'react-comment') {
 }
 
 function focusDiscussionTarget(target) {
+  const resolved = target.closest('.resolved-thread') || target.querySelector('.resolved-thread');
+  if (resolved) {
+    openResolved.add(resolved.dataset.resolved);
+    resolved.open = true;
+  }
   const thread = target.closest('.comment-thread');
   if (thread) {
     openThreads.add(`${issueDialog.dataset.issue}/${thread.dataset.thread}`);
@@ -4257,20 +4893,52 @@ function focusDiscussionTarget(target) {
   target.scrollIntoView({ block: 'nearest' });
 }
 
-function commentActions(entry) {
+function rememberResolved(details) {
+  const key = details.dataset.resolved;
+  if (!details.open) openResolved.delete(key);
+  else if (!openResolved.has(key)) {
+    openResolved.add(key);
+    const replies = details.querySelector('.comment-thread');
+    if (replies?.querySelector('.comment-replies')) replies.open = true;
+  }
+}
+
+async function setThreadResolved(id, resolved) {
+  const issue = issueDialog.open && openedIssue();
+  const page = !issue && context().page === 'documents' && context().item;
+  if (!issue && !page) return;
+  const comments = issue ? data.activity : documentLoad?.detail?.comments || [];
+  const comment = comments.find(entry => String(entry.id) === id);
+  if (!comment) return;
+  const root = comment.reply_to_id ?? comment.id;
+  await api(`/api/${issue ? 'issues' : 'documents'}/${(issue || page).id}/comments/${id}/resolution`, 'PATCH', { resolved });
+  openResolved.delete(issue ? `${issue.id}/${root}` : root);
+  if (issue) await refreshQueueState();
+  else {
+    data = await api();
+    await loadDocumentNow(page.id);
+  }
+  const target = issue ? issueDialog.querySelector(`#comment-${root}`) : main.querySelector(`#document-comment-${CSS.escape(root)}`);
+  (target?.querySelector('.resolved-thread > summary') || target)?.focus({ preventScroll: true });
+  toast(resolved ? 'Thread resolved' : 'Thread reopened');
+}
+
+function commentActions(entry, root) {
+  const action = (name, label) => `<button type="button" class="button compact" data-action="${name}" data-id="${entry.id}">${label}</button>`;
+  const actions = [!root && !entry.resolved_at && action('resolve-thread', 'Resolve thread'),
+    root && root.resolution_id !== entry.id && action('resolve-thread', 'Resolve with this reply'),
+    ...(entry.actor_id === data.viewer ? [action('edit-comment', 'Edit comment'), entry.revision > 1 && action('comment-history', 'View history'),
+      action('delete-comment', 'Delete comment')] : [])].filter(Boolean);
+  if (!actions.length) return '';
   return `<button type="button" class="icon-button comment-menu-button" popovertarget="comment-actions-${entry.id}" aria-label="Comment actions" title="Comment actions">${icon('overflow')}</button>
-    <div class="issue-actions-menu comment-menu" id="comment-actions-${entry.id}" popover aria-label="Comment actions">
-      <button type="button" class="button compact" data-action="edit-comment" data-id="${entry.id}">Edit comment</button>
-      ${entry.revision > 1 ? `<button type="button" class="button compact" data-action="comment-history" data-id="${entry.id}">View history</button>` : ''}
-      <button type="button" class="button compact" data-action="delete-comment" data-id="${entry.id}">Delete comment</button>
-    </div>`;
+    <div class="issue-actions-menu comment-menu" id="comment-actions-${entry.id}" popover aria-label="Comment actions">${actions.join('')}</div>`;
 }
 
 function positionDiscussionMenu(event) {
   const menu = event.target;
   if (event.newState !== 'open' || !menu.matches('.comment-menu, .reaction-picker')) return;
   const anchor = event.currentTarget.querySelector(`[popovertarget="${menu.id}"]`).getBoundingClientRect();
-  const size = menu.classList.contains('reaction-picker') ? { width: 260, height: 126 } : { width: 148, height: 112 };
+  const size = menu.classList.contains('reaction-picker') ? { width: 260, height: 126 } : { width: 190, height: 12 + menu.childElementCount * 34 };
   const fitsBelow = innerHeight - anchor.bottom >= size.height || anchor.top < size.height;
   menu.style.right = `${Math.max(8, Math.min(innerWidth - anchor.right, innerWidth - size.width - 8))}px`;
   menu.style.top = fitsBelow ? `${anchor.bottom + 4}px` : 'auto';
@@ -4279,12 +4947,14 @@ function positionDiscussionMenu(event) {
 issueDialog.addEventListener('beforetoggle', positionDiscussionMenu, true);
 main.addEventListener('beforetoggle', positionDiscussionMenu, true);
 main.addEventListener('toggle', event => {
+  if (event.target.matches('.resolved-thread')) rememberResolved(event.target);
   if (event.target.matches('.reaction-picker') && event.newState === 'closed') refreshLive();
 }, true);
 
 issueDialog.addEventListener('toggle', event => {
   const thread = event.target;
   if (thread.matches('.reaction-picker') && event.newState === 'closed') refreshLive();
+  if (thread.matches('.resolved-thread')) rememberResolved(thread);
   if (!thread.matches('.comment-thread')) return;
   const id = Number(thread.dataset.thread);
   const key = `${issueDialog.dataset.issue}/${id}`;
@@ -4364,9 +5034,10 @@ function rememberIssue(issue) {
 
 function detailProperty(issue, key, label, items, fallback, archived) {
   const selected = issue[key] ?? '';
+  const keyShortcut = { status_id: 'S', assignee_id: 'A', priority: 'P', project_id: 'Shift+P', cycle_id: 'Shift+C' }[key];
   const choices = fallback === null ? options(items, selected) : placeholder(fallback, items, selected);
   const shortcut = key === 'status_id' ? `<span class="detail-status">${statusIcon(get('statuses', issue.status_id))}</span>` : '';
-  return `<div><dt>${label}</dt><dd>${issueReadOnly(issue) || key === 'status_id' && (awaitingTriage(issue) || issue.is_duplicate) ? archived : `${shortcut}<select data-property="${key}" aria-label="${label}">${choices}</select>`}</dd></div>`;
+  return `<div><dt>${label}</dt><dd>${issueReadOnly(issue) || key === 'status_id' && (awaitingTriage(issue) || issue.is_duplicate) ? archived : `${shortcut}<select data-property="${key}" aria-label="${label}">${choices}</select><button type="button" class="icon-button" data-action="search-issue-property" data-field="${key}" ${keyShortcut ? `aria-keyshortcuts="${keyShortcut}"` : ''} aria-label="Search ${label.toLowerCase()}" title="Search ${label.toLowerCase()}${keyShortcut ? ` (${keyShortcut})` : ''}"><span class="search-icon" aria-hidden="true"></span></button>`}</dd></div>`;
 }
 
 function inlineIssueForm(issue, property) {
@@ -4454,8 +5125,24 @@ function draftValues(form) {
   const values = new FormData(form);
   const body = Object.fromEntries(values);
   delete body.create_more;
+  addComposerResources(values, body);
   addComposerRecurrence(form, body);
   return { ...body, label_ids: values.getAll('label_ids') };
+}
+
+function addComposerResources(values, body) {
+  const names = values.getAll('resource_name');
+  const resources = values.getAll('resource_url').map((url, index) => ({ url: url.trim(), name: names[index].trim() }))
+    .filter(link => link.url || link.name);
+  delete body.resource_url;
+  delete body.resource_name;
+  if (resources.length) body.resources = resources;
+}
+
+function composerResourceRow(link = {}) {
+  return `<li class="composer-resource-row">${input('resource_url', 'URL', link.url, 'url', 'maxlength="2048" placeholder="https://"')}
+    ${input('resource_name', 'Title (optional)', link.name, 'text', 'maxlength="100"')}
+    <button type="button" class="icon-button" data-action="remove-composer-resource" aria-label="Remove link">${icon('close')}</button></li>`;
 }
 
 function recurrenceValues(form) {
@@ -4685,6 +5372,11 @@ async function deleteSavedDraft() {
   toast('Draft deleted');
 }
 
+function guardedFormValues(form) {
+  if (editing?.kind === 'issue-property-search') return JSON.stringify(editing.propertySelection);
+  return JSON.stringify([...new FormData(form)].filter(([name]) => !name.endsWith('_query')));
+}
+
 function dismissForm() {
   if (writePending) return;
   const form = formDialog.querySelector('#editor-form');
@@ -4694,6 +5386,17 @@ function dismissForm() {
   }
   if (formDialog.classList.contains('issue-composer') && form && JSON.stringify(draftValues(form)) !== editing.baseline) {
     const prompt = form.querySelector('.composer-dismiss');
+    prompt.hidden = false;
+    prompt.querySelector('button').focus();
+    return;
+  }
+  if (form && editing?.dismissBaseline !== undefined && guardedFormValues(form) !== editing.dismissBaseline) {
+    let prompt = form.querySelector('.form-dismiss-confirmation');
+    if (!prompt) {
+      form.querySelector('.form-footer').insertAdjacentHTML('beforebegin', `<div class="form-dismiss-confirmation" role="group" aria-label="Unsaved changes"><p>Discard unsaved changes?</p><button type="button" class="button compact" data-action="keep-form-editing">Keep editing</button><button type="button" class="button compact" data-action="discard-form-changes">Discard changes</button></div>`);
+      prompt = form.querySelector('.form-dismiss-confirmation');
+    }
+    editing.dismissFocus = document.activeElement;
     prompt.hidden = false;
     prompt.querySelector('button').focus();
     return;
@@ -4725,11 +5428,63 @@ function issueCreationContext(parent, groupStatus, preferredTeam) {
   };
 }
 
-function issueForm(existing = null, parent = null, groupStatus = null, pickTemplate = false, saved = null, prefill = null) {
+const composerLinkFields = ['team_id', 'title', 'description', 'template_id', 'project_id', 'status_id',
+  'priority', 'assignee_id', 'cycle_id', 'milestone_id', 'due_date', 'label_ids'];
+
+function openIssueFromLink(params) {
+  const requestedTeam = params.get('team_id');
+  const team = requestedTeam ? activeTeams().find(item => item.id === requestedTeam || item.code === requestedTeam.toUpperCase()) : activeTeams()[0];
+  if (!team) return toast(requestedTeam ? 'The team in this issue link is unavailable' : 'Join a team to create an issue');
+  const issue = { team_id: team.id };
+  let skipped = false;
+  const read = (key, accept) => {
+    if (!params.has(key)) return;
+    const value = params.get(key);
+    if (accept(value)) issue[key] = value;
+    else skipped = true;
+  };
+  read('title', value => value.length <= 200);
+  read('description', value => value.length <= 20_000);
+  read('template_id', value => templatesFor(team.id).some(item => item.id === value));
+  read('project_id', value => !value || projectsFor(team.id).some(item => item.id === value));
+  read('status_id', value => (!team.triage_enabled || team.can_triage)
+    && statusesFor(team.id).some(item => item.id === value && item.category !== 'triage'));
+  read('priority', value => /^[0-4]$/.test(value));
+  read('assignee_id', value => !value || assigneesFor(team.id).some(item => item.id === value));
+  const template = get('issueTemplates', issue.template_id || defaultIssueTemplateId(team.id))?.config;
+  const templateStatus = statusesFor(team.id).find(item => item.category !== 'triage' && item.id === template?.status_id)?.id;
+  const targetStatus = issue.status_id || templateStatus || defaultStatusFor(team.id);
+  read('cycle_id', value => !value || cyclesFor(team.id).some(item => item.id === value
+    && cycleAssignmentAllowed({ team_id: team.id, status_id: targetStatus }, item)));
+  const templateProject = projectsFor(team.id).find(item => item.id === template?.project_id)?.id;
+  read('milestone_id', value => !value || milestonesFor(issue.project_id ?? templateProject).some(item => item.id === value));
+  read('due_date', value => !value || /^\d{4}-\d{2}-\d{2}$/.test(value)
+    && Number.isFinite(dayValue(value)) && isoDay(dayValue(value)) === value);
+  if (params.has('label_ids')) {
+    const requested = new Set(params.getAll('label_ids'));
+    issue.label_ids = data.labels.filter(label => requested.has(label.id) && !label.archived_at
+      && (!label.team_id || label.team_id === team.id)).map(label => label.id);
+    skipped ||= issue.label_ids.length !== requested.size;
+  }
+  issueForm(null, null, null, false, null, issue, { fromLink: true });
+  if (skipped) formDialog.querySelector('.form-error').textContent = 'Some fields in this link are unavailable. Review the issue before creating it.';
+}
+
+function composerLink(form) {
+  const values = new FormData(form);
+  const params = new URLSearchParams();
+  for (const name of composerLinkFields) {
+    for (const value of values.getAll(name)) if (value) params.append(name, value);
+  }
+  return new URL(`#compose?${params}`, location.href);
+}
+
+function issueForm(existing = null, parent = null, groupStatus = null, pickTemplate = false, saved = null, prefill = null, { fromLink = false } = {}) {
   if (!activeTeams().length || existing && issueReadOnly(existing) || parent && issueReadOnly(parent)) return;
   const { page, item } = context();
   const draft = existing || (saved && restoredDraft(saved)) || { ...issueCreationContext(parent, groupStatus, prefill?.team_id), title: prefill?.title };
-  if (!existing && prefill) for (const key of ['status_id', 'priority', 'assignee_id', 'milestone_id']) {
+  if (fromLink) Object.assign(draft, prefill);
+  else if (!existing && prefill) for (const key of ['status_id', 'priority', 'assignee_id', 'milestone_id', 'project_id', 'cycle_id']) {
     if (Object.hasOwn(prefill, key)) draft[key] = prefill[key];
   }
   if (prefill?.milestone_id && milestonesFor(draft.project_id).some(milestone => milestone.id === prefill.milestone_id)) draft.milestone_id = prefill.milestone_id;
@@ -4760,14 +5515,21 @@ function issueForm(existing = null, parent = null, groupStatus = null, pickTempl
       ${markdownEditor({ name: 'description', label: 'Description', value: draft.description, placeholder: 'Add description…', hiddenLabel: true, mentionTeam: '', attachments: true })}</div>
       ${composerRecurrence(draft.recurrence, Boolean(draft.recurrence || prefill?.repeat))}
       <div class="composer-properties">${primaryFields}<details class="composer-labels"><summary>Labels</summary><div id="issue-label-field">${labels}</div></details>
-      <details class="composer-more"><summary aria-label="More properties" title="More properties">⋯</summary><div class="composer-extra form-grid">${extraFields}</div></details></div>
-      ${triageRequest ? '<input type="hidden" name="intake" value="true">' : ''}`, triageRequest ? 'Submit issue' : 'Create issue', saved, resume);
+      <details class="composer-resources"><summary>Links</summary><ul>${(draft.resources || []).map(composerResourceRow).join('')}</ul>
+      <button type="button" class="button compact" data-action="add-composer-resource">Add link</button></details>
+      <details class="composer-more"><summary aria-label="More properties" title="More properties">⋯</summary><div class="composer-extra form-grid">${extraFields}</div>
+      <button type="button" class="button compact" data-action="copy-composer-link" title="Copy a link with the title, description, and issue properties">Copy prefilled link</button>
+      <span class="composer-link-status muted" role="status"></span></details></div>
+      ${triageRequest ? '<input type="hidden" name="intake" value="true">' : ''}`, triageRequest ? 'Submit issue' : 'Create issue', saved, resume, !parent && !draft.parent_id);
     const form = document.querySelector('#editor-form');
-    if (!saved) applyDefaultIssueTemplate(form, draft.team_id, Boolean(groupStatus || parent || prefill?.milestone_id));
-    if (pickTemplate) form.elements.template_id?.focus();
+    if (fromLink) editing.templateOverrides = new Set(Object.keys(prefill));
+    if (fromLink && draft.template_id) applyIssueTemplate(form, draft.template_id, false, prefill);
+    else if (!saved) applyDefaultIssueTemplate(form, draft.team_id, !fromLink && Boolean(groupStatus || parent || prefill?.milestone_id), fromLink ? prefill : null);
+    if (fromLink && prefill.milestone_id && form.elements.milestone_id) form.elements.milestone_id.value = prefill.milestone_id;
     updateComposerProperties(form);
     editing.baseline = JSON.stringify(draftValues(form));
     updateDraftResume(form);
+    if (pickTemplate) form.querySelector('[popovertarget="composer-template-picker"]')?.click();
     return;
   }
   openForm(title, 'issue', `
@@ -4777,23 +5539,108 @@ function issueForm(existing = null, parent = null, groupStatus = null, pickTempl
     <div class="form-grid">${teamField}${primaryFields}${extraFields}</div><div id="issue-label-field">${labels}</div>`, 'Save changes', existing.id);
 }
 
+function availableIssueTemplates(teamId) {
+  return data.issueTemplates.filter(template => !template.archived_at && (!template.team_id || template.team_id === teamId));
+}
+
 function templatesFor(teamId) {
-  return data.issueTemplates.filter(template => !template.archived_at && (!template.team_id || template.team_id === teamId))
+  return availableIssueTemplates(teamId)
     .map(template => ({ id: template.id, name: `${template.name} · ${template.team_id ? 'Team' : 'Workspace'}` }));
 }
 
 function issueTemplateField(teamId, selected = '') {
-  const templates = templatesFor(teamId);
-  return templates.length ? field('template_id', 'Template', templates, selected, 'Template') : '';
+  if (!templatesFor(teamId).length) return '';
+  return `<input type="hidden" name="template_id" value="${escape(selected)}">
+    <button type="button" class="button compact composer-template-toggle" popovertarget="composer-template-picker" aria-haspopup="listbox">Template</button>
+    <div id="composer-template-picker" popover>
+      <input type="search" role="combobox" aria-label="Search templates" aria-controls="composer-template-results" aria-expanded="true" aria-autocomplete="list" placeholder="Search templates…" maxlength="160" autocomplete="off">
+      <div id="composer-template-results" role="listbox" aria-label="Issue templates"></div>
+      <p class="composer-template-empty muted" role="status" hidden>No templates match your search.</p>
+    </div>`;
+}
+
+function renderComposerTemplates(panel) {
+  const search = panel.querySelector('input');
+  const form = search.form;
+  const team = get('teams', form.elements.team_id.value);
+  const selected = form.elements.template_id.value;
+  const terms = searchTerms(search.value);
+  const templates = availableIssueTemplates(team.id);
+  const option = (id, name, isDefault = false) => `<button id="composer-template-option-${escape(id || 'none')}" type="button" role="option" tabindex="-1" aria-selected="${selected === id}" data-action="select-issue-template" data-id="${escape(id)}"><span>${escape(name)}</span>${isDefault ? '<small>Default</small>' : ''}</button>`;
+  const defaultId = defaultIssueTemplateId(team.id, Boolean(form.elements.intake));
+  const groups = [[team.name, true], ['Workspace', false]].map(([label, teamScope]) => {
+    const matching = templates.filter(template => Boolean(template.team_id) === teamScope && matchesTerms(`${template.name} ${label} ${teamScope ? 'team' : ''}`, terms));
+    return matching.length ? `<div role="group" aria-label="${escape(label)}"><div aria-hidden="true" class="template-picker-group">${escape(label)}</div>
+      ${matching.map(template => option(template.id, template.name, template.id === defaultId)).join('')}</div>` : '';
+  });
+  const list = panel.querySelector('[role="listbox"]');
+  list.innerHTML = (selected && !terms.length ? option('', 'No template') : '') + groups.join('');
+  panel.querySelector('.composer-template-empty').hidden = list.childElementCount > 0;
+  search.removeAttribute('aria-activedescendant');
+  list.scrollTop = 0;
+}
+
+function handleComposerTemplateKey(event, panel) {
+  if (event.isComposing || !['ArrowDown', 'ArrowUp', 'Enter', 'Escape', 'Tab'].includes(event.key)) return;
+  const search = panel.querySelector('input');
+  const toggle = search.form.querySelector('[popovertarget="composer-template-picker"]');
+  if (event.key !== 'Tab') event.preventDefault();
+  if (['Escape', 'Tab'].includes(event.key)) {
+    panel.hidePopover();
+    toggle.focus();
+    return;
+  }
+  const options = [...panel.querySelectorAll('[role="option"]')];
+  const active = options.findIndex(item => item.id === search.getAttribute('aria-activedescendant'));
+  if (event.key === 'Enter') {
+    if (!event.altKey && !event.ctrlKey && !event.metaKey) (options[active] || options[0])?.click();
+    return;
+  }
+  const direction = event.key === 'ArrowDown' ? 1 : -1;
+  const next = options[active < 0 && direction < 0 ? options.length - 1 : Math.max(0, Math.min(active + direction, options.length - 1))];
+  if (!next) return;
+  options[active]?.classList.remove('active');
+  next.classList.add('active');
+  search.setAttribute('aria-activedescendant', next.id);
+  next.scrollIntoView({ block: 'nearest' });
+}
+
+function syncComposerTemplates(updated) {
+  const field = formDialog.open && formDialog.querySelector('#issue-template-field');
+  if (!field || JSON.stringify(data.issueTemplates) === JSON.stringify(updated.issueTemplates)
+    && JSON.stringify(data.issueTemplateDefaults) === JSON.stringify(updated.issueTemplateDefaults)) return;
+  data.issueTemplates = updated.issueTemplates;
+  data.issueTemplateDefaults = updated.issueTemplateDefaults;
+  const form = field.closest('form');
+  const available = availableIssueTemplates(form.elements.team_id.value);
+  const selected = form.elements.template_id;
+  if (selected?.value && !available.some(item => item.id === selected.value)) {
+    selected.value = '';
+    editing.template = undefined;
+    form.querySelector('.form-error').textContent = 'The selected template is unavailable. Your issue fields are still here.';
+  }
+  if (Boolean(selected) !== Boolean(available.length)) {
+    const focused = field.contains(document.activeElement);
+    field.innerHTML = issueTemplateField(form.elements.team_id.value);
+    if (focused) form.elements.title.focus();
+  } else {
+    const panel = field.querySelector(':popover-open');
+    if (panel) renderComposerTemplates(panel);
+  }
+  updateComposerProperties(form);
+  updateDraftResume(form);
 }
 
 function restoreTemplateFields(form) {
   const previous = editing.template;
-  const changed = new Set();
+  const changed = editing.templateOverrides ??= new Set();
   if (!previous) return changed;
   for (const [name, { before, value }] of Object.entries(previous.fields)) {
     const control = form.elements[name];
-    if (control?.value === value) control.value = before;
+    if (control?.value === value) {
+      if (name === 'description') resetEditorSource(control, before);
+      else control.value = before;
+    }
     else changed.add(name);
   }
   const selected = new FormData(form).getAll('label_ids').filter(id => !previous.addedLabels.includes(id));
@@ -4805,7 +5652,7 @@ function restoreTemplateFields(form) {
   return changed;
 }
 
-function applyIssueTemplate(form, templateId, keepContext = false) {
+function applyIssueTemplate(form, templateId, keepContext = false, explicit = null) {
   const changed = restoreTemplateFields(form);
   const template = get('issueTemplates', templateId);
   if (!template) return;
@@ -4814,29 +5661,30 @@ function applyIssueTemplate(form, templateId, keepContext = false) {
   const currentLabels = new FormData(form).getAll('label_ids');
   const teamId = form.elements.team_id.value;
   for (const [name, value] of Object.entries(template.config)) {
-    if (name === 'label_ids' || value === null || value === '' || changed.has(name)) continue;
+    if (name === 'label_ids' || value === null || value === '' || changed.has(name) || explicit && Object.hasOwn(explicit, name)) continue;
     const control = form.elements[name];
     if (!control || ['title', 'description'].includes(name) && control.value) continue;
     if (keepContext && ['status_id', 'project_id'].includes(name) && control.value) continue;
     if (control instanceof HTMLSelectElement && ![...control.options].some(option => option.value === String(value))) continue;
     fields[name] = { before: control.value, value: String(value) };
-    control.value = String(value);
+    if (name === 'description') resetEditorSource(control, String(value));
+    else control.value = String(value);
   }
   if (fields.project_id) document.querySelector('#milestone-field').innerHTML = milestoneField(form.elements.project_id.value, milestone);
-  const addedLabels = template.config.label_ids.filter(id => !currentLabels.includes(id));
+  const addedLabels = changed.has('label_ids') ? [] : template.config.label_ids.filter(id => !currentLabels.includes(id));
   const activeLabels = data.labels.filter(label => !label.archived_at && (!label.team_id || label.team_id === teamId)).map(label => label.id);
   const availableLabels = addedLabels.filter(id => activeLabels.includes(id));
   document.querySelector('#issue-label-field').innerHTML = issueLabelField(teamId, [...currentLabels, ...availableLabels]);
   editing.template = { fields, addedLabels: availableLabels, milestone };
 }
 
-function applyDefaultIssueTemplate(form, teamId, keepContext = false) {
+function applyDefaultIssueTemplate(form, teamId, keepContext = false, explicit = null) {
   const selector = form.elements.template_id;
   if (!selector) return;
   const templateId = defaultIssueTemplateId(teamId, Boolean(form.elements.intake));
-  if (templateId && [...selector.options].some(option => option.value === templateId)) {
+  if (templateId && templatesFor(teamId).some(template => template.id === templateId)) {
     selector.value = templateId;
-    applyIssueTemplate(form, templateId, keepContext);
+    applyIssueTemplate(form, templateId, keepContext, explicit);
   }
 }
 
@@ -4915,11 +5763,18 @@ function parentField(team, selected, self) {
 
 function openForm(title, kind, body, submit, id) {
   editing = { kind, id };
-  formDialog.classList.remove('issue-composer', 'composer-expanded');
+  formDialog.classList.remove('issue-composer', 'composer-expanded', 'filter-dialog');
   formDialog.innerHTML = `<form id="editor-form"><header class="form-header"><h2 id="form-title">${title}</h2><button type="button" class="icon-button" data-action="close-form" aria-label="Close dialog">×</button></header>
     <div class="form-body">${body}</div><footer class="form-footer"><p class="form-error" role="alert"></p><button type="button" class="button" data-action="close-form">Cancel</button><button class="button primary" type="submit">${submit}</button></footer></form>`;
   if (!formDialog.open) formDialog.showModal();
   formDialog.querySelector('[autofocus], input:not([type=hidden])')?.focus();
+  if (['issue-property-search', 'issue-labels', 'issue-due-date', 'issue-template',
+    'project', 'initiative', 'project-update', 'initiative-update', 'profile', 'appearance', 'change-password'].includes(kind)) {
+    const state = editing;
+    queueMicrotask(() => {
+      if (editing === state && state.dismissBaseline === undefined) state.dismissBaseline = guardedFormValues(formDialog.querySelector('#editor-form'));
+    });
+  }
 }
 
 const documentLocations = () => [{ id: 'workspace', name: 'Workspace' }, ...[['team', 'teams'], ['project', 'projects'], ['initiative', 'initiatives']]
@@ -5089,11 +5944,82 @@ async function previewDocumentVersion(select) {
   }
 }
 
-function documentCommentForm(item, comment, remove = false) {
+function commentableText() {
+  if (!data || formDialog.open || searchDialog.open) return null;
+  if (issueDialog.open) {
+    const issue = openedIssue();
+    const container = issue?.description && !issueReadOnly(issue) && issueDialog.querySelector('#description-content .markdown-content');
+    return container ? { container, issue } : null;
+  }
+  const { page, item } = context();
+  const container = page === 'documents' && item && documentLoad?.id === item.id && documentLoad.detail?.can_comment && documentLoad.detail.body
+    && main.querySelector('#document-content');
+  return container ? { container, item } : null;
+}
+
+function commentableSelection() {
+  const target = commentableText();
+  const selected = target && selectedQuote(target.container);
+  return selected ? { ...target, ...selected } : null;
+}
+
+function showSelectionComment() {
+  const selected = commentableSelection();
+  let control = document.querySelector('#selection-comment');
+  if (!selected) {
+    if (!control) return;
+    control.remove();
+    refreshLive();
+    return;
+  }
+  const host = issueDialog.open ? issueDialog : main;
+  if (!control || !host.contains(control)) {
+    control?.remove();
+    host.insertAdjacentHTML('beforeend', `<button type="button" id="selection-comment" class="button compact" popover="manual" data-action="comment-on-selection"
+      aria-keyshortcuts="Meta+Alt+M Control+Alt+M" title="Comment on selected text (${platformShortcut('Alt M')})">${icon('comment')}Comment</button>`);
+    control = host.querySelector('#selection-comment');
+    control.showPopover();
+  }
+  const { rect } = selected;
+  const bounds = control.getBoundingClientRect();
+  const above = rect.top - bounds.height - 6;
+  control.style.left = `${Math.max(8, Math.min(innerWidth - bounds.width - 8, rect.left + rect.width / 2 - bounds.width / 2))}px`;
+  control.style.top = `${above > 52 ? above : Math.min(innerHeight - bounds.height - 8, rect.bottom + 6)}px`;
+}
+
+function commentOnSelection() {
+  const selected = commentableSelection();
+  if (!selected) return false;
+  const { issue, item, quote, quote_before } = selected;
+  document.querySelector('#selection-comment')?.remove();
+  getSelection().removeAllRanges();
+  if (item) documentCommentForm(item, null, false, { quote, quote_before });
+  else {
+    openForm('Comment on selected text', 'text-comment', `<blockquote class="comment-quote">${escape(quote)}</blockquote>
+      ${markdownEditor({ name: 'body', label: 'Comment', max: 5000, required: true, mentionTeam: issue.team_id, attachments: true })}`, 'Post comment', issue.id);
+    editing.target = { quote, quote_before };
+  }
+  editing.dismissBaseline = guardedFormValues(formDialog.querySelector('#editor-form'));
+  formDialog.querySelector('textarea')?.focus();
+  return true;
+}
+
+let selectionTimer;
+document.addEventListener('selectionchange', () => {
+  clearTimeout(selectionTimer);
+  selectionTimer = setTimeout(showSelectionComment, 180);
+});
+document.addEventListener('scroll', () => { if (document.querySelector('#selection-comment')) showSelectionComment(); }, { capture: true, passive: true });
+// Pressing the button must not clear the selection it applies to.
+document.addEventListener('pointerdown', event => { if (event.target.closest?.('#selection-comment')) event.preventDefault(); });
+document.addEventListener('mousedown', event => { if (event.target.closest?.('#selection-comment')) event.preventDefault(); });
+
+function documentCommentForm(item, comment, remove = false, target = {}) {
   if (!documentLoad?.detail?.can_comment || documentLoad.id !== item.id) return;
-  openForm(remove ? 'Delete comment' : comment ? 'Edit comment' : 'Add comment', 'document-comment',
-    remove ? '<p>Delete this comment from the document?</p>' : markdownEditor({ name: 'body', label: 'Comment', value: comment?.body, required: true, max: 5000, mentionDocument: true }),
-    remove ? 'Delete comment' : comment ? 'Save comment' : 'Post comment', item.id);
+  openForm(remove ? 'Delete comment' : comment ? 'Edit comment' : target.reply_to_id ? 'Reply' : target.quote ? 'Comment on selected text' : 'Add comment', 'document-comment',
+    remove ? '<p>Delete this comment from the document?</p>' : (target.quote ? `<blockquote class="comment-quote">${escape(target.quote)}</blockquote>` : '') + markdownEditor({ name: 'body', label: 'Comment', value: comment?.body, required: true, max: 5000, mentionDocument: true }),
+    remove ? 'Delete comment' : comment ? 'Save comment' : target.reply_to_id ? 'Post reply' : 'Post comment', item.id);
+  editing.target = target;
   editing.comment = comment;
   editing.remove = remove;
   editing.mentionable = documentLoad.detail.mentionable;
@@ -5101,7 +6027,7 @@ function documentCommentForm(item, comment, remove = false) {
 }
 
 async function submitDocumentForm(form) {
-  const { kind, id, version, parentId, comment, remove } = editing;
+  const { kind, id, version, parentId, comment, remove, target } = editing;
   if (kind === 'document-editor' && id) return finishDocumentEditing(form);
   const values = new FormData(form);
   const path = `/api/documents/${id}`;
@@ -5120,7 +6046,7 @@ async function submitDocumentForm(form) {
   }
   if (kind === 'document-history' && editing.canEdit) await api(`${path}/history`, 'PATCH', { revision: Number(values.get('revision')), version });
   if (kind === 'document-comment') await api(`${path}/comments${comment ? '/' + comment.id : ''}`, remove ? 'DELETE' : comment ? 'PATCH' : 'POST',
-    { body: values.get('body'), version: comment?.version });
+    { ...target, body: values.get('body'), version: comment?.version });
   formDialog.close();
   await refreshQueueState();
   if (saved && !id) location.hash = `#documents/${saved.id}`;
@@ -5158,7 +6084,7 @@ function exportDocument(item) {
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
-function openIssueComposer(title, contextFields, body, submit, saved, resume) {
+function openIssueComposer(title, contextFields, body, submit, saved, resume, allowIntake) {
   editing = { kind: 'issue', draftId: saved?.id, draftVersion: saved?.version };
   formDialog.classList.add('issue-composer');
   formDialog.classList.remove('composer-expanded');
@@ -5168,9 +6094,13 @@ function openIssueComposer(title, contextFields, body, submit, saved, resume) {
       <button type="button" class="button compact" data-action="save-issue-draft">Save as draft</button><button type="button" class="icon-button composer-expand" data-action="expand-composer" aria-label="Expand composer" aria-pressed="false" title="Expand composer">⤢</button><button type="button" class="icon-button" data-action="close-form" aria-label="Close dialog">×</button></div></header>
     <div class="form-body composer-body">${body}</div>
     <footer class="form-footer composer-footer"><p class="form-error" role="alert"></p><button type="button" class="button compact" data-action="save-draft-copy" hidden>Save a copy</button>
+      ${allowIntake ? '<button type="button" class="button compact composer-intake-entry" data-action="choose-composer-intake" hidden>Request forms</button>' : ''}
       <label class="composer-repeat"><input type="checkbox" name="create_more"> Create more</label><button type="submit" class="button primary">${submit}</button></footer>
     <div class="composer-dismiss" hidden><p>Save this issue as a draft?</p><button type="button" class="button compact" data-action="keep-composing">Keep editing</button><button type="button" class="button compact" data-action="discard-composer">Discard changes</button><button type="button" class="button compact primary" data-action="save-issue-draft">Save draft</button></div>
-    </form>`;
+    </form>${allowIntake ? `<section class="composer-intake" hidden><header class="form-header">
+      <button type="button" class="button compact" data-action="back-to-issue-composer">Back to issue</button><h2 id="composer-intake-title" tabindex="-1">Request forms</h2>
+      <button type="button" class="button compact" data-action="choose-composer-intake" hidden>Choose form</button></header>
+      <div data-composer-intake-content class="form-body"></div></section>` : ''}`;
   if (!formDialog.open) formDialog.showModal();
   formDialog.querySelector('[autofocus]').focus();
 }
@@ -5221,7 +6151,7 @@ async function changeCommentReaction(issue, id, emoji, active) {
 }
 
 function focusCommentReaction(id, emoji) {
-  const reactions = issueDialog.querySelector(`#${CSS.escape(id)} > .activity-content > .comment-reactions`);
+  const reactions = issueDialog.querySelector(`#${CSS.escape(id)} .comment-reactions`);
   const chip = emoji && reactions?.querySelector(`.reaction-chip[data-emoji="${CSS.escape(emoji)}"]`);
   (chip || reactions?.querySelector('.add-reaction'))?.focus({ preventScroll: true });
 }
@@ -5229,25 +6159,38 @@ function focusCommentReaction(id, emoji) {
 async function changeDocumentCommentReaction(id, commentId, emoji, active) {
   await api(`/api/documents/${id}/comments/${commentId}/reaction`, 'PATCH', { emoji, active });
   data = await api();
+  if (!await loadDocumentNow(id)) return;
+  const comment = document.getElementById(`document-comment-${commentId}`);
+  const chip = comment?.querySelector(`.reaction-chip[data-emoji="${CSS.escape(emoji.trim())}"]`);
+  (chip || comment?.querySelector('.add-reaction'))?.focus({ preventScroll: true });
+}
+
+// Loads the open document before drawing, so focus can return to the comment that changed.
+async function loadDocumentNow(id) {
   const item = get('documents', id);
   if (item && scope === `documents/${id}`) {
     const detail = await api(`/api/documents/${id}`);
-    if (scope === `documents/${id}`) {
-      documentLoad = { id, detail, version: item.version, updated: item.updated_at };
-      render();
-      const comment = document.getElementById(`document-comment-${commentId}`);
-      const chip = comment?.querySelector(`.reaction-chip[data-emoji="${CSS.escape(emoji.trim())}"]`);
-      (chip || comment?.querySelector('.add-reaction'))?.focus({ preventScroll: true });
-      return;
-    }
+    if (scope === `documents/${id}`) documentLoad = { id, detail, version: item.version, updated: item.updated_at };
   }
   render();
+  return Boolean(item) && scope === `documents/${id}`;
 }
 
 function updateComposerProperties(form) {
   if (!formDialog.classList.contains('issue-composer')) return;
+  const intake = form.querySelector('.composer-intake-entry');
+  if (intake) intake.hidden = !composerIntakeForms(form).length;
+  const templateToggle = form.querySelector('[popovertarget="composer-template-picker"]');
+  if (templateToggle) {
+    const template = get('issueTemplates', form.elements.template_id.value);
+    templateToggle.textContent = template?.name || 'Template';
+    templateToggle.title = template?.name || '';
+    templateToggle.setAttribute('aria-label', template ? `Template: ${template.name}` : 'Template');
+  }
   const count = new FormData(form).getAll('label_ids').length;
   form.querySelector('.composer-labels summary').textContent = count ? `Labels · ${count}` : 'Labels';
+  const linkCount = Array.from(form.querySelectorAll('.composer-resource-row input[type="url"]')).filter(input => input.value.trim()).length;
+  form.querySelector('.composer-resources summary').textContent = linkCount ? `Links · ${linkCount}` : 'Links';
   for (const select of form.querySelectorAll('.composer-properties select, .issue-composer-context select')) {
     select.title = select.selectedOptions[0]?.textContent || '';
   }
@@ -6094,7 +7037,7 @@ async function submitCycleIssues() {
   const { id, candidates, selected } = editing;
   const issues = candidates.filter(issue => selected.has(issue.id));
   if (!issues.length) return;
-  const { count } = await api('/api/issues/bulk', 'PATCH', cycleIssueUpdate(issues, id));
+  const { count } = await api('/api/issues/bulk', 'PATCH', issueBulkUpdate(issues, 'cycle_id', id));
   formDialog.close();
   await refreshQueueState();
   main.querySelector('[data-action="add-issues-to-cycle"]')?.focus({ preventScroll: true });
@@ -6120,7 +7063,8 @@ function projectViewForm(project) {
   openForm('Add project view', 'view', `${input('name', 'View name', '', 'text', 'required maxlength="60" autofocus')}
     <p class="field-hint">This tab is available to people with access to the project and the resources in its filters.</p>`, 'Add tab');
   editing.viewConfig = { scope: `projects/${project.id}`, attached: true,
-    tab: fromIssues ? tab : 'all', layout: fromIssues ? layout : 'list', filters: fromIssues ? issueViewFilters() : {} };
+    tab: fromIssues ? tab : 'all', layout: fromIssues ? layout : 'list', filters: fromIssues ? issueViewFilters() : {},
+    ...(fromIssues ? { display: displayPreferences() } : {}) };
 }
 
 function issueViewFilters() {
@@ -6536,6 +7480,8 @@ function workflowPage(team) {
 async function issueRulesForm(team) {
   const rule = await api(`/api/settings/teams/${team.id}/issue-rules`);
   const canceled = statusesFor(team.id).filter(status => status.category === 'canceled');
+  const completed = statusesFor(team.id).filter(status => status.category === 'completed');
+  const started = statusesFor(team.id).filter(status => status.category === 'started');
   openForm('Issue rules', 'team-issue-rules', `<p class="form-context">${escape(team.name)}</p>
     <section class="issue-rule-options" aria-label="Auto-close">
       <label class="setting-check"><input type="checkbox" name="rule_close" ${rule.close_days !== null ? 'checked' : ''}> Auto-close inactive issues</label>
@@ -6550,11 +7496,29 @@ async function issueRulesForm(team) {
         ${input('rule_archive_days', 'Inactive days after closing', rule.archive_days ?? 90, 'number', 'required min="1" max="3650"')}
       </fieldset>
     </section>
+    <section class="issue-rule-options" aria-label="Sub-issue completion">
+      <label class="setting-check"><input type="checkbox" name="rule_complete_parent" ${rule.complete_parent ? 'checked' : ''}> Complete the parent when its sub-issues are closed</label>
+      <label class="setting-check"><input type="checkbox" name="rule_complete_children" ${rule.complete_children ? 'checked' : ''}> Complete open sub-issues when the parent is completed</label>
+      <div data-hierarchy-rule-status>${field('rule_completion_status', 'Completed status', completed, rule.completion_status_id || completed[0]?.id, null, true)}</div>
+      <p class="field-hint">These rules run when an issue enters a completed status. They apply within this team and skip issues in Triage and requests with outstanding deadlines.</p>
+    </section>
+    <section class="issue-rule-options" aria-label="Pull requests">
+      <label class="setting-check"><input type="checkbox" name="rule_pr_open" ${rule.pr_open_status_id ? 'checked' : ''}> Move an issue when its pull request opens</label>
+      <fieldset class="form-grid" data-rule-fields="pr_open" ${rule.pr_open_status_id ? '' : 'disabled hidden'}>
+        ${field('rule_pr_open_status', 'Move to', started, rule.pr_open_status_id || started[0]?.id, null, true)}
+      </fieldset>
+      <label class="setting-check"><input type="checkbox" name="rule_pr_merge" ${rule.pr_merge ? 'checked' : ''}> Move an issue when its pull request merges</label>
+      <fieldset class="form-grid" data-rule-fields="pr_merge" ${rule.pr_merge ? '' : 'disabled hidden'}>
+        ${field('rule_pr_merge_status', 'Move to', [...started, ...completed], rule.pr_merge_status_id || completed[0]?.id, null, true)}
+      </fieldset>
+      <p class="field-hint">These rules apply to connected GitHub repositories. An issue with several pull requests moves after the last one closes.</p>
+    </section>
     <div class="issue-rules-preview">
       <button type="button" class="button compact" data-action="preview-issue-rules">Preview impact</button>
       <div id="issue-rules-impact" role="status"></div>
     </div>`, 'Save rules', team.id);
   editing.version = rule.version;
+  updateIssueRuleFields(formDialog.querySelector('#editor-form'));
 }
 
 function issueRuleValues(form) {
@@ -6563,6 +7527,12 @@ function issueRuleValues(form) {
     close_days: fields.rule_close.checked ? Number(fields.rule_close_days.value) : null,
     close_status_id: fields.rule_close.checked ? fields.rule_close_status.value : null,
     archive_days: fields.rule_archive.checked ? Number(fields.rule_archive_days.value) : null,
+    complete_parent: fields.rule_complete_parent.checked,
+    complete_children: fields.rule_complete_children.checked,
+    completion_status_id: fields.rule_complete_parent.checked || fields.rule_complete_children.checked ? fields.rule_completion_status.value : null,
+    pr_open_status_id: fields.rule_pr_open.checked ? fields.rule_pr_open_status.value : null,
+    pr_merge: fields.rule_pr_merge.checked,
+    pr_merge_status_id: fields.rule_pr_merge.checked ? fields.rule_pr_merge_status.value : null,
   };
 }
 
@@ -6570,6 +7540,8 @@ function updateIssueRuleFields(form) {
   for (const fields of form.querySelectorAll('[data-rule-fields]')) {
     fields.disabled = fields.hidden = !form.elements[`rule_${fields.dataset.ruleFields}`].checked;
   }
+  const hierarchyEnabled = form.elements.rule_complete_parent.checked || form.elements.rule_complete_children.checked;
+  form.querySelector('[data-hierarchy-rule-status]').hidden = form.elements.rule_completion_status.disabled = !hierarchyEnabled;
   form.querySelector('#issue-rules-impact').replaceChildren();
 }
 
@@ -6808,14 +7780,15 @@ function duplicateTemplateName(template) {
   }
 }
 
-function templateEditor(team, template, duplicate = false) {
+function templateEditor(team, template, duplicate = false, draft = false) {
   const config = template?.config || {};
-  const editingTemplate = template && !duplicate;
+  const editingTemplate = template && !duplicate && !draft;
   const name = duplicate ? duplicateTemplateName(template) : template?.name;
   const labels = data.labels.filter(label => !label.archived_at && (!label.team_id || label.team_id === team?.id));
   const pendingEstimate = team?.estimate_enabled ? field('estimate', 'Estimate', estimateOptions(team), config.estimate ?? '', 'Keep issue default') : '';
   openForm(duplicate ? 'Duplicate issue template' : editingTemplate ? 'Edit issue template' : 'New issue template', 'issue-template', `
-    <p class="form-context">${escape(team?.name || data.workspace.name)}</p>
+    ${editingTemplate ? `<p class="form-context">${escape(team?.name || data.workspace.name)}</p>` : field('template_scope', 'Location', data.teams.filter(item => !item.retired_at), team?.id || '', 'Workspace')}
+    ${draft ? '<p class="form-context" role="status">Location changed. Team defaults were cleared. Review properties before saving.</p>' : ''}
     ${input('name', 'Template name', name, 'text', 'required maxlength="60" autofocus')}
     ${input('title', 'Issue title (optional)', config.title, 'text', 'maxlength="200"')}
     ${markdownEditor({ name: 'description', label: 'Issue description', value: config.description })}
@@ -7233,12 +8206,12 @@ async function submitProjectCadence(form, preview = false) {
 }
 
 function resourceLinkForm(kind, item, resource, remove = false) {
-  const editable = kind === 'project' ? item?.can_edit : item?.can_manage && !item.archived_at;
+  const editable = canEditResourceLinks(kind, item);
   if (!editable || resource && item.id !== resource[kind + '_id']) return;
   const version = resource ? `<input type="hidden" name="if_updated_at" value="${escape(resource.updated_at)}">` : '';
   const title = remove ? `Remove ${kind} link` : resource ? `Edit ${kind} link` : `Add ${kind} link`;
   openForm(title, 'resource-link',
-    `<p class="form-context">${escape(item.name)}</p>${version}${remove ? `<p>Remove “${escape(resource.name)}”?</p>` : `
+    `<p class="form-context">${escape(kind === 'issue' ? item.identifier : item.name)}</p>${version}${remove ? `<p>Remove “${escape(resource.name)}”?</p>` : `
     ${input('url', 'URL', resource?.url, 'url', 'required maxlength="2048" autofocus placeholder="https://"')}
     ${input('name', 'Title (optional)', resource?.name, 'text', 'maxlength="100"')}`}`,
     remove ? 'Remove link' : resource ? 'Save link' : 'Add link', resource?.id);
@@ -7372,9 +8345,10 @@ async function submitResourceLink(form) {
 
 function focusResourceLink(kind, parentId, id) {
   const current = context();
-  if (current.page !== `${kind}s` || current.id !== parentId) return;
-  (main.querySelector(`[popovertarget="resource-link-menu-${CSS.escape(id || '')}"]`)
-    || main.querySelector(`[data-action="add-${kind}-resource"]`))?.focus({ preventScroll: true });
+  if (kind === 'issue' ? openedIssue()?.id !== parentId : current.page !== `${kind}s` || current.id !== parentId) return;
+  const root = kind === 'issue' ? issueDialog : main;
+  (root.querySelector(`[popovertarget="resource-link-menu-${CSS.escape(id || '')}"]`)
+    || root.querySelector(`[data-action="add-${kind}-resource"]`))?.focus({ preventScroll: true });
 }
 
 function projectDocumentLinkForm(project, document) {
@@ -7597,6 +8571,49 @@ function duplicateForm(issue, remove) {
   if (!remove) updateRelationPicker('');
 }
 
+function issueMergeForm(issue) {
+  if (!issue || issueReadOnly(issue) || awaitingTriage(issue) || issue.is_duplicate || data.role === 'guest') return;
+  openForm('Merge into issue', 'issue-merge', `<p class="form-context">${escape(issue.identifier)} · ${escape(issue.title)}</p>
+    ${issuePicker('merge_target_id', 'Destination issue')}<div class="issue-picker-preview" hidden></div>
+    <div class="issue-merge-review" role="status"></div>`, 'Review merge', issue.id);
+  editing.mergeTeam = issue.team_id;
+  updateRelationPicker('');
+}
+
+async function submitIssueMerge(form) {
+  const source = editing.id;
+  const target = form.elements.merge_target_id.value;
+  const path = `/api/issues/${source}/merge`;
+  if (editing.mergeReview?.target === target) {
+    try {
+      const result = await api(path, 'POST', { target_id: target, review: editing.mergeReview.review });
+      formDialog.close();
+      await refreshQueueState();
+      const merged = get('issues', result.id);
+      if (merged) location.hash = issueLink(merged);
+      toast(`Merged into ${result.identifier}`);
+    } catch (error) {
+      if (error.status === 409 || error.status === 404) clearIssueMergeReview(form);
+      throw error;
+    }
+    return;
+  }
+  const review = await api(`${path}/preview`, 'POST', { target_id: target });
+  if (!form.isConnected || form.elements.merge_target_id.value !== target) return;
+  editing.mergeReview = { target, review };
+  const summary = form.querySelector('.issue-merge-review');
+  summary.innerHTML = `<p>Copy ${review.files.length} ${review.files.length === 1 ? 'attachment' : 'attachments'} and ${review.links.length} ${review.links.length === 1 ? 'link' : 'links'} to the destination.</p>
+    ${review.files.length || review.links.length ? `<ul>${[...review.files, ...review.links].map(item => `<li>${escape(item.name)}</li>`).join('')}</ul>` : ''}
+    <p>The source becomes a duplicate and keeps its discussion. Requests tracking the source follow the destination. Copies stay on the destination if you later remove the duplicate link.</p>`;
+  form.querySelector('[type="submit"]').textContent = 'Merge issues';
+}
+
+function clearIssueMergeReview(form) {
+  editing.mergeReview = undefined;
+  form.querySelector('.issue-merge-review').replaceChildren();
+  form.querySelector('[type="submit"]').textContent = 'Review merge';
+}
+
 async function submitIssueDuplicate(form) {
   const { id, version } = editing;
   const values = new FormData(form);
@@ -7624,7 +8641,8 @@ function relationForm(issue, kind = 'related') {
 
 function updateRelationPicker(query) {
   const picker = formDialog.querySelector('.relation-picker');
-  const duplicate = picker.name === 'duplicate_of_id';
+  const merge = picker.name === 'merge_target_id';
+  const duplicate = picker.name === 'duplicate_of_id' || merge;
   const child = picker.name === 'child_id';
   const linked = new Set([editing.id]);
   if (duplicate) linked.add(get('issues', editing.id)?.duplicate_of_id);
@@ -7642,6 +8660,7 @@ function updateRelationPicker(query) {
   }
   const candidates = data.issues.filter(issue => !issue.archived_at && !linked.has(issue.id)
     && (!duplicate || !issue.is_duplicate)
+    && (!merge || issue.team_id === editing.mergeTeam && !awaitingTriage(issue))
     && (!child || issue.team_id === parent?.team_id && issue.parent_id !== editing.id)
     && matchesSearch(issue, query));
   const results = candidates.slice(0, 50);
@@ -7652,6 +8671,7 @@ function updateRelationPicker(query) {
     picker.size = Math.max(2, Math.min(5, results.length));
     updateIssuePickerPreview(picker.value);
   }
+  if (merge && editing.mergeReview?.target !== picker.value) clearIssueMergeReview(picker.form);
 }
 
 function updateIssuePickerPreview(id) {
@@ -7726,6 +8746,63 @@ async function submitSelectedIssuesMove(form) {
   await refreshQueueState();
   main.querySelector('[data-action="find-in-view"]')?.focus({ preventScroll: true });
   toast(`Moved ${result.count} ${result.count === 1 ? 'issue' : 'issues'} to ${get('teams', teamId)?.name || 'the destination team'}`);
+}
+
+function bulkMilestoneField(project) {
+  return field('milestone_id', 'Milestone', [{ id: 'none', name: 'Clear milestone' }, ...milestonesFor(project)], '', 'Keep current');
+}
+
+function editSelectedIssuesForm() {
+  const issues = shownIssues().filter(issue => selection.has(issue.id));
+  if (!issues.length || issues.some(issueReadOnly)) return;
+  if (issues.length > 500) return toast('Select up to 500 issues.');
+  const teams = [...new Set(issues.map(issue => issue.team_id))];
+  const projects = projectsFor(teams[0]).filter(project => teams.every(team => data.projectTeams.some(link => link.team_id === team && link.project_id === project.id)));
+  const project = issues.every(issue => issue.project_id === issues[0].project_id) ? projects.find(item => item.id === issues[0].project_id)?.id : null;
+  const scales = teams.map(id => estimateOptions(get('teams', id)));
+  const estimates = scales[0].filter(option => scales.every(scale => scale.some(item => item.id === option.id)));
+  const commonEstimates = estimates.map(option => ({ ...option, name: scales.every(scale => scale.some(item => item.id === option.id && item.name === option.name)) ? option.name : pointLabel(option.id) }));
+  const add = data.labels.filter(label => !label.archived_at && (!label.team_id || teams.every(team => team === label.team_id)));
+  const issueIds = new Set(issues.map(issue => issue.id));
+  const assigned = new Set(data.issueLabels.filter(link => issueIds.has(link.issue_id)).map(link => link.label_id));
+  const remove = data.labels.filter(label => assigned.has(label.id));
+  const labelChoices = labels => labels.map(label => ({ ...label, name: label.team_id ? `${label.name} · ${get('teams', label.team_id).code}` : label.name }));
+  openForm('Edit selected issues', 'edit-selected-issues', `<p class="form-context">${issues.length === 1 ? escape(issues[0].identifier) : `${issues.length} selected issues`}</p>
+    <div class="form-grid">
+      ${field('project_id', 'Project', [{ id: 'none', name: 'Clear project' }, ...projects], '', 'Keep current')}
+      <div data-bulk-milestones>${bulkMilestoneField(project)}</div>
+      ${commonEstimates.length || issues.some(issue => issue.estimate !== null) ? field('estimate', 'Estimate', [{ id: 'none', name: 'Clear estimate' }, ...commonEstimates], '', 'Keep current') : ''}
+      ${field('due_action', 'Due date', [{ id: 'set', name: 'Set due date' }, { id: 'none', name: 'Clear due date' }], '', 'Keep current')}
+      <div data-bulk-due-date hidden>${input('due_date', 'New due date', '', 'date', 'disabled')}</div>
+    </div>
+    ${add.length ? checklist('add_labels', 'Add labels', labelChoices(add), []) : ''}
+    ${remove.length ? checklist('remove_labels', 'Remove labels', labelChoices(remove), []) : ''}`, 'Apply changes',
+    issues.map(({ id, updated_at }) => ({ id, updated_at })));
+  editing.commonProject = project;
+  formDialog.querySelector('[name="project_id"]').focus();
+}
+
+async function submitSelectedIssueProperties(form) {
+  const values = new FormData(form);
+  const value = {};
+  for (const key of ['project_id', 'milestone_id', 'estimate']) {
+    const next = values.get(key);
+    if (next) value[key] = next === 'none' ? null : key === 'estimate' ? Number(next) : next;
+  }
+  const due = values.get('due_action');
+  if (due) value.due_date = due === 'none' ? null : values.get('due_date');
+  for (const key of ['add_labels', 'remove_labels']) {
+    const labels = values.getAll(key);
+    if (labels.length) value[key] = labels;
+  }
+  if (!Object.keys(value).length) throw new Error('Choose at least one change.');
+  const result = await api('/api/issues/bulk', 'PATCH', issueBulkUpdate(editing.id, 'properties', value));
+  selection.clear();
+  selectionAnchor = rangeBase = undefined;
+  formDialog.close();
+  await refreshQueueState();
+  main.querySelector('[data-action="find-in-view"]')?.focus({ preventScroll: true });
+  toast(result.count ? `Updated ${result.count} ${result.count === 1 ? 'issue' : 'issues'}` : 'No changes needed');
 }
 
 async function submitIssueMove(form) {
@@ -7811,6 +8888,45 @@ async function recoverIssue(issue) {
   if (origin.page === 'archive/deleted' && origin.issue) location.hash = issueLink(recovered, recovered.archived_at ? 'archive' : 'issues');
   else if (origin.page === 'archive/deleted') (main.querySelector('[data-action="recover-issue"]') || main).focus({ preventScroll: true });
   toast(`${recovered.identifier} recovered`);
+}
+
+function selectedIssueLifecycleForm(deleted) {
+  const issues = deleted ? shownIssues().filter(issue => selection.has(issue.id))
+    : data.deletedIssues.filter(issue => deletedIssueSelection.has(issue.id));
+  if (data.role === 'guest' || !issues.length || issues.some(issueInRetiredTeam)) return;
+  if (issues.length > 500) return toast('Select up to 500 issues.');
+  const verb = deleted ? 'Delete' : 'Recover';
+  const noun = issues.length === 1 ? 'issue' : 'issues';
+  const visible = new Set(visibleIssueLinks().map(link => link.dataset.issueLink));
+  const collapsed = deleted ? issues.filter(issue => !visible.has(issue.id)).length : 0;
+  openForm(`${verb} selected issues`, 'selected-issue-lifecycle', `<p>${verb} ${issues.length} ${noun}?${collapsed ? ` ${collapsed} selected ${collapsed === 1 ? 'issue is' : 'issues are'} in collapsed groups.` : ''}</p>
+    <ul class="issue-lifecycle-review">${issues.slice(0, 8).map(issue => `<li><span class="issue-id">${escape(issue.identifier)}</span> ${escape(issue.title)}</li>`).join('')}</ul>
+    ${issues.length > 8 ? `<p class="muted">${issues.length - 8} more selected</p>` : ''}
+    ${deleted ? '<p class="muted">You can recover these issues from Recently deleted for 30 days.</p>' : ''}`, `${verb} ${noun}`,
+    issues.map(({ id, updated_at }) => ({ id, updated_at })));
+  editing.deleted = deleted;
+  formDialog.querySelector('.form-footer [data-action="close-form"]').focus();
+}
+
+async function changeSelectedIssuesDeleted(issues, deleted) {
+  const result = await api('/api/issues/bulk-deleted', 'PATCH', { issues, deleted });
+  for (const issue of result.issues) {
+    selection.delete(issue.id);
+    deletedIssueSelection.delete(issue.id);
+  }
+  if (deleted) selectionAnchor = rangeBase = undefined;
+  await refreshQueueState();
+  const count = result.issues.length;
+  toast(`${count} ${count === 1 ? 'issue' : 'issues'} ${deleted ? 'deleted' : 'recovered'}`, deleted ? () => changeSelectedIssuesDeleted(result.issues, false) : undefined);
+}
+
+async function submitSelectedIssueLifecycle() {
+  const { id, deleted } = editing;
+  await changeSelectedIssuesDeleted(id, deleted);
+  formDialog.close();
+  const focus = deleted ? visibleIssueLinks()[0] || main.querySelector('[data-action="find-in-view"]')
+    : main.querySelector('#select-deleted-issues, [data-archive-team]');
+  (focus || main).focus({ preventScroll: true });
 }
 
 function planningLifecycleForm(item, action, detail = '') {
@@ -8059,7 +9175,18 @@ const searchEntities = { issues: 'Issues', projects: 'Projects', initiatives: 'I
 
 function search(mode = 'search') {
   if (searchDialog.open && searchDialog.dataset.mode === mode) return;
-  if (!searchDialog.open) searchDialog.dataset.originIssue = document.activeElement.closest('[data-issue-link]')?.dataset.issueLink || previewId || '';
+  if (!searchDialog.open) {
+    const trigger = document.activeElement;
+    const issueLink = trigger.closest('[data-issue-link]');
+    searchDialog.dataset.originIssue = issueLink?.dataset.issueLink || previewId || '';
+    const action = trigger.dataset.action;
+    searchFocusOrigin = {
+      route: location.hash, trigger,
+      selector: issueLink ? `[data-issue-link="${CSS.escape(issueLink.dataset.issueLink)}"]`
+        : trigger.id ? `#${CSS.escape(trigger.id)}`
+          : action ? `[data-action="${CSS.escape(action)}"]${trigger.dataset.id ? `[data-id="${CSS.escape(trigger.dataset.id)}"]` : ''}` : null,
+    };
+  }
   searchDialog.dataset.mode = mode;
   const commands = mode === 'commands';
   searchDialog.setAttribute('aria-label', commands ? 'Command menu' : mode === 'help' ? 'Keyboard shortcuts' : 'Search the workspace');
@@ -8074,13 +9201,26 @@ function search(mode = 'search') {
   searchDialog.innerHTML = `<div class="search-head"><span class="search-icon" aria-hidden="true"></span><input id="workspace-search" type="search" placeholder="${commands ? 'Find a command…' : 'Search the workspace…'}" aria-label="${commands ? 'Find a command' : 'Search the workspace'}" autofocus maxlength="160">${close}</div>
     ${commands ? '' : `
     <div class="search-filters"><select id="search-entity" aria-label="Result type">${placeholder('All types', [...Object.entries(searchEntities).map(([id, name]) => ({ id, name })), { id: 'commands', name: 'Commands' }])}</select>
-    <select id="search-team" aria-label="Search team">${placeholder('All teams', data.teams)}</select></div>`}
+    <select id="search-team" aria-label="Search team">${placeholder('All teams', data.teams)}</select>
+    <button type="button" class="button compact" popovertarget="workspace-search-syntax">Syntax</button>
+    <div id="workspace-search-syntax" popover><p><code>type:issue team:PRD is:open</code></p>
+    <p>Use <code>status:</code>, <code>assignee:</code>, <code>label:</code>, or <code>project:</code> for issues. Quote names with spaces and use a minus sign to exclude a value.</p></div></div>`}
     <div class="search-results" id="search-results"></div><footer class="search-footer">${hint('Up and down arrows', '↑ ↓')} Navigate ${hint('Enter', 'Enter')} Open
     <button type="button" class="text-button" data-action="${commands ? 'open-global-search' : 'open-command-menu'}">${commands ? 'Search' : 'Commands'}</button>
     <button type="button" class="text-button" data-action="shortcut-help">Shortcuts</button></footer>`;
   searchResults('');
   if (!searchDialog.open) searchDialog.showModal();
   searchDialog.querySelector('#workspace-search').focus();
+}
+
+function restoreSearchFocus(origin) {
+  if (!origin || location.hash !== origin.route || searchDialog.open || formDialog.open) return;
+  const focused = document.activeElement;
+  if (focused !== document.body && focused !== document.documentElement && !searchDialog.contains(focused)) return;
+  const root = issueDialog.open ? issueDialog : document;
+  const firstVisible = selector => [...root.querySelectorAll(selector)].find(item => item.getClientRects().length && !item.disabled);
+  const original = origin.trigger.isConnected && root.contains(origin.trigger) && origin.trigger.getClientRects().length && !origin.trigger.disabled ? origin.trigger : null;
+  (original || (origin.selector && firstVisible(origin.selector)) || firstVisible(issueDialog.open ? '#issue-title' : '[data-action="search"]'))?.focus({ preventScroll: true });
 }
 
 const platformShortcut = keys => `${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'} ${keys}`;
@@ -8093,17 +9233,19 @@ function workspaceCommands() {
   const control = (key, label, root, selector, shortcut, unavailable) => ({ key, label, shortcut,
     run: root.querySelector(selector) ? click(root, selector) : null, unavailable });
   const navigate = [
-    ['Inbox', 'inbox', 'G then I'], ['All issues', 'issues'], ['My issues', 'mine'], ['Home', 'home'],
-    ['Projects', 'projects'], ['Documents', 'documents'], ['Cycles', 'cycles'], ['Saved views', 'views'], ['Archive', 'archive'],
+    ['Inbox', 'inbox'], ['All issues', 'issues'], ['My issues', 'mine'], ['Home', 'home'],
+    ['Projects', 'projects'], ['Documents', 'documents'], ['Cycles', 'cycles'], ['Releases', 'releases'], ['Saved views', 'views'], ['Archive', 'archive'],
     ...(data.intakeForms.length ? [['Request forms', 'intake']] : []), ['Customer requests', 'requests'],
     ...(data.role === 'guest' ? [] : [['Initiatives', 'initiatives'], ['Reviews', 'reviews'], ['Insights', 'insights']]),
-  ].map(([label, route, shortcut]) => ({ key: route, label, shortcut, run: () => { location.hash = route; } }));
+    ...(automationTeams().length ? [['Automations', 'automations']] : []), ...(data.role === 'owner' ? [['Workspace settings', 'settings']] : []),
+  ].map(([label, route]) => ({ key: route, label, shortcut: pageShortcut(route), run: () => { location.hash = route; } }));
   const create = [{ key: 'new-issue', label: 'New issue', shortcut: 'C', run: activeTeams().length ? () => issueForm() : null, unavailable: 'A team is required.' }];
   if (data.role !== 'guest') create.push({ key: 'new-project', label: 'New project', run: data.teams.length ? () => projectForm() : null, unavailable: 'A team is required.' },
     { key: 'new-initiative', label: 'New initiative', run: () => initiativeForm() }, { key: 'new-document', label: 'New document', run: () => documentForm() });
   const work = [
     { key: 'open-issue', label: 'Open highlighted issue', shortcut: 'Enter', run: row && !issue ? () => { location.hash = issueLink(row); } : null, unavailable: 'Focus an issue row first.' },
     control('move-issue', 'Move open issue', issueDialog, '[data-action="move-issue"]', platformShortcut('Shift M'), 'Open an editable issue.'),
+    control('copy-issue-branch', 'Copy branch name', issueDialog, '[data-action="copy-issue-branch"]', platformShortcut('Shift .'), 'Open an issue.'),
     { key: 'add-relation', label: 'Add issue relationship', run: (issue || row) && !(issue || row).archived_at ? () => relationForm(issue || row) : null, unavailable: 'Open or focus an active issue.' },
     control('move-selection', 'Move selected issues', main, '#bulk-actions:not([hidden]) [data-action="move-selected-issues"]', '', 'Select movable issues first.'),
     { key: 'edit-project', label: 'Edit project', run: project?.can_edit ? () => projectForm(project) : null, unavailable: project ? 'You need edit access to this project.' : 'Open a project first.' },
@@ -8112,6 +9254,7 @@ function workspaceCommands() {
   const favorite = currentFavoriteControl();
   const display = [
     control('find', 'Find in issue view', main, '[data-action="find-in-view"]', platformShortcut('F'), 'Open an issue view first.'),
+    control('filter-rules', 'Advanced issue filter', main, '[data-action="edit-filter-rules"]', 'Shift F', 'Open an issue view first.'),
     control('layout', layout === 'board' ? 'Switch to issue list' : 'Switch to issue board', main, `[data-layout="${layout === 'board' ? 'list' : 'board'}"]`, platformShortcut('B'), 'Open an issue view first.'),
     control('properties', 'Toggle project properties', main, '[data-action="project-properties"]', platformShortcut('I'), 'Open a project first.'),
     { key: 'favorite', label: favorite?.title || 'Toggle favorite', shortcut: 'Alt F', run: favorite ? () => currentFavoriteControl()?.click() : null, unavailable: 'Open an item that supports favorites.' },
@@ -8123,11 +9266,14 @@ function workspaceCommands() {
 
 function shortcutHelp() {
   const groups = {
-    Workspace: [['Search', platformShortcut('K') + ' or /'], ['Command menu', platformShortcut('Shift K')], ['Keyboard shortcuts', '?'], ['New issue', 'C'], ['New issue from template', 'Alt C'], ['Inbox', 'G then I'], ['Toggle favorite', 'Alt F']],
-    'Issue views': [['Find in view', platformShortcut('F')], ['Switch list or board', platformShortcut('B')], ['Display options', 'Shift V'], ['Navigate rows', 'J / K or ↑ / ↓'], ['Select range', 'Shift + navigation'], ['Select visible issues', platformShortcut('A')], ['Select focused issue', 'X'], ['Preview focused issue', 'Space'], ['Open row menu', 'Shift F10'], ['Clear preview or selection', 'Esc']],
-    'Issue detail and composer': [['Previous or next issue', 'K / J'], ['Move issue', platformShortcut('Shift M')], ['Focus estimate', 'Shift E'], ['Follow issue', 'Shift S'], ['Add relationship', 'M then R'], ['Set blocked by', 'M then B'], ['Set blocks', 'M then X'], ['Submit composer', platformShortcut('Enter')]],
+    Workspace: [['Search', platformShortcut('K') + ' or /'], ['Command menu', platformShortcut('Shift K')], ['Keyboard shortcuts', '?'], ['New issue', 'C'], ['New issue from template', 'Alt C'], ['Toggle favorite', 'Alt F']],
+    'Go to a page': [['Inbox', 'inbox'], ['All issues', 'issues'], ['My issues', 'mine'], ['Home', 'home'], ['Projects', 'projects'], ['Documents', 'documents'],
+      ['Cycles', 'cycles'], ['Saved views', 'views'], ['Releases', 'releases'], ...(data.role === 'owner' ? [['Workspace settings', 'settings']] : [])].map(([label, page]) => [label, pageShortcut(page)]),
+    'Issue views': [['Find in view', platformShortcut('F')], ['Switch list or board', platformShortcut('B')], ['Display options', 'Shift V'], ['Advanced filter', 'Shift F'], ['Navigate rows', 'J / K or ↑ / ↓'], ['Select range', 'Shift + navigation'], ['Select visible issues', platformShortcut('A')], ['Select focused issue', 'X'], ['Preview focused issue', 'Space'], ['Open row menu', 'Shift F10'], ['Clear preview or selection', 'Esc']],
+    'Issue detail and composer': [['Previous or next issue', 'K / J'], ['Change status', 'S'], ['Change assignee', 'A'], ['Change priority', 'P'], ['Edit labels', 'L'], ['Choose due date', 'D'], ['Change project', 'Shift P'], ['Change cycle', 'Shift C'], ['Move issue', platformShortcut('Shift M')], ['Copy branch name', platformShortcut('Shift .')], ['Comment on selected text', platformShortcut('Alt M')], ['Focus estimate', 'Shift E'], ['Follow issue', 'Shift S'], ['Add relationship', 'M then R'], ['Set blocked by', 'M then B'], ['Set blocks', 'M then X'], ['Submit composer', platformShortcut('Enter')]],
     'Inbox and Triage': [['Navigate queue', 'J / K or ↑ / ↓'], ['Toggle Inbox read state', 'U'], ['Snooze', 'H'], ['Accept / decline / duplicate Triage', '1 / 2 / 3'], ['Close preview', 'Esc']],
     Projects: [['Toggle properties panel', platformShortcut('I')]],
+    Documents: [['Comment on selected text', platformShortcut('Alt M')]],
   };
   return `<div class="search-results shortcut-help">${Object.entries(groups).map(([label, entries]) => `<section><h3 class="search-group">${label}</h3><dl>${entries.map(([action, keys]) => `<div><dt>${action}</dt><dd>${hint(keys, keys)}</dd></div>`).join('')}</dl></section>`).join('')}</div>`;
 }
@@ -8162,20 +9308,57 @@ function searchTeamMatch(kind, item, team) {
   return item.team_id === team;
 }
 
+function issueSearchText(issue, comments = []) {
+  return [issue.title, ...[issue.identifier, ...aliasIds(issue)].flatMap(id => [id, id.replace('-', '')]), issue.description,
+    ...comments.map(entry => entry.body)].join(' ');
+}
+
+function matchesSearchProperties(kind, item, operators, day) {
+  if (!operators.size) return true;
+  const archived = item.archived_at || item.effectively_archived || item.retired_at;
+  const properties = {
+    type: [kind, kind.slice(0, -1)],
+    is: [archived ? 'archived' : 'active'],
+  };
+  if (operators.has('team')) properties.team = data.teams.filter(team => searchTeamMatch(kind, item, team.id))
+    .flatMap(team => [team.id, team.code, team.name]);
+  if (kind === 'issues') {
+    const status = get('statuses', item.status_id);
+    const person = get('people', item.assignee_id);
+    const project = get('projects', item.project_id);
+    properties.is.push(['completed', 'canceled'].includes(status?.category) || archived ? 'closed' : 'open');
+    properties.status = [status?.name, status?.category, status?.id];
+    properties.assignee = [person?.name, person?.id, item.assignee_id === data.viewer ? 'me' : undefined, !item.assignee_id ? 'unassigned' : undefined];
+    properties.project = [project?.name, project?.id];
+    if (operators.has('label')) properties.label = labelsFor(item).flatMap(label => [label.name, label.id]);
+    if (operators.has('priority')) properties.priority = [item.priority, priorityNames[item.priority]];
+    if (operators.has('has')) properties.has = Object.entries({
+      'due-date': item.due_date, assignee: item.assignee_id, project: item.project_id, cycle: item.cycle_id,
+      milestone: item.milestone_id, estimate: item.estimate != null, label: labelsFor(item).length, description: item.description?.trim(),
+    }).filter(([, present]) => present).map(([field]) => field);
+    if (operators.has('due')) {
+      const endOfWeek = new Date(Date.parse(day) + 7 * 86_400_000).toISOString().slice(0, 10);
+      properties.due = [item.due_date || 'none', ...(overdue(item, day) ? ['overdue'] : []),
+        ...(item.due_date && isOpen(item) && item.due_date >= day && item.due_date <= endOfWeek ? ['week'] : [])];
+    }
+  }
+  return matchesWorkspaceSearch(operators, properties);
+}
+
 function searchResults(query) {
   clearTimeout(documentSearchTimer);
   const type = searchDialog.querySelector('#search-entity')?.value || '';
   const team = searchDialog.querySelector('#search-team')?.value || '';
-  const terms = searchTerms(query);
-  const hasText = terms.length > 0;
-  const show = kind => !type || kind === type;
+  const commandMode = searchDialog.dataset.mode === 'commands';
+  const { terms, operators } = commandMode ? { terms: searchTerms(query), operators: new Map() } : workspaceSearchQuery(query);
+  const hasText = terms.length > 0 || operators.size > 0;
+  const show = kind => (!type || kind === type) && matchesSearchOperator(operators, 'type', [kind, kind.slice(0, -1)]);
   const titleRank = title => !hasText ? 0 : matchesTerms(title, terms) ? 0 : 1;
   const group = (label, results) => results.length ? `<div class="search-group">${label}</div>${results.join('')}` : '';
   const highlight = value => searchHighlight(value, terms);
   const result = (kind, item, route, title, context) => `<a class="search-result" href="${escape(route)}" ${kind === 'documents' ? `data-search-document="${escape(item.id)}"` : ''}>
     <span class="search-result-copy"><span>${highlight(title)}</span>${context ? `<small>${highlight(context)}</small>` : ''}</span>
     ${item.archived_at || item.effectively_archived ? '<span class="subtle-tag">Archived</span>' : ''}</a>`;
-  const commandMode = searchDialog.dataset.mode === 'commands';
   const commandGroups = workspaceCommands();
   const commandRow = command => `<button type="button" class="search-result" data-action="run-workspace-command" data-id="${command.key}" ${command.run ? '' : 'aria-disabled="true"'}>
     <span class="search-result-copy"><span>${highlight(command.label)}</span>${command.run ? '' : `<small>${escape(command.unavailable)}</small>`}</span>
@@ -8186,7 +9369,7 @@ function searchResults(query) {
       || empty('No commands found', 'Try a different command name.');
     return;
   }
-  const commands = !team && show('commands') ? group('Commands', Object.values(commandGroups).flat()
+  const commands = !team && show('commands') && matchesSearchProperties('commands', {}, operators) ? group('Commands', Object.values(commandGroups).flat()
     .filter(command => command.run && matchesTerms(command.label, terms)).map(commandRow)) : '';
   const issueResults = show('issues') ? (() => {
     const comments = hasText ? Map.groupBy(data.activity.filter(entry => entry.kind === 'comment' && !entry.deleted_at), entry => entry.issue_id) : new Map();
@@ -8194,17 +9377,19 @@ function searchResults(query) {
     const exact = issue => terms.length === 1 && !terms[0].exclude
       && ids(issue).some(id => id.toLowerCase().replace('-', '') === terms[0].value.replace('-', ''));
     const recent = recentIssues().map(id => get('issues', id)).filter(issue => issue && !issue.archived_at && searchTeamMatch('issues', issue, team));
-    const items = hasText ? data.issues.filter(issue => searchTeamMatch('issues', issue, team) && (exact(issue)
-      || matchesTerms([issue.title, ...ids(issue), issue.description, ...(comments.get(issue.id) || []).map(entry => entry.body)].join(' '), terms)))
+    const day = today();
+    const items = hasText ? data.issues.filter(issue => searchTeamMatch('issues', issue, team) && matchesSearchProperties('issues', issue, operators, day)
+      && (exact(issue) || matchesTerms(issueSearchText(issue, comments.get(issue.id)), terms)))
       .sort((a, b) => Number(exact(b)) - Number(exact(a)) || titleRank(a.title) - titleRank(b.title)
         || Number(Boolean(a.archived_at)) - Number(Boolean(b.archived_at)) || b.updated_at.localeCompare(a.updated_at))
       : recent.length ? recent : data.issues.filter(issue => !issue.archived_at && searchTeamMatch('issues', issue, team)).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return group(hasText || !recent.length ? 'Issues' : 'Recent issues', items.slice(0, hasText ? 8 : 5).map(issue =>
       result('issues', issue, issueLink(issue, issue.archived_at ? 'archive' : 'issues'), issue.title,
-        [issue.identifier, get('teams', issue.team_id)?.name, get('projects', issue.project_id)?.name].filter(Boolean).join(' · '))));
+        [issue.identifier, exact(issue) && aliasIds(issue).find(id => id.toLowerCase().replace('-', '') === terms[0].value.replace('-', '')),
+          get('teams', issue.team_id)?.name, get('projects', issue.project_id)?.name].filter(Boolean).join(' · '))));
   })() : '';
   const otherResults = Object.entries(searchEntities).filter(([kind]) => !['issues', 'documents'].includes(kind) && show(kind) && (hasText || type || team)).map(([kind, label]) => {
-    const items = data[kind].filter(item => searchTeamMatch(kind, item, team) && matchesTerms([item.name, item.description, item.summary, item.code].join(' '), terms))
+    const items = data[kind].filter(item => searchTeamMatch(kind, item, team) && matchesSearchProperties(kind, item, operators) && matchesTerms([item.name, item.description, item.summary, item.code].join(' '), terms))
       .sort((a, b) => titleRank(a.name) - titleRank(b.name) || a.name.localeCompare(b.name)).slice(0, type ? 12 : 4);
     return group(label, items.map(item => result(kind, item, kind === 'views' ? savedViewRoute(item) : `#${kind === 'teams' ? 'team' : kind}/${item.id}`,
       item.name, kind === 'teams' ? item.code : kind === 'views' ? viewScopeGroup(item.config.scope).name : get('teams', item.team_id)?.name)));
@@ -8220,7 +9405,7 @@ function searchResults(query) {
     const target = searchDialog.querySelector('#search-document-results');
     documentSearchTimer = setTimeout(async () => {
       try {
-        const results = await api(`/api/documents/search?${new URLSearchParams({ q: query.trim(), ...(team ? { team } : {}) })}`);
+        const results = await api(`/api/documents/search?${new URLSearchParams({ q: query.trim(), syntax: 'workspace', ...(team ? { team } : {}) })}`);
         if (!searchDialog.open || !target.isConnected) return;
         target.innerHTML = docRows(results.map(item => get('documents', item.id)).filter(Boolean)) || (local ? '' : noMatches());
       } catch {
@@ -8342,6 +9527,7 @@ async function submitEditor(form) {
   const path = `/api/${kind}s${id ? `/${id}` : ''}`;
   if (kind === 'issue') {
     delete body.create_more;
+    addComposerResources(values, body);
     addComposerRecurrence(form, body);
     body.priority = Number(body.priority);
     if (!body.template_id) delete body.template_id;
@@ -8389,7 +9575,7 @@ async function submitEditor(form) {
         filters: Object.fromEntries(projectViewFilters.filter(key => state[key]).map(key => [key, state[key]])),
       };
     } else body.config = current.page === 'initiatives' ? { scope: 'initiatives', display: initiativeDisplay(), filters: currentInitiativeFilters() }
-      : { scope: current.id ? `${current.page}/${current.id}` : current.page, tab, layout, filters: issueViewFilters(),
+      : { scope: current.id ? `${current.page}/${current.id}` : current.page, tab, layout, filters: issueViewFilters(), display: displayPreferences(),
         ...(id && savedView()?.config.attached ? { attached: true } : {}) };
   }
   let updated;
@@ -8421,6 +9607,10 @@ async function submitEditor(form) {
   if (kind === 'issue' && !id && values.has('create_more')) {
     form.elements.title.value = '';
     resetEditorSource(form.elements.description, '');
+    const resources = form.querySelector('.composer-resources');
+    resources.querySelector('ul').replaceChildren();
+    resources.open = false;
+    updateComposerProperties(form);
     form.querySelector('.editor-upload').hidden = true;
     if (form.elements.repeat_enabled) {
       form.elements.repeat_enabled.checked = false;
@@ -8438,6 +9628,7 @@ async function submitEditor(form) {
     return;
   }
   formDialog.close();
+  if (kind === 'view' && body.config.layout) issueDisplayDraft = undefined;
   if (kind === 'view' && body.config.scope === 'initiatives') initiativeViewDraft = undefined;
   if (kind === 'view' && projectViewScope(body.config.scope)) projectViewDraft = undefined;
   if (initiative) {
@@ -8463,13 +9654,13 @@ async function submitEditor(form) {
   toast(kind === 'issue' ? `${updated.identifier} ${id ? 'updated' : 'created'}` : `${kind[0].toUpperCase()}${kind.slice(1)} saved`);
 }
 
-function cycleIssueUpdate(issues, value) {
-  return { ids: issues.map(issue => issue.id), property: 'cycle_id', value,
+function issueBulkUpdate(issues, property, value) {
+  return { ids: issues.map(issue => issue.id), property, value,
     versions: Object.fromEntries(issues.map(issue => [issue.id, issue.updated_at])) };
 }
 
 async function applySelection(property, value) {
-  const update = property === 'cycle_id' ? cycleIssueUpdate(shownIssues().filter(issue => selection.has(issue.id)), value)
+  const update = property === 'cycle_id' ? issueBulkUpdate(shownIssues().filter(issue => selection.has(issue.id)), property, value)
     : { ids: [...selection], property, value };
   if (!update.ids.length) return;
   await write(async () => {
@@ -8623,12 +9814,12 @@ for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 }
 
 document.addEventListener('click', event => {
-  const today = event.target.closest('a[data-calendar-control="today"]');
-  if (today && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
-    if (today.hash === location.hash) {
+  const todayControl = event.target.closest('a[data-calendar-control="today"]');
+  if (todayControl && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if (todayControl.hash === location.hash) {
       event.preventDefault();
       focusCalendarToday();
-    } else cycleTodayDestination = today.hash;
+    } else cycleTodayDestination = todayControl.hash;
   }
   if (event.target.closest('[data-followup-refresh]') && publicFollowup) {
     showPublicFollowup(publicFollowup.token);
@@ -8640,17 +9831,18 @@ document.addEventListener('click', event => {
     return;
   }
   const requestControl = event.target.closest('[data-intake-another], [data-intake-reload]');
-  if (requestControl && intakeRequest && activeIntakeRequest(intakeRequest)) {
+  const request = requestControl && requestState(requestControl);
+  if (request && activeIntakeRequest(request) && !writePending) {
     if (requestControl.hasAttribute('data-intake-another')) {
-      intakeRequest = { key: intakeRequest.key, publicLink: intakeRequest.publicLink, requestId: crypto.randomUUID(),
-        followupKey: intakeRequest.publicLink ? crypto.randomUUID() : undefined };
+      Object.assign(request, { requestId: crypto.randomUUID(), followupKey: request.publicLink ? crypto.randomUUID() : undefined,
+        config: undefined, result: undefined, values: undefined, error: undefined, conflict: false });
     } else {
-      intakeRequest.config = undefined;
-      intakeRequest.error = undefined;
-      intakeRequest.conflict = false;
+      request.config = undefined;
+      request.error = undefined;
+      request.conflict = false;
     }
-    renderIntakeRequest(intakeRequest);
-    loadIntakeRequest(intakeRequest);
+    renderIntakeRequest(request);
+    loadIntakeRequest(request);
     return;
   }
   if (event.detail && event.target.closest('.roadmap-bar') === draggedRoadmapLink) {
@@ -8852,6 +10044,7 @@ document.addEventListener('click', event => {
     case 'export-document':
     case 'publish-document':
     case 'comment-document':
+    case 'reply-document-comment':
     case 'edit-document-comment':
     case 'delete-document-comment':
     case 'archive-document':
@@ -8877,6 +10070,7 @@ document.addEventListener('click', event => {
         toast('Document link copied');
       });
       if (action === 'comment-document') documentCommentForm(item);
+      if (action === 'reply-document-comment') documentCommentForm(item, null, false, { reply_to_id: control.dataset.id });
       if (['edit-document-comment', 'delete-document-comment'].includes(action)) {
         const comment = documentLoad?.detail?.comments.find(entry => entry.id === control.dataset.id);
         if (comment) documentCommentForm(item, comment, action === 'delete-document-comment');
@@ -9060,14 +10254,89 @@ document.addEventListener('click', event => {
       renderPreview();
       main.querySelector('[data-action="toggle-preview"]')?.focus({ preventScroll: true });
       break;
-    case 'toggle-theme': {
-      darkTheme = !darkTheme;
-      const theme = darkTheme ? 'dark' : 'light';
-      localStorage.setItem('relay-theme', theme);
-      applyTheme();
-      main.querySelector('[data-cycle-progress]')?.dispatchEvent(new Event('cycle-progress-theme'));
-      renderSidebar();
-      sidebar.querySelector('[data-action="toggle-theme"]').focus();
+    case 'change-password':
+      openForm('Change password', 'change-password', `<label>Current password<input name="current_password" type="password" autocomplete="current-password" required maxlength="256" autofocus></label>
+        <label>New password<input name="new_password" type="password" autocomplete="new-password" required minlength="15" maxlength="256"></label>
+        <label>Confirm new password<input name="confirm_password" type="password" autocomplete="new-password" required minlength="15" maxlength="256"></label>
+        <p class="field-hint">Use 15 to 256 characters. Saving signs out your other sessions.</p>`, 'Change password');
+      break;
+    case 'account-sessions':
+      write(async () => {
+        const sessions = await api('/api/sessions');
+        openForm('Account sessions', 'account-sessions', `<button type="button" class="button" data-action="change-password">Change password</button><p class="field-hint">Activity timestamps update at most once per minute.</p><ul class="settings-list">${sessions.map(session => `<li><div class="account-session-details"><strong>${session.current ? 'This session' : 'Other session'}</strong>
+          <span>Signed in ${session.created_at ? escape(new Date(session.created_at).toLocaleString()) : 'at an unavailable time'}</span>
+          <span>Recent activity ${session.last_active_at ? escape(new Date(session.last_active_at).toLocaleString()) : 'unavailable'}</span>
+          <span>Expires ${escape(new Date(session.expires_at).toLocaleString())}</span>
+          <details><summary>Browser-reported client</summary><p>${escape(session.user_agent || 'Unavailable for this session')}</p></details></div>
+          ${session.current ? '' : `<button type="button" class="button compact" data-action="revoke-account-session" data-id="${session.id}">Sign out session</button>`}</li>`).join('')}</ul>
+          ${sessions.some(session => !session.current) ? '<button type="button" class="button" data-action="revoke-account-session" data-id="other">Sign out all other sessions</button>' : ''}`, 'Done');
+      });
+      break;
+    case 'revoke-account-session':
+      openForm('Sign out sessions', 'revoke-account-session', `<p>${control.dataset.id === 'other' ? 'Sign out all other sessions for your account?' : 'Sign out this other session for your account?'}</p>`, 'Sign out', control.dataset.id);
+      break;
+    case 'appearance-preferences':
+      openForm('Appearance', 'appearance', `${field('theme', 'Theme', [{ id: 'dark', name: 'Dark' }, { id: 'light', name: 'Light' }, { id: 'system', name: 'System' }], themePreference, null)}
+        ${field('density', 'Spacing', [{ id: 'compact', name: 'Compact' }, { id: 'comfortable', name: 'Comfortable' }], densityPreference, null)}
+        <label class="setting-check"><input name="single_key_shortcuts" type="checkbox" ${data.appearance?.single_key_shortcuts !== 0 ? 'checked' : ''}> Single-character workspace shortcuts</label>
+        <p class="field-hint">Enable letter, number, and punctuation shortcuts for workspace actions.</p>
+        <p class="field-hint">Follows your account. System theme uses each device’s appearance. Spacing changes issue rows and board cards.</p>`, 'Save appearance');
+      editing.version = data.appearance?.version ?? 0;
+      break;
+    case 'toggle-theme':
+      write(async () => {
+        data.appearance = await api('/api/appearance', 'PATCH', { theme: darkTheme ? 'light' : 'dark', density: densityPreference, version: data.appearance?.version ?? 0 });
+        renderSidebar();
+        main.querySelector('[data-cycle-progress]')?.dispatchEvent(new Event('cycle-progress-theme'));
+        sidebar.querySelector('[data-action="toggle-theme"]')?.focus();
+      });
+      break;
+    case 'create-automation':
+    case 'edit-automation': {
+      const item = data.automations.find(entry => entry.id === control.dataset.id) || {};
+      const teamId = item.team_id || automationTeams()[0].id;
+      openForm(item.id ? 'Edit automation' : 'New automation', 'automation',
+        automationFields(item, automationTeams(), teamId, data, assigneesFor(teamId, item.actions?.assignee_id)), item.id ? 'Save automation' : 'Create automation', item.id);
+      editing.version = item.version;
+      break;
+    }
+    case 'delete-automation': {
+      const item = data.automations.find(entry => entry.id === control.dataset.id);
+      openForm('Delete automation?', 'delete-automation', `<p>${escape(item.name)} and its run history will be permanently deleted. Issues it changed stay as they are.</p>`, 'Delete automation', item.id);
+      editing.version = item.version;
+      break;
+    }
+    case 'toggle-automation': {
+      const item = data.automations.find(entry => entry.id === control.dataset.id);
+      write(async () => {
+        await api(`/api/automations/${item.id}`, 'PATCH', { enabled: !item.enabled, version: item.version });
+        await refreshQueueState();
+        toast(item.enabled ? 'Automation turned off' : 'Automation turned on');
+      }).then(() => main.querySelector(`[data-action="toggle-automation"][data-id="${item.id}"]`)?.focus());
+      break;
+    }
+    case 'import-issues':
+      openForm('Import issues', 'import-issues', importFields(activeTeams()), 'Preview import');
+      break;
+    case 'create-release':
+      openForm('New release', 'release', releaseFields({ name: '', version: '', notes: '' }, activeTeams()), 'Create release');
+      break;
+    case 'edit-release':
+    case 'draft-release-notes':
+    case 'release-issues':
+    case 'delete-release': {
+      const release = context().item;
+      if (!release) break;
+      if (action === 'release-issues') openForm('Choose issues', 'release-issues',
+        releaseIssueFields(release, data.issues.filter(issue => !issue.archived_at && issue.team_id === release.team_id || release.issue_ids.includes(issue.id))), 'Save issues', release.id);
+      else if (action === 'delete-release') openForm('Delete release?', 'delete-release',
+        `<p>${escape(release.version)} · ${escape(release.name)} and its notes will be permanently deleted. Linked issues stay in the workspace.</p>`, 'Delete release', release.id);
+      else {
+        const drafted = action === 'draft-release-notes' && draftReleaseNotes(release, data);
+        if (action === 'draft-release-notes' && !drafted) { toast('No completed issues in this release yet'); break; }
+        openForm('Edit release', 'release', releaseFields({ ...release, notes: [release.notes, drafted].filter(Boolean).join('\n\n') }, []), 'Save release', release.id);
+      }
+      editing.revision = release.revision;
       break;
     }
     case 'review-navigation':
@@ -9130,6 +10399,48 @@ document.addEventListener('click', event => {
         toast(requested ? 'Connection request canceled' : 'Connection request sent to the workspace owner');
       });
       break;
+    case 'api-keys': write(showApiKeys); break;
+    case 'create-api-key': openForm('New API key', 'create-api-key', apiKeyFields, 'Create key'); break;
+    case 'revoke-api-key':
+      openForm('Revoke API key?', 'revoke-api-key', `<p>Anything using <strong>${escape(control.dataset.name)}</strong> will stop working right away.</p>`, 'Revoke key', control.dataset.id);
+      break;
+    case 'create-webhook': openForm('New webhook', 'webhook', webhookFields({}, activeTeams()), 'Create webhook'); break;
+    case 'edit-webhook':
+    case 'webhook-secret':
+    case 'remove-webhook': {
+      const hook = developerSettings.webhooks.find(item => item.id === control.dataset.id);
+      if (action === 'edit-webhook') openForm('Edit webhook', 'webhook', webhookFields(hook, data.teams), 'Save webhook', hook.id);
+      else if (action === 'webhook-secret') openForm('Replace signing secret?', 'webhook-secret', `<p>Deliveries from ${escape(hook.name)} will use the new secret right away. The service that receives them will reject them until you update it there.</p>`, 'Replace secret', hook.id);
+      else openForm('Delete webhook?', 'remove-webhook', `<p>${escape(hook.name)} and its delivery history will be permanently deleted.</p>`, 'Delete webhook', hook.id);
+      editing.version = hook.version;
+      break;
+    }
+    case 'test-webhook':
+      write(async () => {
+        const result = await api(`/api/webhooks/${control.dataset.id}/test`, 'POST', {});
+        await showDeveloperSettings();
+        main.querySelector(`[data-action="test-webhook"][data-id="${CSS.escape(control.dataset.id)}"]`)?.focus();
+        toast(result.delivered ? 'Test delivered' : `Test failed. ${result.error}`);
+      });
+      break;
+    case 'copy-secret': {
+      const field = document.querySelector('#new-secret');
+      const status = document.querySelector('#secret-copy-status');
+      navigator.clipboard.writeText(field.value).then(() => { status.textContent = 'Copied'; }).catch(() => {
+        field.select();
+        status.textContent = 'The text is selected. Copy it with your keyboard.';
+      });
+      break;
+    }
+    case 'connect-repository':
+      openForm('Connect a GitHub repository', 'connect-repository', connectRepositoryFields, 'Connect');
+      break;
+    case 'disconnect-repository': {
+      const repository = data.github.repositories?.find(item => item.id === control.dataset.id);
+      if (repository) openForm('Disconnect repository?', 'disconnect-repository',
+        `<p>Pull requests from ${escape(repository.name)} will be removed from their issues, and merging them will no longer move issues. Issue statuses and GitHub stay as they are.</p>`, 'Disconnect', repository.id);
+      break;
+    }
     case 'review-dismiss':
       write(async () => {
         await api(`/api/reviews/connection-request/${encodeURIComponent(control.dataset.id)}`, 'DELETE', {});
@@ -9177,6 +10488,14 @@ document.addEventListener('click', event => {
       break;
     case 'move-issue': moveIssueForm(issue); break;
     case 'move-on-issue-board': boardMoveForm(issue); break;
+    case 'arrange-issue-lanes':
+      control.closest(':popover-open')?.hidePopover();
+      arrangeIssueLanes();
+      break;
+    case 'shift-issue-lane':
+    case 'reset-issue-lanes':
+      shiftIssueLane(control);
+      break;
     case 'reorder-issue': {
       const anchor = get('issues', control.dataset.anchor);
       if (issue && anchor) write(() => moveIssueInOrder(issue, anchor, control.dataset.direction));
@@ -9185,31 +10504,93 @@ document.addEventListener('click', event => {
     case 'link-duplicate': duplicateForm(issue, false); break;
     case 'unlink-duplicate': duplicateForm(issue, true); break;
     case 'move-selected-issues': moveSelectedIssuesForm(); break;
+    case 'edit-selected-issues': editSelectedIssuesForm(); break;
     case 'toggle-group':
     case 'toggle-issue-swimlane': {
       const key = action === 'toggle-group' ? JSON.stringify([scope, issueGrouping(), control.dataset.key])
         : issueSwimlaneStorageKey(issueSwimlane(), control.dataset.key);
-      if (collapsedGroups.has(key)) collapsedGroups.delete(key);
-      else collapsedGroups.add(key);
+      toggleCollapsedGroup(key);
       if (action === 'toggle-issue-swimlane' && quickIssue?.rowKey === control.dataset.key) quickIssue = undefined;
-      try { localStorage.setItem(groupStorageKey(), JSON.stringify([...collapsedGroups])); } catch { /* Keep the current group state if browser storage is unavailable. */ }
       renderResults();
       [...document.querySelectorAll(`[data-action="${action}"]`)].find(button => button.dataset.key === control.dataset.key)?.focus();
       break;
     }
-    case 'add-to-group': issueForm(null, null, control.dataset.key); break;
+    case 'add-to-group': {
+      const { key, swimlaneKey } = control.dataset;
+      const draft = quickIssueContext(key, swimlaneKey, quickIssueTeams(key, swimlaneKey)[0]?.id);
+      issueForm(null, null, key, false, null, draft);
+      break;
+    }
     case 'quick-add-issue': startQuickIssue(control.dataset.key, control.dataset.swimlaneKey); break;
     case 'cancel-quick-issue': cancelQuickIssue(); break;
     case 'expand-quick-issue': {
       const form = main.querySelector('#quick-issue-form');
       if (!form || !quickIssue || writePending) break;
       const teamId = form.elements.team_id.value;
-      const defaults = quickIssue.rowKey ? quickIssueContext(quickIssue.key, quickIssue.rowKey, teamId) : { team_id: teamId };
+      const defaults = quickIssueContext(quickIssue.key, quickIssue.rowKey, teamId);
       issueForm(null, null, quickIssue.key, false, null, { ...defaults, title: form.elements.title.value });
       editing.quickIssue = quickIssue;
       break;
     }
+    case 'keep-form-editing':
+      formDialog.querySelector('.form-dismiss-confirmation').hidden = true;
+      (editing.dismissFocus?.isConnected ? editing.dismissFocus : formDialog.querySelector('input, select, textarea'))?.focus();
+      break;
+    case 'discard-form-changes':
+      if (!writePending) {
+        formDialog.close();
+        formDialog.replaceChildren();
+      }
+      break;
+    case 'edit-profile': {
+      const person = get('people', data.viewer);
+      openForm('Your profile', 'profile', `${input('name', 'Display name', person.name, 'text', 'required maxlength="100" autofocus')}
+        ${field('color', 'Avatar color', ['blue', 'purple', 'pink', 'orange', 'green', 'yellow', 'gray'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1) })), person.color, null)}`, 'Save profile');
+      editing.previous = { previous_name: person.name, previous_color: person.color };
+      break;
+    }
     case 'close-form': dismissForm(); break;
+    case 'select-issue-template': {
+      const form = control.form;
+      const id = control.dataset.id;
+      if (writePending || id && !availableIssueTemplates(form.elements.team_id.value).some(item => item.id === id)) break;
+      if (form.elements.template_id.value !== id) {
+        form.elements.template_id.value = id;
+        applyIssueTemplate(form, id);
+        updateComposerProperties(form);
+        updateDraftResume(form);
+      }
+      control.closest('#composer-template-picker').hidePopover();
+      form.querySelector('[popovertarget="composer-template-picker"]').focus();
+      break;
+    }
+    case 'add-composer-resource': {
+      const list = control.closest('details').querySelector('ul');
+      list.insertAdjacentHTML('beforeend', composerResourceRow());
+      list.lastElementChild.querySelector('input').focus();
+      break;
+    }
+    case 'remove-composer-resource': {
+      const form = control.form;
+      const row = control.closest('li');
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      (next?.querySelector('input') || form.querySelector('[data-action="add-composer-resource"]')).focus();
+      updateComposerProperties(form);
+      updateDraftResume(form);
+      break;
+    }
+    case 'choose-composer-intake':
+    case 'open-composer-intake':
+      showComposerIntake(formDialog.querySelector('#editor-form'), control.dataset.id);
+      break;
+    case 'back-to-issue-composer': backToIssueComposer(); break;
+    case 'copy-composer-link':
+      write(async () => {
+        await navigator.clipboard.writeText(composerLink(control.form).href);
+        control.form.querySelector('.composer-link-status').textContent = 'Link copied';
+      }, control.form);
+      break;
     case 'new-recurring-issue':
       if (context().item && data.role !== 'guest') issueForm(null, null, null, false, null, { team_id: context().item.id, repeat: true });
       break;
@@ -9246,6 +10627,19 @@ document.addEventListener('click', event => {
         control.getAttribute('aria-pressed') !== 'true'));
       break;
     }
+    case 'comment-on-selection': commentOnSelection(); break;
+    case 'show-quoted-text': showQuotedText(control.dataset.id); break;
+    case 'open-quoted-comment': {
+      if (!getSelection().isCollapsed) break;
+      const comment = document.getElementById(`${issueDialog.open ? 'comment' : 'document-comment'}-${control.dataset.quote}`);
+      if (comment) focusDiscussionTarget(comment);
+      break;
+    }
+    case 'resolve-thread':
+    case 'reopen-thread':
+      control.closest('.comment-menu')?.hidePopover();
+      write(() => setThreadResolved(control.dataset.id, action === 'resolve-thread'));
+      break;
     case 'edit-comment':
     case 'delete-comment':
     case 'comment-history': {
@@ -9289,6 +10683,7 @@ document.addEventListener('click', event => {
     case 'discard-composer':
       formDialog.close();
       formDialog.replaceChildren();
+      if (currentRoute().page === 'compose') updateRoute();
       break;
     case 'sign-out':
       write(async () => {
@@ -9429,6 +10824,7 @@ document.addEventListener('click', event => {
     case 'add-initiative-resource':
       resourceLinkForm(action.includes('initiative') ? 'initiative' : 'project', context().item);
       break;
+    case 'add-issue-resource': resourceLinkForm('issue', openedIssue()); break;
     case 'link-project-document': projectDocumentLinkForm(context().item); break;
     case 'upload-project-file': projectFileForm(context().item, action); break;
     case 'preview-project-file':
@@ -9474,11 +10870,13 @@ document.addEventListener('click', event => {
     case 'remove-project-resource':
     case 'edit-initiative-resource':
     case 'remove-initiative-resource':
+    case 'edit-issue-resource':
+    case 'remove-issue-resource':
     case 'move-project-resource':
     case 'copy-resource-link': {
-      const kind = action === 'copy-resource-link' ? control.dataset.kind : action.includes('initiative') ? 'initiative' : 'project';
+      const kind = action === 'copy-resource-link' ? control.dataset.kind : action.split('-')[1];
       const resource = get(kind + 'Resources', control.dataset.id);
-      const item = context().item;
+      const item = kind === 'issue' ? openedIssue() : context().item;
       if (!resource || item?.id !== resource[kind + '_id']) break;
       control.closest(':popover-open')?.hidePopover();
       focusResourceLink(kind, item.id, resource.id);
@@ -9531,6 +10929,64 @@ document.addEventListener('click', event => {
         const preview = main.querySelector('#triage-issue-title');
         (issueDialog.open ? issueDialog.querySelector('[data-action="triage-accept"]') : preview)?.focus({ preventScroll: true });
         toast('Request assigned to you');
+      });
+      break;
+    case 'edit-issue-due-date':
+      if (issue && !issueReadOnly(issue)) {
+        const day = today();
+        const presets = [{ id: '', name: 'No due date' }, ...[[0, 'Today'], [1, 'Tomorrow'], [7, 'In one week']].map(([offset, name]) => ({
+          id: new Date(Date.parse(day) + offset * 86400000).toISOString().slice(0, 10), name,
+        }))];
+        openForm('Issue due date', 'issue-due-date', `<label>Search dates<input name="issue_date_query" type="search" autocomplete="off" maxlength="160" autofocus></label>
+          <div id="issue-date-presets">${presets.map(preset => `<button type="button" class="button compact" data-action="choose-issue-date" data-date="${preset.id}">${preset.name}${preset.id ? ` · ${preset.id}` : ''}</button>`).join('')}</div>
+          <p id="issue-date-matches" role="status"></p>${input('due_date', 'Custom date', issue.due_date || '', 'date')}`, 'Save date', issue.id);
+        editing.version = issue.updated_at;
+      }
+      break;
+    case 'choose-issue-date':
+      if (editing?.kind === 'issue-due-date') {
+        formDialog.querySelector('[name="due_date"]').value = control.dataset.date;
+        formDialog.querySelector('[name="due_date"]').focus();
+      }
+      break;
+    case 'edit-issue-labels':
+      if (issue && !issueReadOnly(issue)) {
+        const selected = labelsFor(issue).map(label => label.id);
+        openForm('Issue labels', 'issue-labels', `<label>Search labels<input name="issue_label_query" type="search" autocomplete="off" maxlength="160" autofocus></label>
+          <div id="issue-label-choices">${issueLabelField(issue.team_id, selected) || '<p>No labels available</p>'}</div>
+          <p id="issue-label-matches" role="status"></p><p id="issue-label-selection" role="status">${selected.length} selected</p>
+          <button type="button" class="button compact" data-action="clear-issue-labels">Clear selection</button>`, 'Save labels', issue.id);
+        editing.version = issue.updated_at;
+      }
+      break;
+    case 'clear-issue-labels':
+      if (editing?.kind === 'issue-labels') {
+        formDialog.querySelectorAll('[name="label_ids"]').forEach(input => { input.checked = false; });
+        formDialog.querySelector('#issue-label-selection').textContent = '0 selected';
+      }
+      break;
+    case 'search-issue-property': {
+      const field = control.dataset.field;
+      const source = issueDialog.querySelector(`select[data-property="${field}"]`);
+      if (!issue || !source || issueReadOnly(issue)) break;
+      const label = source.getAttribute('aria-label');
+      const choices = [...source.options].map(option => ({ id: option.value, name: option.textContent, disabled: option.disabled }));
+      openForm(`Change ${label.toLowerCase()}`, 'issue-property-search', `<label>Search ${label.toLowerCase()}<input name="property_query" type="search" autocomplete="off" maxlength="160" autofocus></label>
+        <label>${label}<select name="property_value" size="8" aria-describedby="property-match-count">${source.innerHTML}</select></label>
+        <p id="property-match-count" role="status">${choices.length} choices</p>`, 'Save', issue.id);
+      editing.field = field;
+      editing.version = issue.updated_at;
+      editing.choices = choices;
+      editing.propertySelection = source.value;
+      formDialog.querySelector('[name="property_value"]').value = source.value;
+      break;
+    }
+    case 'issue-subscribers':
+      if (issue) write(async () => {
+        const people = await api(`/api/issues/${issue.id}/subscription`);
+        openForm('Issue subscribers', 'issue-subscribers', `<ul>${people.filter(person => person.subscribed).map(person => `<li>${escape(person.name)}</li>`).join('') || '<li>No subscribers</li>'}</ul>
+          ${data.role !== 'guest' ? `<label>Person<select name="person_id" required>${options(people, data.viewer)}</select></label><label>Subscription<select name="subscribed"><option value="true">Subscribe</option><option value="false">Unsubscribe</option></select></label>` : '<p>You can change your subscription from the issue activity header.</p>'}`,
+          data.role === 'guest' ? 'Done' : 'Update subscription', issue.id);
       });
       break;
     case 'issue-subscription':
@@ -9649,28 +11105,54 @@ document.addEventListener('click', event => {
     case 'clear-filters': {
       for (const key of Object.keys(filterDefinitions())) filters[key] = '';
       filters.query = '';
+      delete filters.rules;
       if (currentRoute().milestone) replaceRouteParameter('milestone');
       document.querySelector('#issue-query').value = '';
       document.querySelectorAll('#property-filters select').forEach(select => { select.value = ''; });
       renderResults();
       break;
     }
+    case 'edit-filter-rules':
+      filterRulesForm();
+      break;
+    case 'remove-filter-rules':
+      setFilterRules(null);
+      break;
     case 'remove-filter': {
       const key = control.dataset.key;
       filters[key] = '';
       if (key === 'milestone' && currentRoute().milestone) replaceRouteParameter('milestone');
-      document.querySelector(`[data-filter="${key}"]`).value = '';
+      document.querySelector(key === 'query' ? '#issue-query' : `[data-filter="${key}"]`).value = '';
       renderResults();
       document.querySelector('[popovertarget="property-filters"]').focus();
       break;
     }
-    case 'clear-selection': {
-      const anchor = visibleIssueLinks().find(link => link.dataset.issueLink === selectionAnchor);
-      clearIssueSelection();
-      (anchor || visibleIssueLinks()[0])?.focus({ preventScroll: true });
+    case 'bulk-issue-subscription':
+      write(async () => {
+        const ids = shownIssues().filter(issue => selection.has(issue.id)).map(issue => issue.id);
+        if (!ids.length) return;
+        const subscribed = control.dataset.subscribed === 'true';
+        const { count } = await api('/api/issues/bulk-subscription', 'PATCH', { ids, subscribed });
+        data = await api();
+        renderResults();
+        (main.querySelector(`#bulk-actions:not([hidden]) [data-action="bulk-issue-subscription"][data-subscribed="${!subscribed}"]`)
+          || main.querySelector('[popovertarget="property-filters"]'))?.focus();
+        toast(`${subscribed ? 'Subscribed to' : 'Unsubscribed from'} ${count} ${count === 1 ? 'issue' : 'issues'}`);
+      });
+      break;
+    case 'clear-selection': clearIssueSelection(); break;
+    case 'clear-collapsed-selection': {
+      const links = visibleIssueLinks();
+      const visible = new Set(links.map(link => link.dataset.issueLink));
+      const hidden = [...selection].filter(id => !visible.has(id));
+      setIssueSelection(shownIssues(), hidden, false);
+      (main.querySelector('#bulk-actions:not([hidden]) [data-action="clear-selection"]')
+        || links[0] || main.querySelector('#issue-results .lane-toggle'))?.focus({ preventScroll: true });
       break;
     }
     case 'bulk-archive': applySelection('archived', context().page !== 'archive'); break;
+    case 'delete-selected-issues': selectedIssueLifecycleForm(true); break;
+    case 'recover-selected-issues': selectedIssueLifecycleForm(false); break;
     case 'create-issue':
       if (searchDialog.open) searchDialog.close();
       issueForm();
@@ -9765,6 +11247,15 @@ document.addEventListener('click', event => {
       break;
     }
     case 'post-initiative-update': if (context().item) initiativeUpdateForm(context().item); break;
+    case 'initiative-subscribers':
+      write(async () => {
+        const result = await api(`/api/initiatives/${control.dataset.id}/subscription`);
+        openForm('Initiative subscribers', 'initiative-subscribers', `<ul>${result.people.filter(person => person.subscribed).map(person => `<li>${escape(person.name)}</li>`).join('') || '<li>No subscribers</li>'}</ul>
+          ${result.can_manage ? `<label>Person<select name="person_id" required>${options(result.people, data.viewer)}</select></label><label>Subscription<select name="subscribed"><option value="true">Subscribe</option><option value="false">Unsubscribe</option></select></label>` : '<p>You can manage your own subscription with Follow.</p>'}`,
+          result.can_manage ? 'Update subscription' : 'Done', control.dataset.id);
+        editing.canManage = result.can_manage;
+      });
+      break;
     case 'follow-initiative-updates':
       write(async () => {
         const id = control.dataset.id;
@@ -9992,13 +11483,31 @@ document.addEventListener('click', event => {
         toast('Issue link copied');
       });
       break;
+    case 'copy-issue-branch':
+      if (issue) write(async () => {
+        await navigator.clipboard.writeText(branchName(issue));
+        document.querySelector('#issue-actions:popover-open')?.hidePopover();
+        toast('Branch name copied');
+      });
+      break;
     case 'copy-issue-id':
       if (issue) write(async () => {
         await navigator.clipboard.writeText(issue.identifier);
         toast(`${issue.identifier} copied`);
       });
       break;
+    case 'merge-issue': issueMergeForm(issue); break;
     case 'create-child': if (issue) issueForm(null, issue); break;
+    case 'toggle-sub-issues': {
+      if (!issue) break;
+      const collapsed = toggleCollapsedGroup(subIssueCollapseKey(issue));
+      control.setAttribute('aria-expanded', String(!collapsed));
+      issueDialog.querySelector('#issue-sub-issue-list').hidden = collapsed;
+      break;
+    }
+    case 'move-sub-issue':
+      if (issue && !issueReadOnly(issue)) write(() => moveSubIssue(issue, control));
+      break;
     case 'add-existing-child': existingChildForm(issue); break;
     case 'unlink-parent': {
       const child = get('issues', control.dataset.id);
@@ -10096,10 +11605,7 @@ document.addEventListener('click', event => {
     case 'reset-issue-view': {
       const config = savedView()?.config;
       if (!config) break;
-      filters = { ...config.filters };
-      tab = config.tab;
-      layout = config.layout;
-      viewSearchOpen = Boolean(filters.query);
+      applyIssueRouteConfig(config);
       selection.clear();
       selectionAnchor = rangeBase = previewId = highlightedIssueId = undefined;
       quickIssue = undefined;
@@ -10143,6 +11649,41 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('input', event => {
+  if (event.target.name === 'issue_date_query' && editing?.kind === 'issue-due-date') {
+    const words = event.target.value.trim().toLocaleLowerCase().split(/\s+/);
+    const buttons = [...event.target.form.querySelectorAll('#issue-date-presets button')];
+    for (const button of buttons) button.hidden = !words.every(word => button.textContent.toLocaleLowerCase().includes(word));
+    event.target.form.querySelector('#issue-date-matches').textContent = buttons.some(button => !button.hidden) ? '' : 'No matching presets. Choose a custom date below.';
+  }
+
+  if (event.target.name === 'issue_label_query' && editing?.kind === 'issue-labels') {
+    const words = event.target.value.trim().toLocaleLowerCase().split(/\s+/);
+    const rows = [...event.target.form.querySelectorAll('#issue-label-choices label')];
+    for (const row of rows) row.hidden = !words.every(word => row.textContent.toLocaleLowerCase().includes(word));
+    const count = rows.filter(row => !row.hidden).length;
+    event.target.form.querySelector('#issue-label-matches').textContent = count ? `${count} matching labels` : 'No matches';
+  }
+  if (event.target.name === 'label_ids' && editing?.kind === 'issue-labels') {
+    event.target.form.querySelector('#issue-label-selection').textContent = `${new FormData(event.target.form).getAll('label_ids').length} selected`;
+  }
+
+  if (event.target.name === 'property_query' && editing?.kind === 'issue-property-search') {
+    const form = event.target.form;
+    const select = form.elements.property_value;
+    const selected = select.value;
+    const words = event.target.value.trim().toLocaleLowerCase().split(/\s+/);
+    const choices = editing.choices.filter(choice => words.every(word => choice.name.toLocaleLowerCase().includes(word)));
+    select.innerHTML = choices.map(choice => `<option value="${escape(choice.id)}" ${choice.disabled ? 'disabled' : ''}>${escape(choice.name)}</option>`).join('');
+    if (choices.some(choice => choice.id === selected)) select.value = selected;
+    else select.value = choices.find(choice => !choice.disabled)?.id ?? '';
+    form.querySelector('#property-match-count').textContent = choices.length ? `${choices.length} choices` : 'No matches';
+    form.querySelector('[type="submit"]').disabled = !choices.some(choice => !choice.disabled);
+  }
+
+  if (event.target.matches('#composer-template-picker input')) {
+    renderComposerTemplates(event.target.closest('#composer-template-picker'));
+    return;
+  }
   if (event.target.name === 'project_label_query') {
     const query = event.target.value.trim().toLocaleLowerCase();
     const groups = [...event.target.form.querySelectorAll('#project-label-fields .checklist')];
@@ -10198,8 +11739,9 @@ document.addEventListener('input', event => {
     const select = input.form.elements.issue_id;
     select.innerHTML = trackingIssueOptions(editing.candidates, input.value, select.value, editing.request.linked_issue);
   }
-  if (event.target.form?.id === 'intake-response' && intakeRequest?.config) {
-    intakeRequest.values = syncResponseFields(event.target.form, intakeRequest.config);
+  if (event.target.form?.matches('[data-intake-response]')) {
+    const request = requestState(event.target.form);
+    if (request?.config && activeIntakeRequest(request)) request.values = syncResponseFields(event.target.form, request.config);
   }
   if (event.target.form?.id === 'editor-form' && editing?.kind === 'intake-builder') {
     const form = event.target.form;
@@ -10234,6 +11776,32 @@ document.addEventListener('input', event => {
 });
 
 document.addEventListener('change', event => {
+  if (event.target.id === 'issue-query-mode') {
+    filters.querySyntax = event.target.value;
+    renderResults();
+    return;
+  }
+  if (event.target.name === 'merge_target_id' && editing?.kind === 'issue-merge') {
+    clearIssueMergeReview(event.target.form);
+    updateIssuePickerPreview(event.target.value);
+  }
+  const bulkField = event.target;
+  if (bulkField.form?.id === 'editor-form' && editing?.kind === 'edit-selected-issues') {
+    const form = bulkField.form;
+    if (bulkField.name === 'project_id') {
+      form.querySelector('[data-bulk-milestones]').innerHTML = bulkField.value === 'none' ? '' : bulkMilestoneField(bulkField.value || editing.commonProject);
+    }
+    if (bulkField.name === 'due_action') {
+      const showDate = bulkField.value === 'set';
+      form.querySelector('[data-bulk-due-date]').hidden = form.elements.due_date.disabled = !showDate;
+      form.elements.due_date.required = showDate;
+    }
+    if (bulkField.checked && ['add_labels', 'remove_labels'].includes(bulkField.name)) {
+      const opposite = bulkField.name === 'add_labels' ? 'remove_labels' : 'add_labels';
+      const matching = form.querySelector(`[name="${opposite}"][value="${CSS.escape(bulkField.value)}"]`);
+      if (matching) matching.checked = false;
+    }
+  }
   if (['search-entity', 'search-team'].includes(event.target.id)) searchResults(searchDialog.querySelector('#workspace-search').value);
   if (event.target.form?.id === 'editor-form' && editing?.kind === 'project-cadence') {
     const form = event.target.form;
@@ -10264,8 +11832,9 @@ document.addEventListener('change', event => {
     customerFilters[requestFilter] = event.target.value;
     refreshCustomerRows();
   }
-  if (event.target.form?.id === 'intake-response' && intakeRequest?.config) {
-    intakeRequest.values = syncResponseFields(event.target.form, intakeRequest.config);
+  if (event.target.form?.matches('[data-intake-response]')) {
+    const request = requestState(event.target.form);
+    if (request?.config && activeIntakeRequest(request)) request.values = syncResponseFields(event.target.form, request.config);
   }
   if (event.target.form?.id === 'editor-form' && editing?.kind === 'intake-builder' && ['builder-type', 'builder-condition', 'builder-options'].includes(event.target.name)) {
     const form = event.target.form;
@@ -10283,6 +11852,18 @@ document.addEventListener('change', event => {
     replaceRouteParameter('team', event.target.value);
     render();
     main.querySelector('[data-archive-team]')?.focus({ preventScroll: true });
+    return;
+  }
+  if (event.target.matches('#select-deleted-issues, [data-select-deleted-issue]')) {
+    const control = event.target;
+    const checked = control.checked;
+    const inputs = control.id === 'select-deleted-issues' ? main.querySelectorAll('[data-select-deleted-issue]') : [control];
+    for (const input of inputs) {
+      input.checked = checked;
+      if (checked) deletedIssueSelection.add(input.value);
+      else deletedIssueSelection.delete(input.value);
+    }
+    updateDeletedIssueSelection();
     return;
   }
   const inboxCheck = event.target.dataset.inboxCheck;
@@ -10517,22 +12098,35 @@ document.addEventListener('change', event => {
   if (target.name === 'estimate_enabled' && editing?.kind === 'estimate-settings') {
     target.form.querySelector('.estimate-settings-fields').disabled = !target.checked;
   }
-  if (target.matches('input[data-select-issue], #select-all')) {
+  if (target.matches('input[data-select-issue], input[data-select-issue-group], #select-all')) {
     const issues = shownIssues();
-    const ids = target.id === 'select-all' ? issues.map(issue => issue.id) : [target.value];
-    selectionAnchor = target.id === 'select-all' ? undefined : target.value;
-    rangeBase = undefined;
-    for (const id of ids) {
-      if (target.checked) selection.add(id);
-      else selection.delete(id);
-    }
-    renderSelection(issues, true);
+    const group = target.matches('[data-select-issue-group]') && groupedIssues(issues, issueSwimlane() || issueGrouping()).find(group => group.key === target.value);
+    const single = target.matches('[data-select-issue]');
+    const ids = single ? [target.value] : (group?.issues || issues).map(issue => issue.id);
+    if (single || group || target.id === 'select-all') setIssueSelection(issues, ids, target.checked, single ? target.value : undefined);
   }
   if (target.dataset.bulk && target.value) {
     const property = target.dataset.bulk;
     const value = property === 'priority' ? Number(target.value) : target.value === 'none' ? null : target.value;
     target.value = '';
     applySelection(property, value);
+  }
+  if (target.name === 'property_value' && editing?.kind === 'issue-property-search') editing.propertySelection = target.value;
+  if (target.name === 'template_scope' && editing?.kind === 'issue-template' && !editing.id) {
+    const values = new FormData(target.form);
+    const team = get('teams', target.value);
+    const labelIds = values.getAll('label_ids').filter(id => {
+      const label = get('labels', id);
+      return label && !label.archived_at && (!label.team_id || label.team_id === team?.id);
+    });
+    const draft = { name: values.get('name'), config: {
+      title: values.get('title'), description: values.get('description'),
+      priority: values.get('priority') === '' ? null : Number(values.get('priority')), label_ids: labelIds,
+    } };
+    const baseline = editing.dismissBaseline;
+    templateEditor(team, draft, false, true);
+    editing.dismissBaseline = baseline;
+    formDialog.querySelector('[name="template_scope"]')?.focus();
   }
   if (target.dataset.property) {
     const issue = openedIssue();
@@ -10564,6 +12158,7 @@ document.addEventListener('change', event => {
     const key = target.dataset.filter;
     if (['group', 'swimlane'].includes(key) && filters[key] !== target.value) quickIssue = undefined;
     filters[key] = target.value;
+    if (key === 'sort') document.querySelector('[data-filter="sortDirection"]').disabled = issueOrdering() === 'manual';
     if (key === 'group' && layout === 'board') {
       if (filters.swimlane === issueGrouping()) filters.swimlane = '';
       const laneControl = document.querySelector('[data-filter="swimlane"]');
@@ -10573,14 +12168,12 @@ document.addEventListener('change', event => {
     renderResults();
   }
   if (target.dataset.display) {
-    const preferences = displayPreferences();
-    preferences[target.dataset.display] = target.checked;
-    localStorage.setItem(`relay-display:${data.viewer}:${scope}`, JSON.stringify(preferences));
+    saveIssueDisplay({ ...displayPreferences(), [target.dataset.display]: target.checked });
     renderResults();
   }
-  if (target.name === 'template_id' && editing?.kind === 'issue' && !editing.id) applyIssueTemplate(target.form, target.value);
   if (target.name === 'team_id' && editing?.kind === 'issue' && target.closest('#editor-form')) {
     restoreTemplateFields(target.form);
+    for (const key of ['status_id', 'project_id', 'assignee_id', 'estimate', 'label_ids']) editing.templateOverrides.delete(key);
     const selectedProject = target.form.elements.project_id.value;
     const project = context().page === 'projects' && projectsFor(target.value).some(item => item.id === selectedProject) ? selectedProject : '';
     const milestone = project && target.form.elements.milestone_id?.value;
@@ -10650,7 +12243,7 @@ document.addEventListener('submit', event => {
     write(() => sendRequestMessage(form), form);
     return;
   }
-  if (form.id === 'intake-response') {
+  if (form.matches('[data-intake-response]')) {
     event.preventDefault();
     write(() => submitIntakeRequest(form), form);
     return;
@@ -10715,6 +12308,7 @@ document.addEventListener('submit', event => {
       if (editing.kind === 'team-owner-role') return submitTeamOwner();
       if (editing.kind === 'team-default-view') return submitTeamDefaultView(form);
       if (editing.kind === 'board-issue-move') return submitBoardMove(form);
+      if (editing.kind === 'issue-lane-order') return submitIssueLaneOrder();
       if (['workspace-member-role', 'workspace-member-access'].includes(editing.kind)) return submitWorkspaceMemberChange(form);
       if (editing.kind === 'workspace-identity') {
         const fields = Object.fromEntries(new FormData(form));
@@ -10743,6 +12337,135 @@ document.addEventListener('submit', event => {
       if (editing.kind === 'favorite-folder') return submitFavoriteFolder(form);
       if (editing.kind === 'move-favorite') return updateFavoritePlacement(editing.favorite, { folder_id: form.elements.folder_id.value || null }, form);
       if (editing.kind === 'delete-issue') return submitIssueDeletion();
+      if (editing.kind === 'selected-issue-lifecycle') return submitSelectedIssueLifecycle();
+      if (editing.kind === 'change-password') {
+        if (form.elements.new_password.value !== form.elements.confirm_password.value) throw new Error('The new passwords must match.');
+        await api('/api/account/password', 'POST', { current_password: form.elements.current_password.value, new_password: form.elements.new_password.value });
+        formDialog.close();
+        formDialog.replaceChildren();
+        (sidebar.querySelector('.profile-trigger') || sidebar.querySelector('[data-action="appearance-preferences"]'))?.focus();
+        toast('Password changed. Other sessions signed out.');
+        return;
+      }
+      if (editing.kind === 'account-sessions') { formDialog.close(); return; }
+      if (editing.kind === 'revoke-account-session') {
+        await api(`/api/sessions/${editing.id}`, 'DELETE', {});
+        formDialog.close();
+        toast('Sessions signed out');
+        (sidebar.querySelector('.profile-trigger') || sidebar.querySelector('[data-action="appearance-preferences"]'))?.focus();
+        return;
+      }
+      if (editing.kind === 'appearance') {
+        data.appearance = await api('/api/appearance', 'PATCH', {
+          theme: form.elements.theme.value, density: form.elements.density.value, version: editing.version, single_key_shortcuts: form.elements.single_key_shortcuts.checked,
+        });
+        formDialog.close();
+        renderSidebar();
+        (sidebar.querySelector('.profile-trigger') || sidebar.querySelector('[data-action="appearance-preferences"]'))?.focus();
+        main.querySelector('[data-cycle-progress]')?.dispatchEvent(new Event('cycle-progress-theme'));
+        toast('Appearance saved');
+        return;
+      }
+      if (editing.kind === 'profile') {
+        await api('/api/profile', 'PATCH', { ...Object.fromEntries(new FormData(form)), ...editing.previous });
+        formDialog.close();
+        await refreshQueueState();
+        sidebar.querySelector('.profile-trigger')?.focus();
+        toast('Profile saved');
+        return;
+      }
+      if (editing.kind === 'filter-rules') {
+        const rules = editing.rules.value();
+        formDialog.close();
+        setFilterRules(rules);
+        return;
+      }
+      if (['automation', 'delete-automation'].includes(editing.kind)) {
+        const { id, kind, version } = editing;
+        const remove = kind === 'delete-automation';
+        await api(`/api/automations${id ? `/${id}` : ''}`, remove ? 'DELETE' : id ? 'PATCH' : 'POST', { ...(remove ? {} : automationInput(form)), version });
+        formDialog.close();
+        await refreshQueueState();
+        toast(remove ? 'Automation deleted' : 'Automation saved');
+        return;
+      }
+      if (editing.kind === 'api-keys') { formDialog.close(); return; }
+      if (['create-api-key', 'revoke-api-key', 'webhook', 'webhook-secret', 'remove-webhook'].includes(editing.kind)) {
+        const { id, kind, version } = editing;
+        const values = new FormData(form);
+        const onPage = currentRoute().page === 'settings/api';
+        let result;
+        if (kind === 'create-api-key') {
+          result = await api('/api/api-keys', 'POST', Object.fromEntries(values));
+          showSecret('API key ready', 'Use this key to sign in to the Relay API.', result.key);
+        } else if (kind === 'revoke-api-key') {
+          await api(`/api/api-keys/${id}`, 'DELETE', {});
+          if (onPage) formDialog.close();
+          else await showApiKeys();
+          toast('API key revoked');
+        } else if (kind === 'webhook') {
+          result = await api(`/api/webhooks${id ? `/${id}` : ''}`, id ? 'PATCH' : 'POST', { name: values.get('name'), url: values.get('url'), team_id: values.get('team_id') || null,
+            resources: values.getAll('resources'), ...(id ? { enabled: values.has('enabled'), version } : {}) });
+          if (id) formDialog.close();
+          else showSecret('Webhook ready', 'Use this secret to check that deliveries come from Relay.', result.secret);
+          if (id) toast('Webhook saved');
+        } else if (kind === 'webhook-secret') {
+          result = await api(`/api/webhooks/${id}/secret`, 'POST', {});
+          showSecret('New signing secret', 'Add this secret to the service that receives deliveries.', result.secret);
+        } else {
+          await api(`/api/webhooks/${id}`, 'DELETE', {});
+          formDialog.close();
+          toast('Webhook deleted');
+        }
+        if (onPage) {
+          await showDeveloperSettings();
+          if (!formDialog.open) main.querySelector(kind.includes('api-key') ? '#api-keys' : '#webhooks')?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (['connect-repository', 'disconnect-repository'].includes(editing.kind)) {
+        const { id } = editing;
+        const result = await api(`/api/github/repositories${id ? `/${id}` : ''}`, id ? 'DELETE' : 'POST', id ? {} : { repository: form.elements.repository.value });
+        formDialog.close();
+        await refreshQueueState();
+        main.querySelector('#repositories')?.focus({ preventScroll: true });
+        toast(id ? 'Repository disconnected' : `${result.name} connected with ${result.linked} linked pull ${result.linked === 1 ? 'request' : 'requests'}`);
+        return;
+      }
+      if (editing.kind === 'import-issues') {
+        const state = editing;
+        const team_id = form.elements.team_id.value;
+        if (state.ready) {
+          const { imported } = await api('/api/issues/import', 'POST', { ...state.ready, key: state.key });
+          formDialog.close();
+          await refreshQueueState();
+          location.hash = `#team/${team_id}`;
+          toast(`${imported} ${imported === 1 ? 'issue' : 'issues'} imported`);
+          return;
+        }
+        const { rows, ignored } = readIssueCsv(await form.elements.file.files[0].text());
+        const result = await api('/api/issues/import', 'POST', { team_id, rows, preview: true });
+        if (editing !== state) return;
+        form.querySelector('[data-import-preview]').innerHTML = importPreview(result, ignored);
+        if (!result.invalid) {
+          Object.assign(state, { ready: { team_id, rows }, key: crypto.randomUUID() });
+          form.querySelector('[type=submit]').textContent = `Import ${rows.length} ${rows.length === 1 ? 'issue' : 'issues'}`;
+        }
+        return;
+      }
+      if (['release', 'release-issues', 'delete-release'].includes(editing.kind)) {
+        const { id, kind, revision } = editing;
+        const values = new FormData(form);
+        const saved = await api(`/api/releases${id ? `/${id}` : ''}${kind === 'release-issues' ? '/issues' : ''}`,
+          kind === 'delete-release' ? 'DELETE' : id ? 'PATCH' : 'POST',
+          kind === 'release-issues' ? { issue_ids: values.getAll('issue_ids'), revision } : { ...Object.fromEntries(values), revision });
+        formDialog.close();
+        await refreshQueueState();
+        if (kind === 'delete-release') location.hash = '#releases';
+        else if (!id) location.hash = `#releases/${saved.id}`;
+        toast(kind === 'delete-release' ? 'Release deleted' : 'Release saved');
+        return;
+      }
       if (editing.kind === 'project-list-change') return submitProjectListChange(form);
       if (editing.kind === 'project-members') return submitProjectMembers(form);
       if (editing.kind === 'project-initiatives') return submitProjectInitiatives(form);
@@ -10764,9 +12487,65 @@ document.addEventListener('submit', event => {
         return changePlanningState({ id: editing.id, version: editing.version }, editing.kind);
       }
       if (editing.kind === 'team-issue-rules') return submitIssueRules(form);
+      if (editing.kind === 'issue-due-date') {
+        await api(`/api/issues/${editing.id}`, 'PATCH', {
+          due_date: form.elements.due_date.value || null, if_updated_at: editing.version,
+        });
+        formDialog.close();
+        await refreshQueueState();
+        issueDialog.querySelector('[data-action="edit-issue-due-date"]')?.focus();
+        return;
+      }
+      if (editing.kind === 'issue-labels') {
+        await api(`/api/issues/${editing.id}`, 'PATCH', {
+          label_ids: new FormData(form).getAll('label_ids'), if_updated_at: editing.version,
+        });
+        formDialog.close();
+        await refreshQueueState();
+        issueDialog.querySelector('[data-action="edit-issue-labels"]')?.focus();
+        return;
+      }
+      if (editing.kind === 'issue-property-search') {
+        const { id, field, version } = editing;
+        const raw = form.elements.property_value.value;
+        const value = field === 'priority' || field === 'estimate' && raw !== '' ? Number(raw) : raw || null;
+        await api(`/api/issues/${id}`, 'PATCH', { [field]: value, if_updated_at: version });
+        formDialog.close();
+        await refreshQueueState();
+        issueDialog.querySelector(`[data-action="search-issue-property"][data-field="${field}"]`)?.focus();
+        return;
+      }
+      if (editing.kind === 'initiative-subscribers') {
+        if (editing.canManage) await api(`/api/initiatives/${editing.id}/subscription`, 'PATCH', {
+          person_id: form.elements.person_id.value, subscribed: form.elements.subscribed.value === 'true',
+        });
+        formDialog.close();
+        await refreshQueueState();
+        main.querySelector('[data-action="initiative-subscribers"]')?.focus();
+        return;
+      }
+      if (editing.kind === 'issue-subscribers') {
+        if (data.role !== 'guest') await api(`/api/issues/${editing.id}/subscription`, 'PATCH', {
+          person_id: form.elements.person_id.value, subscribed: form.elements.subscribed.value === 'true',
+        });
+        formDialog.close();
+        await refreshQueueState();
+        issueDialog.querySelector('[data-action="issue-subscribers"]')?.focus();
+        return;
+      }
       if (editing.kind === 'issue-recurrence') return submitRecurrenceChange({ rule: recurrenceValues(form) });
       if (editing.kind === 'remove-recurrence') return submitRecurrenceChange({}, 'DELETE');
       if (['edit-comment', 'delete-comment'].includes(editing.kind)) return submitCommentChange(form);
+      if (editing.kind === 'text-comment') {
+        const { id, target } = editing;
+        const posted = await api(`/api/issues/${id}/activity`, 'POST', { ...target, body: new FormData(form).get('body') });
+        formDialog.close();
+        await refreshQueueState();
+        const comment = openedIssue()?.id === id && issueDialog.querySelector(`#comment-${posted.activity_id}`);
+        if (comment) focusDiscussionTarget(comment);
+        toast('Comment posted');
+        return;
+      }
       if (editing.kind === 'team-retirement') return submitTeamRetirement(form);
       if (editing.kind === 'team-deletion') return submitTeamDeletion(form);
       if (editing.kind === 'team-access') return submitTeamAccess(form);
@@ -10780,6 +12559,7 @@ document.addEventListener('submit', event => {
       if (editing.kind === 'home-layout') return submitHomeLayout(form);
       if (editing.kind === 'move-issue') return submitIssueMove(form);
       if (editing.kind === 'move-selected-issues') return submitSelectedIssuesMove(form);
+      if (editing.kind === 'edit-selected-issues') return submitSelectedIssueProperties(form);
       if (editing.kind === 'estimate-settings') {
         const { id } = editing;
         const fields = form.elements;
@@ -10789,6 +12569,7 @@ document.addEventListener('submit', event => {
         }, `[data-action="team-estimates"][data-id="${id}"]`);
       }
       if (editing.kind === 'issue-duplicate') return submitIssueDuplicate(form);
+      if (editing.kind === 'issue-merge') return submitIssueMerge(form);
       if (editing.kind === 'existing-child') {
         const child = get('issues', new FormData(form).get('child_id'));
         if (!child) throw new Error('Choose an accessible issue.');
@@ -10935,6 +12716,30 @@ document.addEventListener('submit', event => {
 
 document.addEventListener('keydown', event => {
   if (!data) return;
+  if (data.appearance?.single_key_shortcuts === 0 && event.key.length === 1
+      && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+  const templatePicker = event.target.closest('#composer-template-picker:popover-open');
+  if (templatePicker) {
+    handleComposerTemplateKey(event, templatePicker);
+    return;
+  }
+  if (event.target.matches?.('#issue-results .board') && !event.altKey && !event.metaKey && !event.ctrlKey) {
+    const board = event.target;
+    const pageStep = Math.max(48, board.clientHeight - 48);
+    const movements = {
+      ArrowDown: [0, 40], ArrowUp: [0, -40], ArrowLeft: [-40, 0], ArrowRight: [40, 0],
+      PageDown: [0, pageStep], PageUp: [0, -pageStep], Home: [0, -board.scrollHeight], End: [0, board.scrollHeight],
+    };
+    if (Object.hasOwn(movements, event.key)) {
+      event.preventDefault();
+      board.scrollBy(...movements[event.key]);
+      return;
+    }
+  }
+  if (event.key === 'Escape' && cancelIssueTouchDrag()) {
+    event.preventDefault();
+    return;
+  }
   if (event.key === 'Escape' && dependencyDrag) {
     event.preventDefault();
     draggedDependencyHandle = dependencyDrag.handle;
@@ -10983,7 +12788,8 @@ document.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && formDialog.open && formDialog.classList.contains('issue-composer')) {
     event.preventDefault();
     const form = formDialog.querySelector('#editor-form');
-    if (form.querySelector('.composer-dismiss').hidden) form.requestSubmit();
+    if (form.hidden) formDialog.querySelector('#composer-intake-response')?.requestSubmit();
+    else if (form.querySelector('.composer-dismiss').hidden) form.requestSubmit();
     return;
   }
   if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.code === 'KeyC' && !formDialog.open && !searchDialog.open && !event.target.closest('input, textarea, select, [contenteditable]')) {
@@ -11040,6 +12846,15 @@ document.addEventListener('keydown', event => {
     if (move) { event.preventDefault(); move.click(); }
     return;
   }
+  if ((event.metaKey || event.ctrlKey) && event.altKey && !event.shiftKey && event.code === 'KeyM') {
+    if (commentOnSelection()) event.preventDefault();
+    return;
+  }
+  if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.code === 'Period' && issueDialog.open && !formDialog.open && !searchDialog.open) {
+    event.preventDefault();
+    issueDialog.querySelector('[data-action="copy-issue-branch"]')?.click();
+    return;
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (!formDialog.open) search(event.shiftKey ? 'commands' : 'search');
@@ -11055,8 +12870,43 @@ document.addEventListener('keydown', event => {
     if (event.key === 'ArrowUp') results[index <= 0 ? results.length - 1 : index - 1]?.focus();
     return;
   }
+  const selectionCheckbox = event.target.matches('input[data-select-issue], input[data-select-issue-group], #select-all');
+  const typing = event.target.closest('input, textarea, select, [contenteditable]') && !selectionCheckbox;
+  if (!typing && !issueDialog.open && !formDialog.open && !searchDialog.open && !document.querySelector(':popover-open')) {
+    if (event.key === 'Escape' && (previewId || selection.size)) {
+      event.preventDefault();
+      if (previewId) {
+        const current = visibleIssueLinks().find(link => link.dataset.issueLink === previewId);
+        previewId = undefined;
+        renderPreview();
+        current?.focus({ preventScroll: true });
+      } else clearIssueSelection();
+      return;
+    }
+    if (event.key.toLowerCase() === 'a' && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey
+        && event.target.closest('#issue-results, #bulk-actions')) {
+      const issues = shownIssues();
+      if (issues.length) {
+        const fromToolbar = event.target.closest('#bulk-actions');
+        event.preventDefault();
+        setIssueSelection(issues, issues.map(issue => issue.id), true);
+        if (fromToolbar) main.querySelector('#select-all')?.focus({ preventScroll: true });
+      }
+      return;
+    }
+  }
   if (event.target.closest('input, textarea, select, [contenteditable]') || event.ctrlKey || event.metaKey || event.altKey || formDialog.open || searchDialog.open) return;
   const key = event.key.toLowerCase();
+  if (!issueDialog.open && !event.shiftKey) {
+    if (key === 'g') { navigationPrefix = Date.now(); return; }
+    const page = Date.now() - navigationPrefix < 900 && Object.hasOwn(pageShortcuts, key) && pageShortcuts[key];
+    navigationPrefix = 0;
+    if (page && (page !== 'settings' || data.role === 'owner')) {
+      event.preventDefault();
+      location.hash = `#${page}`;
+      return;
+    }
+  }
   const relationRow = event.target.closest('[data-issue-link]')?.closest('.issue-row, .board-item');
   const relationIssue = issueDialog.open ? openedIssue() : get('issues', relationRow?.querySelector('.issue-check').value);
   const relationKind = { b: 'blocked-by', x: 'blocks', r: 'related' }[key];
@@ -11071,6 +12921,18 @@ document.addEventListener('keydown', event => {
   }
   relationPrefix = 0;
   if (issueDialog.open) {
+    if (!issueDialog.querySelector(':popover-open')) {
+      const field = event.shiftKey ? { p: 'project_id', c: 'cycle_id' }[key]
+        : { s: 'status_id', a: 'assignee_id', p: 'priority' }[key];
+      const property = field && issueDialog.querySelector(`[data-action="search-issue-property"][data-field="${field}"]`);
+      const action = !event.shiftKey && { l: 'edit-issue-labels', d: 'edit-issue-due-date' }[key];
+      const control = property || action && issueDialog.querySelector(`[data-action="${action}"]`);
+      if (control) {
+        event.preventDefault();
+        if (!event.repeat) control.click();
+        return;
+      }
+    }
     if (!event.shiftKey && !issueDialog.querySelector(':popover-open') && ['j', 'k'].includes(key)) {
       const step = key === 'j' ? 1 : -1;
       const button = issueDialog.querySelector(`[data-action="step-issue-detail"][data-step="${step}"]:not(:disabled)`);
@@ -11093,13 +12955,6 @@ document.addEventListener('keydown', event => {
       return;
     }
   } else {
-    if (key === 'g') navigationPrefix = Date.now();
-    if (key === 'i' && Date.now() - navigationPrefix < 900) {
-      event.preventDefault();
-      navigationPrefix = 0;
-      location.hash = '#inbox';
-      return;
-    }
     if (document.querySelector('#queue-results')) {
       const links = [...document.querySelectorAll('.queue-link')];
       const index = links.indexOf(document.activeElement);
@@ -11133,15 +12988,10 @@ document.addEventListener('keydown', event => {
       main.querySelector('[popovertarget="display-options"]')?.click();
       return;
     }
-    if (key === 'escape' && !openPopover) {
-      if (previewId) {
-        const current = visibleIssueLinks().find(link => link.dataset.issueLink === previewId);
-        previewId = undefined;
-        renderPreview();
-        current?.focus({ preventScroll: true });
-        return;
-      }
-      if (selection.size) clearIssueSelection();
+    if (event.shiftKey && key === 'f') {
+      event.preventDefault();
+      filterRulesForm();
+      return;
     }
     if (['j', 'k', 'arrowdown', 'arrowup'].includes(key) && !openPopover && !event.target.closest('#bulk-actions')) {
       const links = visibleIssueLinks();
@@ -11186,6 +13036,16 @@ function boardDimensionChange(issue, group, key) {
     if (!/^[0-4]$/.test(key)) return null;
     return Number(key) !== issue.priority ? { priority: Number(key) } : {};
   }
+  if (group === 'project') {
+    const project = key === 'none' ? null : key;
+    if (project === issue.project_id) return {};
+    return !project || projectsFor(issue.team_id).some(item => item.id === project) ? { project_id: project } : null;
+  }
+  if (group === 'cycle') {
+    const cycle = key === 'none' ? null : key;
+    if (cycle === issue.cycle_id) return {};
+    return !cycle || cyclesFor(issue.team_id).some(item => item.id === cycle) ? { cycle_id: cycle } : null;
+  }
   if (group === 'milestone') {
     const milestone = key === 'none' ? null : key;
     if (milestone === issue.milestone_id) return {};
@@ -11206,10 +13066,19 @@ function boardMoveAxes(issue) {
       axis, group, name: issueGroupOptions().find(option => option.id === group).name,
       options: groupedIssues([], group).filter(item => {
         const change = boardDimensionChange(issue, group, item.key);
-        return change && Object.keys(change).length;
+        return change && Object.keys(change).length && boardMoveAllowed(issue, change);
       }).map(item => ({ id: item.key, name: item.name })),
     }))
     .filter(({ options }) => options.length);
+}
+
+function boardMoveAllowed(issue, change) {
+  if (change.cycle_id) {
+    const cycle = get('cycles', change.cycle_id);
+    if (!cycle || !cycleAssignmentAllowed({ ...issue, ...change }, cycle)) return false;
+  }
+  const project = Object.hasOwn(change, 'project_id') ? change.project_id : issue.project_id;
+  return !change.milestone_id || milestonesFor(project).some(item => item.id === change.milestone_id);
 }
 
 function boardMoveForm(issue) {
@@ -11232,6 +13101,7 @@ async function submitBoardMove(form) {
     Object.assign(change, property);
   }
   if (!Object.keys(change).length) throw new Error('Choose a different column or swimlane.');
+  if (!boardMoveAllowed(issue, change)) throw new Error('These board positions cannot be combined.');
   await mutateRowIssue({ ...issue, updated_at: editing.version }, '', change);
   formDialog.close();
   (rowActionTrigger(issue.id) || main.querySelector('[popovertarget="display-options"]'))?.focus({ preventScroll: true });
@@ -11244,7 +13114,7 @@ function dropChange(lane) {
   const row = boardDimensionChange(dragged, issueSwimlane(), lane.dataset.swimlaneKey);
   if (!column || !row) return null;
   const change = { ...column, ...row };
-  return Object.keys(change).length ? change : null;
+  return Object.keys(change).length && boardMoveAllowed(dragged, change) ? change : null;
 }
 
 function issueOrderLink(id) {
@@ -11324,6 +13194,36 @@ function clearIssueDropMarkers() {
   main.querySelector('[data-order-drop]')?.removeAttribute('data-order-drop');
 }
 
+function markIssueDrop(target, pointerY) {
+  const intent = target && issueDropIntent(target, pointerY);
+  clearIssueDropMarkers();
+  if (intent?.card) intent.card.dataset.orderDrop = intent.direction;
+  else intent?.lane.classList.add('drop-target');
+  return intent;
+}
+
+function finishIssueDrop(intent) {
+  const issue = dragged;
+  dragged = null;
+  clearIssueDropMarkers();
+  if (!intent || !issue) return refreshLive();
+  write(async () => {
+    if (intent.moving?.length > 1) return moveIssueInOrder(issue, intent.anchor, intent.direction, intent.moving);
+    await mutateRowIssue(issue, '', intent.fields);
+    toast(`${issue.identifier} updated`);
+  });
+}
+
+const cancelIssueTouchDrag = connectIssueTouchDrag(main, {
+  start(id) {
+    if (dragged || writePending) return false;
+    dragged = get('issues', id);
+    return Boolean(dragged);
+  },
+  target: markIssueDrop,
+  finish: finishIssueDrop,
+});
+
 document.addEventListener('dragstart', event => {
   const card = event.target.closest('[data-drag]');
   if (!card) return;
@@ -11334,13 +13234,10 @@ document.addEventListener('dragstart', event => {
 
 document.addEventListener('dragover', event => {
   if (!dragged) return;
-  clearIssueDropMarkers();
-  const intent = issueDropIntent(event.target, event.clientY);
+  const intent = markIssueDrop(event.target, event.clientY);
   if (!intent) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = 'move';
-  if (intent.card) intent.card.dataset.orderDrop = intent.direction;
-  else intent.lane.classList.add('drop-target');
 });
 
 document.addEventListener('dragend', () => {
@@ -11353,13 +13250,7 @@ document.addEventListener('drop', event => {
   const intent = issueDropIntent(event.target, event.clientY);
   if (!intent) return;
   event.preventDefault();
-  const issue = dragged;
-  clearIssueDropMarkers();
-  write(async () => {
-    if (intent.moving?.length > 1) return moveIssueInOrder(issue, intent.anchor, intent.direction, intent.moving);
-    await mutateRowIssue(issue, '', intent.fields);
-    toast(`${issue.identifier} updated`);
-  });
+  finishIssueDrop(intent);
 });
 
 issueDialog.addEventListener('cancel', event => {
@@ -11375,8 +13266,40 @@ issueDialog.addEventListener('cancel', event => {
     closeIssue();
   }
 });
-for (const dialog of [issueDialog, formDialog, searchDialog]) dialog.addEventListener('close', refreshLive);
+for (const dialog of [issueDialog, formDialog, searchDialog]) dialog.addEventListener('close', async () => {
+  if (dialog === formDialog && !dialog.open) dialog.setAttribute('aria-labelledby', 'form-title');
+  const origin = dialog === searchDialog && !dialog.open ? searchFocusOrigin : null;
+  if (origin) searchFocusOrigin = undefined;
+  const refreshed = refreshLive();
+  if (data && currentRoute().page === 'compose') updateRoute();
+  if (origin) {
+    restoreSearchFocus(origin);
+    await refreshed;
+    if (!searchFocusOrigin) restoreSearchFocus(origin);
+  }
+});
+formDialog.addEventListener('toggle', event => {
+  if (event.newState !== 'open' || event.target.id !== 'composer-template-picker') return;
+  const search = event.target.querySelector('input');
+  search.value = '';
+  renderComposerTemplates(event.target);
+  search.focus();
+}, true);
+formDialog.addEventListener('invalid', event => {
+  const links = event.target.closest('.composer-resources');
+  if (links) links.open = true;
+}, true);
 formDialog.addEventListener('cancel', event => {
+  if (editing?.dismissBaseline !== undefined) {
+    event.preventDefault();
+    const prompt = formDialog.querySelector('.form-dismiss-confirmation:not([hidden])');
+    if (prompt) {
+      prompt.hidden = true;
+      (editing.dismissFocus?.isConnected ? editing.dismissFocus : formDialog.querySelector('input, select, textarea'))?.focus();
+    } else dismissForm();
+    return;
+  }
+
   if (editing?.autosave) {
     event.preventDefault();
     dismissForm();
@@ -11384,6 +13307,10 @@ formDialog.addEventListener('cancel', event => {
   }
   if (!formDialog.classList.contains('issue-composer')) return;
   event.preventDefault();
+  if (formDialog.querySelector('.composer-intake:not([hidden])')) {
+    backToIssueComposer();
+    return;
+  }
   const prompt = formDialog.querySelector('.composer-dismiss');
   if (prompt && !prompt.hidden) {
     prompt.hidden = true;
@@ -11401,3 +13328,25 @@ window.addEventListener('hashchange', () => {
 });
 
 await initialize();
+
+formDialog.addEventListener('change', event => {
+  if (!event.target.matches('[data-automation-team]')) return;
+  const { name, trigger, team_id: teamId, conditions, actions } = automationInput(event.target.form);
+  formDialog.querySelector('.form-body').innerHTML = automationFields({ name, trigger,
+    conditions: { priority: conditions.priority, title: conditions.title }, actions: { priority: actions.priority, comment: actions.comment } },
+  automationTeams(), teamId, data, assigneesFor(teamId));
+  formDialog.querySelector('[data-automation-team]').focus();
+});
+
+formDialog.addEventListener('change', event => {
+  if (editing?.kind !== 'import-issues' || !event.target.matches('[name=file], [name=team_id]')) return;
+  delete editing.ready;
+  formDialog.querySelector('[data-import-preview]').replaceChildren();
+  formDialog.querySelector('[type=submit]').textContent = 'Preview import';
+});
+
+formDialog.addEventListener('input', event => {
+  if (!event.target.matches('[data-release-search]')) return;
+  const query = event.target.value.trim().toLowerCase();
+  for (const option of formDialog.querySelectorAll('[data-release-option]')) option.hidden = !option.dataset.releaseOption.includes(query);
+});

@@ -53,7 +53,7 @@ export function settingsPage(settings, setup = '') {
     <section class="settings-section" aria-labelledby="settings-templates"><header><h2 id="settings-templates">Issue templates</h2><a class="button compact" href="#settings/templates">Manage workspace templates</a></header></section>
     <section class="settings-section" aria-labelledby="settings-project-templates"><header><h2 id="settings-project-templates">Project templates</h2><a class="button compact" href="#settings/project-templates">Manage project templates</a></header></section>
     <section class="settings-section" aria-labelledby="settings-project-statuses"><header><h2 id="settings-project-statuses">Project statuses</h2><a class="button compact" href="#settings/project-statuses">Manage project statuses</a></header></section>
-    <section class="settings-section" aria-labelledby="settings-reviews"><header><h2 id="settings-reviews">Code reviews</h2><a class="button compact" href="#reviews">View connection requests</a></header></section>
+    <section class="settings-section" aria-labelledby="settings-reviews"><header><h2 id="settings-reviews">Code reviews</h2><a class="button compact" href="#reviews">Manage GitHub connection</a></header></section>
     <section class="settings-section" aria-labelledby="settings-teams"><header><h2 id="settings-teams">Teams and access</h2>
       <div class="settings-actions"><a class="button compact" href="#settings/deleted-teams">Recently deleted teams</a>
         <button type="button" class="button compact" data-action="create-workspace-team">New team</button></div></header>
