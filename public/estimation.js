@@ -16,3 +16,20 @@ export function effortPoints(estimate, settings) {
   if (!settings?.estimate_enabled) return 1;
   return estimate ?? (settings.estimate_include_unestimated ? 1 : 0);
 }
+
+export function pointsScaleKey(settings) {
+  return settings?.estimate_enabled ? JSON.stringify([settings.estimate_scale, Number(settings.estimate_include_unestimated)]) : null;
+}
+
+export function comparableCycles(cycle, history, unit, scaleKey) {
+  const duration = work => Date.parse(work.end_date) - Date.parse(work.start_date);
+  return history.filter(prior => prior.team_id === cycle.team_id && prior.end_date < cycle.start_date
+    && duration(prior) === duration(cycle)
+    && (unit === 'issues' || scaleKey && prior.pointsKey === scaleKey))
+    .sort((a, b) => b.end_date.localeCompare(a.end_date)).slice(0, 3);
+}
+
+export function averageCompleted(sample, unit) {
+  if (!sample.length) return null;
+  return Math.round(10 * sample.reduce((sum, prior) => sum + prior[unit].completed, 0) / sample.length) / 10;
+}

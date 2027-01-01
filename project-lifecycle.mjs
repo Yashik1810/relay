@@ -1,6 +1,7 @@
 import { all, one, run, transaction } from './db.mjs';
 import { issueRetention } from './issue-retention.mjs';
 import { purgeDocumentsInScope } from './documents.mjs';
+import { deleteOrphans } from './attachments.mjs';
 import { assert } from './validation.mjs';
 import { canManageProject, nextIssueTimestamp, projectTeamIds } from './workspace.mjs';
 import { clearProjectReminder, restartProjectCadence } from './project-update-reminders.mjs';
@@ -36,25 +37,29 @@ export function changeProjectLifecycle(actor, id, field, input, time = Date.now(
   });
 }
 
+export function purgeProject(id, teams, time) {
+  purgeDocumentsInScope('project', id);
+  for (const team of projectTeamIds(id)) teams.add(team);
+  for (const issue of all('SELECT id, updated_at FROM issues WHERE project_id = ?', id)) {
+    run('UPDATE issues SET project_id = NULL, milestone_id = NULL, updated_at = ? WHERE id = ?', nextIssueTimestamp(issue, time), issue.id);
+  }
+  run('DELETE FROM initiative_activity WHERE project_id = ?', id);
+  run("DELETE FROM favorites WHERE kind = 'project' AND resource_id = ?", id);
+  run("DELETE FROM favorites WHERE kind = 'view' AND resource_id IN (SELECT id FROM views WHERE json_extract(config, '$.scope') = ?)", `projects/${id}`);
+  run("DELETE FROM views WHERE json_extract(config, '$.scope') = ?", `projects/${id}`);
+  for (const table of ['milestones', 'project_updates', 'initiative_projects', 'project_teams']) {
+    run(`DELETE FROM ${table} WHERE project_id = ?`, id);
+  }
+  const files = all('SELECT attachment_id FROM project_files WHERE project_id = ?', id);
+  run('DELETE FROM projects WHERE id = ?', id);
+  deleteOrphans(files);
+}
+
 export function purgeDeletedProjects(time = Date.now()) {
   return transaction(() => {
     const expired = all('SELECT id FROM projects WHERE deleted_at <= ? ORDER BY deleted_at LIMIT 100', time - issueRetention);
     const teams = new Set();
-    for (const { id } of expired) {
-      purgeDocumentsInScope('project', id);
-      for (const team of projectTeamIds(id)) teams.add(team);
-      for (const issue of all('SELECT id, updated_at FROM issues WHERE project_id = ?', id)) {
-        run('UPDATE issues SET project_id = NULL, milestone_id = NULL, updated_at = ? WHERE id = ?', nextIssueTimestamp(issue, time), issue.id);
-      }
-      run('DELETE FROM initiative_activity WHERE project_id = ?', id);
-      run("DELETE FROM favorites WHERE kind = 'project' AND resource_id = ?", id);
-      run("DELETE FROM favorites WHERE kind = 'view' AND resource_id IN (SELECT id FROM views WHERE json_extract(config, '$.scope') = ?)", `projects/${id}`);
-      run("DELETE FROM views WHERE json_extract(config, '$.scope') = ?", `projects/${id}`);
-      for (const table of ['milestones', 'project_updates', 'initiative_projects', 'project_teams']) {
-        run(`DELETE FROM ${table} WHERE project_id = ?`, id);
-      }
-      run('DELETE FROM projects WHERE id = ?', id);
-    }
+    for (const { id } of expired) purgeProject(id, teams, time);
     return [...teams];
   });
 }

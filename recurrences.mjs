@@ -123,6 +123,7 @@ function recurringIssueInput(actor, source) {
     estimate: supportsEstimate(estimateSettings(team.id), source.estimate) ? source.estimate : null,
     assignee_id: source.assignee_id && canAssign(actor, team, source.assignee_id) ? source.assignee_id : null,
     label_ids: labels.map(label => label.label_id),
+    resources: all('SELECT name, url FROM issue_resources WHERE issue_id = ? ORDER BY rowid', source.id),
   };
 }
 
@@ -132,10 +133,10 @@ export function generateIssueOccurrences(create, time = Date.now(), limit = 25) 
     let due;
     try {
       const team = transaction(() => {
-        due = one('SELECT * FROM issue_recurrences WHERE paused = 0 AND next_run <= ? ORDER BY next_run, id LIMIT 1', time);
+        due = one('SELECT recurrence.* FROM issue_recurrences AS recurrence JOIN issues AS issue ON issue.id = recurrence.source_id JOIN teams AS team ON team.id = issue.team_id WHERE team.retired_at IS NULL AND team.deleted_at IS NULL AND recurrence.paused = 0 AND recurrence.next_run <= ? ORDER BY recurrence.next_run, recurrence.id LIMIT 1', time);
         if (!due) return null;
         const source = one('SELECT * FROM issues WHERE id = ?', due.source_id);
-        const actor = one('SELECT person_id AS id, role FROM workspace_members WHERE person_id = ?', due.owner_id);
+        const actor = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', due.owner_id);
         assert(source && !source.archived_at && source.deleted_at == null && actor && actor.role !== 'guest' && canSeeTeam(actor, source.team_id),
           'The schedule owner or source issue is unavailable.', 409);
         const prior = one('SELECT issue_id FROM issue_occurrences WHERE schedule_id = ? AND scheduled_at = ?', due.id, due.next_run);

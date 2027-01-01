@@ -8,7 +8,7 @@ import { liftListItem, sinkListItem, splitListItem, wrapInList } from 'prosemirr
 import { EditorState, Plugin, Selection } from 'prosemirror-state';
 import { addColumnAfter, addRowAfter, deleteColumn, deleteRow, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables';
 import { EditorView } from 'prosemirror-view';
-import { attachmentId, mentionPersonId } from './markdown-config.js';
+import { attachmentId, mentionPersonId, normalizedEditorLink } from './markdown-config.js';
 import { richSchema as schema, richSerializer, richTextFromMarkdown, safeEditorLink } from './rich-markdown.js';
 
 const { nodes, marks } = schema;
@@ -234,7 +234,7 @@ export function createRichEditor(mount, options) {
     setLink(value, selection, label) {
       const { from, to } = selection;
       const raw = value.trim();
-      const href = safeEditorLink(/^[\w-]+(?:\.[\w-]+)+(?:[/:?#]|$)/.test(raw) ? 'https://' + raw : raw);
+      const href = normalizedEditorLink(raw);
       if (raw && !href) return false;
       const tr = view.state.tr.removeMark(from, to, marks.link);
       if (href) {

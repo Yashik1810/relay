@@ -19,19 +19,57 @@ export const projectSorts = [
   { id: 'name', name: 'Name' }, { id: 'priority', name: 'Priority' }, { id: 'lead', name: 'Lead' },
   { id: 'target', name: 'Target date' }, { id: 'issues', name: 'Issues' }, { id: 'status', name: 'Status' },
 ];
-export const projectStatuses = ['Planned', 'In progress', 'Done'];
+export const projectStatusCategories = { planned: 'Planned', started: 'In progress', completed: 'Completed' };
+export const defaultProjectStatus = 'Planned';
+export const projectDependencyFilters = [
+  { id: 'blocked', name: 'Blocked by' }, { id: 'blocking', name: 'Blocks' },
+  { id: 'conflict', name: 'Dates overlap' }, { id: 'linked', name: 'Has dependencies' },
+  { id: 'none', name: 'No dependencies' },
+];
+export const projectIconOptions = { project: 'Cube', initiative: 'Target', document: 'Document', cycle: 'Cycle', settings: 'Gear', views: 'Layers' };
+export const projectColorOptions = { green: 'Green', blue: 'Blue', purple: 'Purple', gold: 'Gold', rose: 'Rose', gray: 'Gray' };
+export const projectBoardGroups = [{ id: 'status', name: 'Status' }, { id: 'health', name: 'Health' },
+  { id: 'priority', name: 'Priority' }, { id: 'lead', name: 'Lead' }, { id: 'label', name: 'Project label' }];
+export const projectListColumns = {
+  name: { name: 'Name', width: 200, sortable: true }, health: { name: 'Health', width: 158 }, milestone: { name: 'Next milestone', width: 150 },
+  initiatives: { name: 'Initiatives', width: 132 }, priority: { name: 'Priority', width: 90, sortable: true },
+  lead: { name: 'Lead', width: 64, sortable: true }, members: { name: 'Members', width: 98 }, assignees: { name: 'Assignees', width: 98 },
+  target: { name: 'Target date', width: 104, sortable: true }, issues: { name: 'Issues', width: 65, sortable: true },
+  status: { name: 'Status', width: 80, sortable: true }, dependencies: { name: 'Dependencies', width: 276 },
+};
+export const projectViewFilters = ['status', 'priority', 'health', 'initiative', 'lead', 'label', 'dependency'];
+export const projectLabelGroupKey = id => `group:${id}`;
+export const projectLabelGroupId = value => typeof value === 'string' && /^group:[a-z0-9-]{1,64}$/.test(value) ? value.slice(6) : null;
+export const projectLabelChoiceKey = label => label.team_id && !label.group_id && !label.archived_at
+  ? `team-name:${label.name.toLowerCase()}` : `id:${label.id}`;
+export const currentUserFilter = 'me';
+export const resolvePersonFilter = (value, viewer) => value === currentUserFilter ? viewer : value;
 export const roadmapScales = { week: [54, 42, 3], month: [17, 105, 14], quarter: [6, 230, 35], year: [2.65, 570, 90] };
+export const roadmapScheduleModes = { all: 'All schedules', dated: 'With dates', unscheduled: 'Without dates' };
 
 export function projectViewScope(scope) {
   return scope === 'projects' || typeof scope === 'string' && /^team\/[^/]+\/projects$/.test(scope);
 }
 
 export function projectDirectorySettings(saved = {}) {
+  const columns = keys => [...new Set(keys.filter(key => typeof key === 'string' && Object.hasOwn(projectListColumns, key)))];
+  const validGroup = key => projectBoardGroups.some(({ id }) => id === key) || Boolean(projectLabelGroupId(key));
+  const hidden = Array.isArray(saved.hidden) ? columns(saved.hidden).filter(key => key !== 'name') : [];
   return {
-    layout: ['list', 'cards', 'timeline'].includes(saved.layout) ? saved.layout : 'list',
+    layout: ['list', 'cards', 'board', 'timeline'].includes(saved.layout) ? saved.layout : 'list',
     sort: projectSorts.some(({ id }) => id === saved.sort) ? saved.sort : 'priority',
     descending: saved.descending === true,
     zoom: Object.hasOwn(roadmapScales, saved.zoom) ? saved.zoom : 'year',
+    group: validGroup(saved.group) ? saved.group : 'status',
+    showEmpty: saved.showEmpty !== false,
+    showDependencies: saved.showDependencies !== false,
+    showCycles: saved.showCycles === true,
+    listGroup: validGroup(saved.listGroup) ? saved.listGroup : 'none',
+    timelineGroup: validGroup(saved.timelineGroup) ? saved.timelineGroup : 'none',
+    timelineSchedule: Object.hasOwn(roadmapScheduleModes, saved.timelineSchedule) ? saved.timelineSchedule : 'all',
+    hidden,
+    labelColumns: Array.isArray(saved.labelColumns) ? [...new Set(saved.labelColumns.filter(key => typeof key === 'string' && projectLabelGroupId(projectLabelGroupKey(key))))] : [],
+    pinned: Array.isArray(saved.pinned) ? columns(saved.pinned).filter(key => !hidden.includes(key)) : ['name'],
   };
 }
 

@@ -3,6 +3,7 @@ import { assert } from './validation.mjs';
 import { canSeeTeam } from './workspace.mjs';
 import { removeDraftAttachments, saveDraftAttachments } from './attachments.mjs';
 import { recurrenceRule } from './recurrences.mjs';
+import { issueResourceValues } from './resource-links.mjs';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const references = ['status_id', 'assignee_id', 'project_id', 'milestone_id', 'cycle_id', 'parent_id', 'template_id'];
@@ -31,6 +32,10 @@ function draftValues(actor, input) {
     values.due_date = input.due_date;
   }
   if (input.intake === true || input.intake === 'true') values.intake = 'true';
+  if (input.resources !== undefined) {
+    const resources = issueResourceValues(input.resources);
+    if (resources.length) values.resources = resources;
+  }
   if (input.recurrence) {
     assert(actor.role !== 'guest', 'Only workspace members can manage recurring issues.', 403);
     values.recurrence = recurrenceRule(input.recurrence);

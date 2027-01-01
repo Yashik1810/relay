@@ -21,7 +21,7 @@ function savedRouting(teamId) {
 }
 
 function eligibleReviewers(teamId, excluding = null) {
-  return all(`SELECT person.id, person.name FROM workspace_members AS member
+  return all(`SELECT person.id, person.name FROM active_workspace_members AS member
     JOIN people AS person ON person.id = member.person_id JOIN teams AS team ON team.id = ?
     LEFT JOIN team_members AS access ON access.team_id = team.id AND access.person_id = person.id
     WHERE member.role <> 'guest' AND (access.person_id IS NOT NULL OR member.role = 'owner' AND team.visibility = 'workspace')
@@ -166,7 +166,8 @@ export function applyTriageHandoffs(time = Date.now()) {
     const rows = all(`SELECT issue.id, issue.assignee_id, issue.creator_id, issue.updated_at, tracking.team_id, tracking.rule_id
       FROM triage_coverage_assignments AS tracking JOIN issues AS issue ON issue.id = tracking.issue_id
       JOIN team_triage AS triage ON triage.team_id = issue.team_id JOIN statuses AS status ON status.id = issue.status_id
-      WHERE issue.deleted_at IS NULL AND issue.archived_at IS NULL AND status.category = 'triage'`);
+      JOIN teams AS team ON team.id = issue.team_id
+      WHERE team.retired_at IS NULL AND team.deleted_at IS NULL AND issue.deleted_at IS NULL AND issue.archived_at IS NULL AND status.category = 'triage'`);
     for (const [teamId, issues] of Map.groupBy(rows, issue => issue.team_id)) {
       const { rules } = savedRouting(teamId);
       const byId = new Map(rules.filter(rule => rule.enabled && rule.coverage?.handoff_pending).map(rule => [rule.id, rule]));

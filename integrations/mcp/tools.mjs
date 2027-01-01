@@ -86,7 +86,7 @@ export function createRelayMcp({ snapshot, getActor, relayUrl, authorize, mutati
     projects: state.projects.filter(project => !input.query || matches(input.query, project.name, project.description)).slice(0, input.limit).map(project => ({
       id: project.id,
       name: project.name,
-      status: project.status,
+      status: state.projectStatuses.find(status => status.id === project.status)?.name ?? project.status,
       health: state.projectUpdates.find(update => update.project_id === project.id)?.health ?? null,
       startDate: project.start_date,
       targetDate: project.target_date,

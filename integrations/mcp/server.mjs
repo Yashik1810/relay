@@ -14,7 +14,7 @@ process.env.RELAY_DB_READ_ONLY = '1';
 
 const [{ one }, { snapshot }] = await Promise.all([import('../../db.mjs'), import('../../workspace.mjs')]);
 const getActor = () => one(`SELECT member.person_id AS id, member.role, member.workspace_id
-  FROM accounts AS account JOIN workspace_members AS member ON member.person_id = account.person_id
+  FROM accounts AS account JOIN active_workspace_members AS member ON member.person_id = account.person_id
   WHERE account.email = ?`, account);
 if (!getActor()) throw new Error('RELAY_MCP_ACCOUNT must identify an existing Relay account.');
 

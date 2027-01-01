@@ -136,7 +136,7 @@ export function applyRequestResponseAlerts(time = Date.now()) {
     });
     const pending = [...responses.map(target => ({ ...target, type: 'response' })), ...resolutions.map(target => ({ ...target, type: 'resolution' }))];
     if (!pending.length) return [];
-    const members = all('SELECT person_id AS id, role FROM workspace_members');
+    const members = all('SELECT person_id AS id, role FROM active_workspace_members');
     const people = new Set();
     const reviewers = new Map();
     for (const target of pending) {

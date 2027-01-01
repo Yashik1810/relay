@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { now, one, run, transaction } from './db.mjs';
 import { estimateSettings, supportsEstimate } from './estimates.mjs';
-import { activeProjectInTeam, canAssign, canSeeTeam } from './workspace.mjs';
+import { activeProjectInTeam, canAssign, canSeeTeam, requireActiveTeam } from './workspace.mjs';
 import { assert, string } from './validation.mjs';
 
 export function availableTemplate(actor, id, teamId) {
@@ -36,6 +36,7 @@ export function saveIssueTemplate(actor, input, id) {
     assert(!id || current, 'Template not found.', 404);
     const teamId = current ? current.team_id : input.team_id ?? null;
     assert(teamId === null || typeof teamId === 'string' && canSeeTeam(actor, teamId), 'Team not found.', 404);
+    if (teamId) requireActiveTeam(teamId);
     if (Object.hasOwn(input, 'archived')) {
       assert(current && typeof input.archived === 'boolean', 'Choose whether to archive or restore the template.');
       if (!input.archived) assertNameAvailable(current.name, teamId, id);

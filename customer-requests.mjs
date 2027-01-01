@@ -8,6 +8,7 @@ const requestSelect = `SELECT sub.form_id, sub.request_id, sub.channel, sub.subm
   sub.form_name, sub.answers_json, sub.contact_name, sub.contact_email, form.team_id,
   COALESCE(sub.submitted_title, issue.title) AS title, link.customer_id, link.target_issue_id, link.target_linked_at, COALESCE(link.version, 0) AS version
   FROM intake_submissions AS sub JOIN intake_forms AS form ON form.id = sub.form_id
+  JOIN teams AS team ON team.id = form.team_id AND team.deleted_at IS NULL
   JOIN issues AS issue ON issue.id = sub.issue_id AND issue.deleted_at IS NULL
   LEFT JOIN customer_request_links AS link ON link.form_id = sub.form_id AND link.request_id = sub.request_id`;
 const messageKey = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -16,6 +17,7 @@ function trackingIssue(id) {
   if (!id) return null;
   return one(`SELECT issue.id, issue.identifier, issue.title, issue.team_id, issue.duplicate_of_id, issue.archived_at,
     status.name AS status, status.category FROM issues AS issue JOIN statuses AS status ON status.id = issue.status_id
+    JOIN teams AS team ON team.id = issue.team_id AND team.deleted_at IS NULL
     WHERE issue.id = ? AND issue.deleted_at IS NULL`, id);
 }
 

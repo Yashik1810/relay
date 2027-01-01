@@ -2,6 +2,7 @@ import { escape } from './accounts.js';
 import { icon } from './icons.js';
 import { renderMarkdown } from './markdown.js';
 import { resetEditorSource } from './editor.js';
+import { pageDiscussion } from './text-comments.js';
 
 export const documentIcons = [
   { id: 'document', name: 'Page', symbol: '▤' }, { id: 'notebook', name: 'Notebook', symbol: '▧' },
@@ -98,12 +99,11 @@ export function documentGroup(data, kind, id, canCreate) {
     </div></header>${items.length ? items.map(item => documentRow(item, data)).join('') : '<p class="milestone-empty">No documents here yet.</p>'}</section>`;
 }
 
-export function documentDetail(item, detail, data, commentReactions) {
+export function documentDetail(item, detail, data, commentReactions, openResolved) {
   const parent = data.documents.find(parent => parent.id === item.parent_id);
   const children = data.documents.filter(child => child.parent_id === item.id && !child.effectively_archived);
   const canAdd = item.can_edit && item.published_at;
   const permission = item.effectively_archived ? 'Archived' : !item.published_at ? 'Draft' : item.audience === 'private' ? 'Restricted' : '';
-  const reactions = Map.groupBy(detail.reactions, reaction => reaction.comment_id);
   return `<article class="document-detail" aria-label="Document"><header class="document-header">
     <div class="document-path"><a href="${escape(documentIndexLink(item.scope_kind, item.scope_id, 'all'))}">${escape(documentScopeName(data, item) || 'Documents')}</a>
       ${parent ? `<span aria-hidden="true">›</span><a href="#documents/${escape(parent.id)}">${escape(parent.title)}</a>` : ''}</div>
@@ -113,14 +113,7 @@ export function documentDetail(item, detail, data, commentReactions) {
     ${children.length || canAdd ? `<section class="document-children" aria-labelledby="document-children-title"><header><h3 id="document-children-title">Subpages</h3>
       ${canAdd ? `<button type="button" class="button compact" data-action="create-subdocument" data-id="${escape(item.id)}">New subpage</button>` : ''}</header>
       ${children.map(child => documentRow(child, data)).join('')}</section>` : ''}
-    <section class="document-discussion" aria-labelledby="document-comments-title"><header><h3 id="document-comments-title">Comments</h3>
-      ${detail.can_comment ? '<button type="button" class="button compact" data-action="comment-document">Add comment</button>' : ''}</header>
-      ${detail.comments.length ? detail.comments.map(comment => `<article class="document-comment" id="document-comment-${escape(comment.id)}" tabindex="-1"><header><strong>${escape(comment.author)}</strong>
-      <time datetime="${escape(comment.created_at)}">${documentDate(comment.created_at)}</time>
-      ${detail.can_comment && comment.author_id === data.viewer ? `<div class="settings-actions"><button type="button" class="button compact" data-action="edit-document-comment" data-id="${escape(comment.id)}">Edit</button>
-      <button type="button" class="text-button" data-action="delete-document-comment" data-id="${escape(comment.id)}">Delete</button></div>` : ''}</header>
-      <div class="markdown-content">${renderMarkdown(comment.body)}</div>
-      ${detail.can_comment || reactions.has(comment.id) ? commentReactions(comment.id, reactions.get(comment.id) || [], detail.can_comment, 'react-document-comment') : ''}</article>`).join('') : '<p class="milestone-empty">No comments yet.</p>'}</section>
+    ${pageDiscussion(detail, data, commentReactions, openResolved)}
   </article>`;
 }
 

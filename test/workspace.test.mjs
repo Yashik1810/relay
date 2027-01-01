@@ -56,8 +56,8 @@ function client(address) {
     file(path, method = 'GET') {
       return send(path, method);
     },
-    async upload(name, body, expected = 201, origin = address) {
-      const response = await send('/api/attachments', 'POST', {
+    async upload(name, body, expected = 201, origin = address, path = '/api/attachments') {
+      const response = await send(path, 'POST', {
         'Content-Type': 'application/octet-stream', 'X-Relay-Filename': encodeURIComponent(name), Origin: origin,
       }, body);
       const payload = await response.json();
@@ -125,14 +125,16 @@ test('cycle archives retain history and planning auto-archive respects time, lin
   const day = offset => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
   const makeCycle = (name, start, end) => owner.request('/api/cycles', 'POST',
     { name, team_id: 'studio', start_date: day(start), end_date: day(end) }, 201);
-  const makeProject = (name, teams) => owner.request('/api/projects', 'POST', { name, status: 'Done', team_ids: teams }, 201);
+  const makeProject = (name, teams, status = 'Done') => owner.request('/api/projects', 'POST', { name, status, team_ids: teams }, 201);
   const makeIssue = (title, fields) => owner.request('/api/issues', 'POST',
     { title, team_id: 'studio', ...fields }, 201);
   const manual = await makeCycle('Historical cycle', -120, -115);
   const eligible = await makeCycle('Completed cycle', -100, -95);
   const blocked = await makeCycle('Cycle with active work', -80, -75);
   const finished = await makeProject('Completed project', ['studio']);
-  const shared = await makeProject('Shared completed project', ['studio', 'platform']);
+  const { id: delivered } = await owner.request('/api/settings/project-statuses', 'POST', { name: 'Delivered', category: 'completed' }, 201);
+  const shared = await makeProject('Shared completed project', ['studio', 'platform'], delivered);
+  await owner.request(`/api/settings/project-statuses/${delivered}`, 'PATCH', { archived: true, version: 1 });
   const recent = await makeProject('Recently updated project', ['studio']);
   const issue = await makeIssue('Original cycle issue', { cycle_id: manual.id, status_id: 'studio-done' });
   const done = await makeIssue('Archived work', { cycle_id: eligible.id, project_id: finished.id, status_id: 'studio-done' });
@@ -213,6 +215,7 @@ test('project archive and recovery preserve linked work and expiry detaches surv
   const path = `/api/projects/${id}`;
   const milestone = await owner.request(`${path}/milestones`, 'POST', { name: 'Pilot' }, 201);
   const resource = await owner.request(`${path}/resources`, 'POST', { name: 'Readiness plan', url: 'https://example.test/plan' }, 201);
+  const file = await owner.upload('Readiness.txt', 'Readiness notes', 201, address, `${path}/files`);
   await owner.request(`${path}/updates`, 'POST', { body: 'Ready for the pilot.', health: 'on_track' }, 201);
   const issue = await owner.request('/api/issues', 'POST', {
     title: 'Confirm milestone', team_id: 'studio', project_id: id, milestone_id: milestone.id,
@@ -222,19 +225,34 @@ test('project archive and recovery preserve linked work and expiry detaches surv
   }, 201);
   await owner.request(`/api/projects/library/dependencies/${id}`, 'PATCH', {});
   await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.equal(await (await member.file(file.url)).text(), 'Readiness notes');
+  await member.upload('No access.txt', 'No access', 404, address, `${path}/files`);
+  await member.request(`${path}/files/${file.id}`, 'DELETE', {}, 404);
+  await member.request('/api/issues', 'POST', { title: 'Reused file', team_id: 'studio', description: `[File](${file.url})` }, 422);
   const state = () => owner.request('/api/workspace');
   const project = async () => (await state()).projects.find(item => item.id === id);
   assert.equal((await member.request('/api/workspace')).projects.find(item => item.id === id).can_manage, false);
   const original = await project();
+  await member.request(`${path}/status`, 'PATCH', { status: 'Done', version: original.version }, 404);
+  await owner.request(`${path}/status`, 'PATCH', { status: 'Done', version: original.version - 1 }, 409);
+  assert.deepEqual(await owner.request(`${path}/status`, 'PATCH', { status: 'Planned', version: original.version }), { updated: false });
+  assert.deepEqual(await owner.request(`${path}/status`, 'PATCH', { status: 'In progress', version: original.version }), { updated: true });
+  const started = await project();
+  assert.equal(started.status, 'In progress');
+  assert.ok(started.start_date);
+  assert.deepEqual([started.description, started.priority, started.target_date], [original.description, original.priority, original.target_date]);
   const archive = (actor, archived, version, expected = 200) => actor.request(`${path}/archive`, 'PATCH', { archived, version }, expected);
   const remove = (actor, deleted, version, expected = 200) => actor.request(`${path}/deleted`, 'PATCH', { deleted, version }, expected);
-  await archive(member, true, original.version, 404);
-  await archive(owner, true, original.version + 1, 409);
-  const archived = await archive(owner, true, original.version);
+  await archive(member, true, started.version, 404);
+  await archive(owner, true, started.version + 1, 409);
+  const archived = await archive(owner, true, started.version);
   assert.ok(archived.archived_at);
   assert.equal((await project()).can_edit, false);
+  await owner.request(`${path}/status`, 'PATCH', { status: 'Done', version: archived.version }, 404);
   assert.equal((await owner.request(`/api/documents/${documentId}`)).can_edit, false);
   await owner.request(`${path}/resources`, 'POST', { name: 'Unavailable', url: 'https://example.test/new' }, 404);
+  await owner.upload('Archived.txt', 'Archived', 404, address, `${path}/files`);
+  assert.equal((await owner.file(file.url)).status, 200);
   await owner.request('/api/issues', 'POST', { title: 'New assignment', team_id: 'studio', project_id: id }, 400);
   const stillLinked = await owner.request(`/api/issues/${issue.id}`, 'PATCH', { title: 'Retitled while archived' });
   assert.equal(stillLinked.project_id, id);
@@ -245,6 +263,8 @@ test('project archive and recovery preserve linked work and expiry detaches surv
   assert.equal(hidden.projects.some(item => item.id === id), false);
   assert.equal(hidden.projectTeams.some(link => link.project_id === id), false);
   assert.equal(hidden.projectResources.some(item => item.project_id === id), false);
+  assert.equal(hidden.projectFiles.some(item => item.id === file.id), false);
+  assert.equal((await owner.file(file.url)).status, 404);
   assert.equal(hidden.projectUpdates.some(item => item.project_id === id), false);
   assert.equal(hidden.milestones.some(item => item.project_id === id), false);
   assert.equal(hidden.projectDependencies.some(item => item.blocked_id === id), false);
@@ -260,6 +280,7 @@ test('project archive and recovery preserve linked work and expiry detaches surv
   assert.equal(recovered.archived_at, archived.archived_at);
   assert.equal(visible.issues.find(item => item.id === issue.id).milestone_id, milestone.id);
   assert.equal(visible.projectResources.find(item => item.id === resource.id).name, 'Readiness plan');
+  assert.equal(visible.projectFiles.find(item => item.id === file.id).name, 'Readiness.txt');
   assert.ok(visible.projectUpdates.some(item => item.project_id === id && item.body === 'Ready for the pilot.'));
   assert.ok(visible.projectDependencies.some(item => item.blocked_id === id));
   const restored = await archive(owner, false, recovered.version);
@@ -276,6 +297,7 @@ test('project archive and recovery preserve linked work and expiry detaches surv
   assert.equal(purge.status, 0, purge.stderr);
   assert.equal(db.prepare('SELECT id FROM projects WHERE id = ?').get(id), undefined);
   assert.equal(db.prepare('SELECT id FROM documents WHERE id = ?').get(documentId), undefined);
+  assert.equal(db.prepare('SELECT id FROM attachments WHERE id = ?').get(file.id), undefined);
   assert.deepEqual({ ...db.prepare('SELECT title, project_id, milestone_id FROM issues WHERE id = ?').get(issue.id) },
     { title: 'Retitled while deleted', project_id: null, milestone_id: null });
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
@@ -394,7 +416,8 @@ test('recurring issues keep their local schedule and create each overdue occurre
   });
   assert.deepEqual(overlap.dates.map(at => new Date(at).toISOString()), ['2040-11-04T05:30:00.000Z', '2040-11-05T06:30:00.000Z']);
 
-  const values = { title: 'Check quarterly controls', team_id: 'studio', description: 'Inspect the checks.', recurrence: rule };
+  const resources = [{ name: 'Review checklist', url: 'https://example.test/checklist' }];
+  const values = { title: 'Check quarterly controls', team_id: 'studio', description: 'Inspect the checks.', recurrence: rule, resources };
   const saved = await owner.request('/api/drafts', 'POST', { id: randomUUID(), values }, 201);
   assert.deepEqual(saved.values.recurrence, { ...rule, end_date: null });
   await guest.request('/api/issues', 'POST', values, 403);
@@ -434,6 +457,7 @@ test('recurring issues keep their local schedule and create each overdue occurre
     assert.equal(issue.priority, 2);
     assert.equal(issue.status_id, 'studio-backlog');
     assert.equal(issue.description, values.description);
+    assert.deepEqual(result.issueResources.filter(link => link.issue_id === issue.id).map(({ name, url }) => ({ name, url })), resources);
   }
   const finished = await recurrence();
   assert.equal(finished.generated_count, 3);
@@ -450,6 +474,145 @@ test('recurring issues keep their local schedule and create each overdue occurre
   await patch({ paused: false, version: (await recurrence()).version });
   await owner.request(`${path}/move`, 'PATCH', { team_id: 'platform' });
   assert.equal((await recurrence()).pause_reason, 'The source issue moved to a different team.');
+});
+
+test('team hierarchy completion rules apply to issue and bulk edits with scoped safeguards', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Hierarchy rules', password });
+  const path = '/api/settings/teams/studio/issue-rules';
+  const statuses = '/api/settings/teams/studio/statuses';
+  const { id: complete } = await owner.request(statuses, 'POST', { name: 'Verified', category: 'completed', color: 'blue' }, 201);
+  const make = (title, parent_id, status_id) => owner.request('/api/issues', 'POST', { title, parent_id, status_id, team_id: 'studio' }, 201);
+  const edit = (issue, status_id) => owner.request(`/api/issues/${issue.id}`, 'PATCH', { status_id });
+  const state = () => owner.request('/api/workspace');
+  const statusFor = async issue => (await state()).issues.find(item => item.id === issue.id).status_id;
+  const root = await make('Parent');
+  const first = await make('First child', root.id);
+  const last = await make('Last child', root.id);
+  await edit(first, 'studio-done');
+  assert.equal(await statusFor(root), 'studio-backlog');
+  const rule = { version: 0, complete_parent: true, complete_children: false, completion_status_id: complete };
+  await owner.request(path, 'PATCH', { ...rule, completion_status_id: 'studio-todo' }, 400);
+  const enabled = await owner.request(path, 'PATCH', rule);
+  await owner.request(path, 'PATCH', rule, 409);
+  assert.equal(await statusFor(root), 'studio-backlog');
+  await owner.request('/api/issues/bulk', 'PATCH', { ids: [last.id], property: 'status', value: 'Done' });
+  assert.equal(await statusFor(root), complete);
+  assert.ok((await state()).activity.some(entry => entry.issue_id === root.id && entry.actor_id === 'issue-rules'));
+
+  const nextRule = await owner.request(path, 'PATCH', { ...rule, version: enabled.version, complete_children: true });
+  const top = await make('Root with grandchildren');
+  const child = await make('Open child', top.id);
+  const grandchild = await make('Open grandchild', child.id);
+  const canceled = await make('Canceled child', top.id, 'studio-canceled');
+  const archived = await make('Archived child', top.id);
+  await owner.request(`/api/issues/${archived.id}/archive`, 'PATCH', { archived: true });
+  await edit(top, 'studio-done');
+  assert.equal(await statusFor(top), 'studio-done');
+  assert.equal(await statusFor(child), complete);
+  assert.equal(await statusFor(grandchild), complete);
+  assert.equal(await statusFor(canceled), 'studio-canceled');
+  assert.equal(await statusFor(archived), 'studio-backlog');
+
+  const mixed = await make('Cross-team parent');
+  const local = await make('Local child', mixed.id);
+  const moved = await make('Moved child', mixed.id);
+  await owner.request(`/api/issues/${moved.id}/move`, 'PATCH', { team_id: 'platform' });
+  await edit(local, 'studio-done');
+  assert.equal(await statusFor(mixed), 'studio-backlog');
+  await edit(mixed, 'studio-done');
+  assert.equal(await statusFor(moved), 'platform-backlog');
+
+  await owner.request(`${statuses}/${complete}`, 'DELETE', { replacement_id: 'studio-done' });
+  const remapped = await owner.request(path);
+  assert.equal(remapped.completion_status_id, 'studio-done');
+  assert.equal(remapped.version, nextRule.version + 1);
+  const compatible = await owner.request(path, 'PATCH', { version: remapped.version, archive_days: 90 });
+  assert.equal(compatible.complete_parent, 1);
+  assert.equal(compatible.complete_children, 1);
+});
+
+test('sub-issue order is shared without exposing private siblings or changing the issue list order', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Hierarchy', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const create = (title, parent_id) => owner.request('/api/issues', 'POST', { title, parent_id, team_id: 'studio' }, 201);
+  const root = await create('Parent');
+  const first = await create('First sub-issue', root.id);
+  const restricted = await create('Private sub-issue', root.id);
+  const last = await create('Last sub-issue', root.id);
+  const other = await create('Another parent');
+  await owner.request(`/api/issues/${restricted.id}/move`, 'PATCH', { team_id: 'platform' });
+  const children = state => state.issues.filter(issue => issue.parent_id === root.id).sort((a, b) => a.sub_issue_rank - b.sub_issue_rank);
+  const read = viewer => viewer.request('/api/workspace');
+  const order = async viewer => children(await read(viewer)).map(issue => issue.id);
+  const reorder = (viewer, child_id, direction, expected, status = 200) => viewer.request(`/api/issues/${root.id}/sub-issues/order`, 'PATCH', { child_id, direction, expected }, status);
+  assert.deepEqual(await order(owner), [first.id, restricted.id, last.id]);
+  const memberBefore = children(await read(member));
+  assert.deepEqual(memberBefore.map(issue => [issue.id, issue.sub_issue_rank]), [[first.id, 0], [last.id, 1]]);
+  assert.ok(memberBefore.every(issue => !Object.hasOwn(issue, 'sub_issue_position')));
+  await reorder(member, restricted.id, 'earlier', [first.id, last.id], 404);
+  assert.deepEqual(await reorder(member, last.id, 'earlier', [first.id, last.id]), { moved: true });
+  assert.deepEqual(await order(owner), [last.id, restricted.id, first.id]);
+  const memberAfter = children(await read(member));
+  assert.deepEqual(memberAfter.map(issue => issue.id), [last.id, first.id]);
+  assert.deepEqual(memberAfter.map(issue => [issue.manual_rank, issue.updated_at]), memberBefore.toReversed().map(issue => [issue.manual_rank, issue.updated_at]));
+  await reorder(owner, last.id, 'later', [first.id, restricted.id, last.id], 409);
+  await owner.request(`/api/issues/${last.id}`, 'PATCH', { parent_id: other.id });
+  await reorder(member, first.id, 'earlier', [last.id, first.id], 409);
+  await owner.request(`/api/issues/${last.id}`, 'PATCH', { parent_id: root.id });
+  assert.deepEqual(await order(owner), [restricted.id, first.id, last.id]);
+  await owner.request(`/api/issues/${root.id}/archive`, 'PATCH', { archived: true });
+  await reorder(member, last.id, 'earlier', [first.id, last.id], 409);
+});
+
+test('bulk issue deletion and recovery are atomic across stale, restricted and expired issues', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, file => { filename = file; });
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Bulk recovery', password });
+  for (const [viewer, role] of [[member, 'member'], [guest, 'guest']]) {
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email: `${role}@example.test`, role, team_ids: ['studio'] }, 201);
+    await viewer.request('/api/invitations/accept', 'POST', { token: invite.token, name: role, password });
+  }
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const make = (title, team_id) => owner.request('/api/issues', 'POST', { title, team_id }, 201);
+  const first = await make('Public recovery', 'studio');
+  const temporary = await make('Private recovery', 'platform');
+  const archived = await owner.request(`/api/issues/${temporary.id}/archive`, 'PATCH', { archived: true });
+  const bulk = (viewer, values, deleted, status = 200) => viewer.request('/api/issues/bulk-deleted', 'PATCH', {
+    issues: values.map(({ id, updated_at }) => ({ id, updated_at })), deleted,
+  }, status);
+  const workspace = () => owner.request('/api/workspace');
+  await bulk(guest, [first], true, 403);
+  await bulk(member, [first, archived], true, 404);
+  await bulk(owner, [first, first], true, 400);
+  await bulk(owner, [first, temporary], true, 409);
+  assert.deepEqual((await workspace()).deletedIssues, []);
+  const removed = (await bulk(owner, [first, archived], true)).issues;
+  assert.equal(removed.length, 2);
+  assert.deepEqual((await member.request('/api/workspace')).deletedIssues.map(issue => issue.id), [first.id]);
+  await bulk(member, removed, false, 404);
+  await bulk(owner, [removed[0], archived], false, 409);
+  assert.equal((await workspace()).deletedIssues.length, 2);
+  const recovered = (await bulk(owner, removed, false)).issues;
+  assert.equal(recovered[0].archived_at, null);
+  assert.equal(recovered[1].archived_at, archived.archived_at);
+  assert.deepEqual((await workspace()).deletedIssues, []);
+  const again = (await bulk(owner, recovered, true)).issues;
+  const db = new DatabaseSync(filename);
+  try {
+    db.prepare('UPDATE issues SET deleted_at = ? WHERE id = ?').run(Date.now() - 31 * 86_400_000, archived.id);
+    await bulk(owner, again, false, 404);
+    assert.deepEqual((await workspace()).deletedIssues.map(issue => issue.id), [first.id]);
+  } finally { db.close(); }
 });
 
 test('deleted issues can be recovered for 30 days and expiry cleans up linked records', { timeout: 25_000 }, async t => {
@@ -471,8 +634,9 @@ test('deleted issues can be recovered for 30 days and expiry cleans up linked re
   const statuses = '/api/settings/teams/studio/statuses';
   const status = await owner.request(statuses, 'POST', { name: 'Ready for review', category: 'unstarted', color: 'blue' }, 201);
   const file = await owner.upload('Plan.txt', 'Rollout details');
+  const resources = [{ name: 'Rollout guide', url: 'https://example.test/rollout' }];
   const issue = await owner.request('/api/issues', 'POST', {
-    title: 'Plan the rollout', description: `[Plan](${file.url})`, team_id: 'studio', status_id: status.id,
+    title: 'Plan the rollout', description: `[Plan](${file.url})`, team_id: 'studio', status_id: status.id, resources,
   }, 201);
   const path = `/api/issues/${issue.id}`;
   const child = await owner.request('/api/issues', 'POST', { title: 'Ship the rollout', team_id: 'studio', parent_id: issue.id }, 201);
@@ -496,6 +660,7 @@ test('deleted issues can be recovered for 30 days and expiry cleans up linked re
   assert.ok(!snapshot.activity.some(item => item.issue_id === issue.id));
   assert.ok(!snapshot.issueRelations.some(item => item.source_id === issue.id || item.target_id === issue.id));
   assert.ok(!snapshot.issueAttachments.some(item => item.id === file.id));
+  assert.ok(!snapshot.issueResources.some(item => item.issue_id === issue.id));
   assert.equal((await owner.file(file.url)).status, 404);
   assert.deepEqual((await guest.request('/api/workspace')).deletedIssues, []);
   assert.equal((await member.request('/api/workspace')).deletedIssues[0].id, issue.id);
@@ -517,6 +682,7 @@ test('deleted issues can be recovered for 30 days and expiry cleans up linked re
   assert.equal(restored.issues.find(item => item.id === duplicate.id).duplicate_of_id, issue.id);
   assert.ok(restored.activity.some(item => item.issue_id === issue.id && item.body === 'Keep this discussion.'));
   assert.equal(await (await guest.file(file.url)).text(), 'Rollout details');
+  assert.deepEqual(restored.issueResources.filter(link => link.issue_id === issue.id).map(({ name, url }) => ({ name, url })), resources);
   const current = restored.issues.find(item => item.id === issue.id);
   const deletedAgain = await setDeleted(owner, true, current.updated_at);
 
@@ -530,6 +696,7 @@ test('deleted issues can be recovered for 30 days and expiry cleans up linked re
   assert.equal(purge.status, 0, purge.stderr);
   assert.equal(db.prepare('SELECT id FROM issues WHERE id = ?').get(issue.id), undefined);
   assert.equal(db.prepare('SELECT id FROM attachments WHERE id = ?').get(file.id), undefined);
+  assert.equal(db.prepare('SELECT id FROM issue_resources WHERE issue_id = ?').get(issue.id), undefined);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   db.close();
   const survivors = await state();
@@ -1346,6 +1513,15 @@ test('milestone assignment stays within its project and deletion preserves issue
   const url = '/api/projects/onboarding/milestones';
   const milestone = await owner.request(url, 'POST', milestoneInput, 201);
   const other = await owner.request('/api/projects/reliability/milestones', 'POST', { name: 'Internal milestone' }, 201);
+  const review = await owner.request(url, 'POST', { name: 'Review', target_date: '2040-04-01' }, 201);
+  const move = { id: milestone.id, direction: 'earlier', expected: [review.id, milestone.id] };
+  await guest.request(`${url}/order`, 'PATCH', move, 404);
+  await owner.request(`${url}/order`, 'PATCH', { ...move, id: other.id }, 404);
+  assert.deepEqual(await owner.request(`${url}/order`, 'PATCH', move), { moved: true });
+  await owner.request(`${url}/order`, 'PATCH', move, 409);
+  assert.deepEqual(await owner.request(`${url}/order`, 'PATCH', { ...move, expected: [milestone.id, review.id] }), { moved: false });
+  const guestMilestones = (await guest.request('/api/workspace')).milestones.filter(row => row.project_id === 'onboarding');
+  assert.deepEqual(guestMilestones.map(row => [row.id, row.position]), [[review.id, 1], [milestone.id, 0]]);
   await guest.request(url, 'POST', milestoneInput, 404);
   await guest.request(`${url}/${milestone.id}`, 'PATCH', milestoneInput, 404);
   await owner.request(url, 'POST', { name: 'Invalid date', target_date: '2040-02-30' }, 400);
@@ -1359,6 +1535,7 @@ test('milestone assignment stays within its project and deletion preserves issue
   await owner.request(path, 'PATCH', { project_id: 'onboarding', milestone_id: milestone.id, status_id: 'studio-done' });
   await owner.request(`${url}/${milestone.id}`, 'PATCH', { ...milestoneInput, name: 'Pilot ready' });
   assert.ok((await guest.request('/api/workspace')).milestones.some(item => item.name === 'Pilot ready'));
+  assert.equal((await owner.request('/api/workspace')).milestones.find(row => row.id === milestone.id).position, 0);
   await owner.request(`${url}/${milestone.id}`, 'DELETE', {});
   const result = await owner.request('/api/workspace');
   const preserved = result.issues.find(issue => issue.id === created.id);
@@ -1506,6 +1683,98 @@ test('project reminder cadence respects completed periods, Inbox holds, permissi
   assert.deepEqual(due(first + 7 * week), []);
 });
 
+test('project statuses preserve active and completed semantics across rename and archive', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Status Studio', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const path = '/api/settings/project-statuses';
+  const draft = { name: 'In delivery', category: 'started', color: 'purple', description: 'Work is underway.' };
+  await member.request(path, 'POST', draft, 403);
+  const { id } = await owner.request(path, 'POST', draft, 201);
+  await owner.request(path, 'POST', { ...draft, name: 'in Delivery' }, 409);
+  await owner.request(`${path}/${id}`, 'PATCH', { ...draft, category: 'completed', version: 1 }, 400);
+  const { id: project } = await member.request('/api/projects', 'POST', { name: 'Delivery', status: id, team_ids: ['studio'] }, 201);
+  const snapshot = () => member.request('/api/workspace');
+  const state = await snapshot();
+  assert.ok(state.projects.find(item => item.id === project).start_date);
+  const view = await member.request('/api/views', 'POST', { name: 'Delivery board', config: { scope: 'projects', display: { layout: 'board' }, filters: { status: id } } }, 201);
+  await owner.request(`${path}/${id}`, 'PATCH', { ...draft, name: 'Shipping', version: 1 });
+  await owner.request(`${path}/${id}`, 'PATCH', { direction: 'earlier', version: 2 });
+  assert.deepEqual((await snapshot()).projectStatuses.map(item => item.name), ['Planned', 'In progress', 'Shipping', 'Done']);
+  await owner.request(`${path}/${id}`, 'PATCH', { archived: true, version: 3 });
+  await owner.request(`${path}/Planned`, 'PATCH', { archived: true, version: 1 }, 400);
+  await member.request('/api/projects', 'POST', { name: 'Blocked', status: id, team_ids: ['studio'] }, 400);
+  await member.request(`/api/projects/${project}`, 'PATCH', { name: 'Existing project', status: id, team_ids: ['studio'] });
+  const archived = await snapshot();
+  assert.equal(archived.projects.find(item => item.id === project).status, id);
+  assert.equal(archived.views.find(item => item.id === view.id).config.filters.status, id);
+  await owner.request(`${path}/${id}`, 'PATCH', { archived: false, version: 3 }, 409);
+  await owner.request(`${path}/${id}`, 'PATCH', { archived: false, version: 4 });
+  const { id: done } = await owner.request(path, 'POST', { name: 'Delivered', category: 'completed', color: 'green' }, 201);
+  const current = (await snapshot()).projects.find(item => item.id === project);
+  await member.request(`/api/projects/${project}/status`, 'PATCH', { status: done, version: current.version });
+  assert.equal((await snapshot()).projects.find(item => item.id === project).status, done);
+  const { id: template } = await owner.request('/api/settings/project-templates', 'POST', { name: 'Shipping template', status: id }, 201);
+  const { id: issueView } = await member.request('/api/views', 'POST', { name: 'Issue filters', config: { scope: 'issues', layout: 'list', tab: 'all', filters: { status: id } } }, 201);
+  const replacement = `${path}/${id}/replacement`;
+  const input = { replacement_id: done, version: 5 };
+  await member.request(replacement, 'POST', input, 403);
+  await owner.request(`${path}/Planned/replacement`, 'POST', { ...input, version: 1 }, 400);
+  const beforeReplacement = await owner.request(replacement, 'POST', input);
+  assert.deepEqual([beforeReplacement.projects, beforeReplacement.templates, beforeReplacement.views, beforeReplacement.categoryChanged], [0, 1, 1, true]);
+  const newProject = await member.request('/api/projects', 'POST', { name: 'New shipment', status: id, team_ids: ['studio'] }, 201);
+  await owner.request(replacement, 'PATCH', { ...input, revision: beforeReplacement.revision }, 409);
+  assert.equal((await snapshot()).projects.find(item => item.id === newProject.id).status, id);
+  const latest = await owner.request(replacement, 'POST', input);
+  assert.equal(latest.projects, 1);
+  await owner.request(replacement, 'PATCH', { ...input, revision: latest.revision });
+  const afterReplacement = await snapshot();
+  assert.equal(afterReplacement.projects.find(item => item.id === newProject.id).status, done);
+  assert.equal(afterReplacement.projectTemplates.find(item => item.id === template).config.status, done);
+  assert.equal(afterReplacement.views.find(item => item.id === view.id).config.filters.status, done);
+  assert.equal(afterReplacement.views.find(item => item.id === issueView).config.filters.status, id);
+  assert.ok(afterReplacement.projectStatuses.find(item => item.id === id).archived_at);
+});
+
+test('project templates apply scoped defaults and create editable milestones atomically', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Template Studio', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const path = '/api/settings/project-templates';
+  const draft = { name: 'Launch plan', project_name: 'Default launch', summary: 'Launch summary', description: 'Pilot checklist', priority: 2, milestones: ['Review', 'Pilot'] };
+  await member.request(path, 'POST', draft, 403);
+  const { id } = await owner.request(path, 'POST', { ...draft, team_id: 'studio' }, 201);
+  const { id: privateId } = await owner.request(path, 'POST', { ...draft, team_id: 'platform' }, 201);
+  await owner.request(path, 'POST', { ...draft, name: 'launch Plan', team_id: 'studio' }, 409);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const snapshot = () => member.request('/api/workspace');
+  assert.deepEqual((await snapshot()).projectTemplates.map(item => item.id), [id]);
+  const project = { template_id: id, template_version: 1, team_ids: ['studio'] };
+  await member.request('/api/projects', 'POST', { ...project, template_id: privateId }, 404);
+  await member.request('/api/projects', 'POST', { ...project, template_version: 0 }, 409);
+  await member.request('/api/projects', 'POST', { ...project, name: 'Invalid project', milestones: ['Review', 'review'] }, 400);
+  assert.ok(!(await snapshot()).projects.some(item => item.name === 'Invalid project'));
+  const created = await member.request('/api/projects', 'POST', { ...project, name: 'Summer launch', priority: 1 }, 201);
+  const state = await snapshot();
+  const saved = state.projects.find(item => item.id === created.id);
+  assert.deepEqual([saved.name, saved.summary, saved.description, saved.priority], ['Summer launch', draft.summary, draft.description, 1]);
+  assert.deepEqual(state.milestones.filter(item => item.project_id === created.id).map(item => [item.name, item.position]), [['Review', 0], ['Pilot', 1]]);
+  await owner.request(`${path}/${id}`, 'PATCH', { archived: true, version: 1 });
+  await owner.request(`${path}/${id}`, 'PATCH', { archived: false, version: 1 }, 409);
+  await member.request('/api/projects', 'POST', project, 404);
+  await owner.request(`${path}/${id}`, 'PATCH', { archived: false, version: 2 });
+  const fresh = await member.request('/api/projects', 'POST', { ...project, template_version: 3, milestones: [] }, 201);
+  const updated = await snapshot();
+  assert.equal(updated.projects.find(item => item.id === fresh.id).name, draft.project_name);
+  assert.ok(!updated.milestones.some(item => item.project_id === fresh.id));
+});
+
 test('project links enforce visibility, safe URLs, and versioned edits', { timeout: 25_000 }, async t => {
   const address = await startServer(t);
   const owner = client(address);
@@ -1534,6 +1803,47 @@ test('project links enforce visibility, safe URLs, and versioned edits', { timeo
   await member.request(linkPath, 'DELETE', { if_updated_at: current.updated_at });
   assert.deepEqual((await member.request('/api/workspace')).projectResources, []);
   assert.equal((await owner.request('/api/workspace')).projectResources[0].id, hidden);
+  const { id: guide } = await member.request(path, 'POST', { url: 'https://guides.example.test/start' }, 201);
+  const { id: notes } = await member.request(path, 'POST', draft, 201);
+  const move = { id: notes, direction: 'earlier', expected: [guide, notes] };
+  await member.request(`${path}/order`, 'PATCH', { ...move, id: hidden }, 404);
+  await member.request('/api/projects/reliability/resources/order', 'PATCH', { ...move, id: hidden }, 404);
+  assert.deepEqual(await member.request(`${path}/order`, 'PATCH', move), { moved: true });
+  await member.request(`${path}/order`, 'PATCH', move, 409);
+  assert.deepEqual((await member.request('/api/workspace')).projectResources.map(link => [link.id, link.name]),
+    [[notes, 'Launch brief'], [guide, 'guides.example.test']]);
+});
+
+test('Home layouts preserve workspace defaults and enforce team permissions and versions', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Home Studio', password });
+  for (const [actor, role] of [[member, 'member'], [guest, 'guest']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: `${role}@example.test`, role, team_ids: ['studio'] }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token, name: role, password });
+  }
+  const layout = { title: 'Welcome to Home', message: 'Weekly priorities', version: 0, landing: 'home',
+    order: ['shortcuts', 'resources', 'teams', 'summary'], hidden: ['summary'] };
+  const path = '/api/home/layout';
+  const teamPath = '/api/home/teams/studio/layout';
+  const team = { title: 'Studio welcome', message: '', version: 0, order: ['cycles', 'roster', 'shortcuts', 'summary', 'resources'], hidden: ['roster'] };
+  assert.deepEqual((await member.request('/api/workspace')).homeLayouts, []);
+  await member.request(path, 'PATCH', layout, 403);
+  await guest.request(teamPath, 'PATCH', team, 403);
+  await owner.request(path, 'PATCH', { ...layout, order: ['shortcuts', 'shortcuts', 'teams', 'summary'] }, 400);
+  await owner.request(path, 'PATCH', { ...layout, landing: 'https://example.test' }, 400);
+  await member.request(teamPath, 'PATCH', { ...team, landing: 'home' }, 400);
+  await owner.request(path, 'PATCH', layout);
+  await owner.request(path, 'PATCH', { ...layout, title: 'Stale' }, 409);
+  await member.request(teamPath, 'PATCH', team);
+  const layouts = (await guest.request('/api/workspace')).homeLayouts;
+  assert.deepEqual(layouts.find(item => !item.team_id), { team_id: null, ...layout, version: 1 });
+  assert.deepEqual(layouts.find(item => item.team_id === 'studio'), { team_id: 'studio', ...team, version: 1 });
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  await member.request(teamPath, 'PATCH', { ...team, version: 1 }, 404);
+  assert.equal((await guest.request('/api/workspace')).homeLayouts.some(item => item.team_id === 'studio'), false);
 });
 
 test('Home resources and team rosters follow membership, resource visibility, and versioned edits', { timeout: 25_000 }, async t => {
@@ -1588,6 +1898,32 @@ test('Home resources and team rosters follow membership, resource visibility, an
   const version = (await member.request('/api/workspace')).homeResources.find(item => item.id === project).updated_at;
   await member.request(`${studioHome}/${project}`, 'DELETE', { if_updated_at: version });
   assert.deepEqual((await guest.request('/api/workspace')).homeResources, []);
+
+  const createDoc = fields => owner.request('/api/documents', 'POST', { title: 'Handoff notes', ...fields }, 201);
+  const document = await createDoc({ scope_kind: 'project', scope_id: 'library' });
+  const draft = await createDoc({ scope_kind: 'workspace', draft: true });
+  const pin = { kind: 'document', target_id: document.id };
+  await owner.request(workspaceHome, 'POST', { ...pin, target_id: draft.id }, 404);
+  await owner.request('/api/home/teams/platform/resources', 'POST', pin, 404);
+  await member.request(studioHome, 'POST', pin, 404);
+  const { id: workspacePin } = await owner.request(workspaceHome, 'POST', pin, 201);
+  const { id: teamPin } = await owner.request(studioHome, 'POST', pin, 201);
+  await owner.request(studioHome, 'POST', pin, 409);
+  const docPins = async account => (await account.request('/api/workspace')).homeResources.filter(item => item.document_id === document.id);
+  assert.deepEqual((await docPins(owner)).map(item => item.id), [workspacePin, teamPin]);
+  assert.deepEqual(await docPins(guest), []);
+  const guestId = (await guest.request('/api/workspace')).viewer;
+  const docPath = `/api/documents/${document.id}`;
+  const granted = await owner.request(`${docPath}/access`, 'PATCH', { person_id: guestId, role: 'viewer', version: document.version });
+  assert.deepEqual((await docPins(guest)).map(item => item.id), [teamPin]);
+  const [pinned] = await docPins(guest);
+  await guest.request(`${studioHome}/${teamPin}`, 'PATCH', { pinned: false, if_updated_at: pinned.updated_at }, 403);
+  const archivedDoc = await owner.request(`${docPath}/archive`, 'PATCH', { archived: true, version: granted.version });
+  assert.deepEqual(await docPins(guest), []);
+  const restored = await owner.request(`${docPath}/archive`, 'PATCH', { archived: false, version: archivedDoc.version });
+  assert.deepEqual((await docPins(guest)).map(item => item.id), [teamPin]);
+  await owner.request(`${docPath}/access`, 'PATCH', { person_id: guestId, role: null, version: restored.version });
+  assert.deepEqual(await docPins(guest), []);
 });
 
 test('saving recurring cycle settings creates upcoming cycles and rolls back invalid settings', { timeout: 25_000 }, async t => {
@@ -1790,6 +2126,48 @@ test('duplicates retain source history, resolve to visible originals, and restor
   assert.equal((await owner.request(duplicateSource, 'PATCH', { duplicate_of_id: null })).status_id, 'platform-backlog');
 });
 
+test('favorite folders keep personal ordering across issue moves and permission changes', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Favorite Studio', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const folders = '/api/favorites/folders';
+  const placement = '/api/favorites/placement';
+  const { id: folder } = await member.request(folders, 'POST', { name: 'Planning' }, 201);
+  const { id: other } = await member.request(folders, 'POST', { name: 'Reviews' }, 201);
+  await member.request(folders, 'POST', { name: 'planning' }, 409);
+  await owner.request(`${folders}/${folder}`, 'PATCH', { name: 'Denied', version: 1 }, 404);
+  await member.request(`${folders}/${other}`, 'PATCH', { direction: 'earlier', version: 1 });
+  const state = () => member.request('/api/workspace');
+  assert.deepEqual((await state()).favoriteFolders.map(item => item.id), [other, folder]);
+  assert.deepEqual((await owner.request('/api/workspace')).favoriteFolders, []);
+  const doc = await member.request('/api/documents', 'POST', { title: 'Plans', scope_kind: 'workspace' }, 201);
+  const issue = { kind: 'issue', resource_id: 'PLT-7' };
+  const document = { kind: 'document', resource_id: doc.id };
+  for (const item of [issue, document]) {
+    await member.request('/api/favorites', 'PATCH', { ...item, favorite: true });
+    await member.request(placement, 'PATCH', { ...item, folder_id: folder });
+  }
+  const order = await state();
+  assert.deepEqual(order.favorites, [{ ...issue, folder_id: folder }, { ...document, folder_id: folder }]);
+  const expected = ['issue:PLT-7', 'document:' + doc.id];
+  await member.request(placement, 'PATCH', { ...document, direction: 'earlier', expected });
+  await member.request(placement, 'PATCH', { ...document, direction: 'earlier', expected }, 409);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.deepEqual((await state()).favorites, [{ ...document, folder_id: folder }]);
+  await member.request(placement, 'PATCH', { ...issue, folder_id: other }, 404);
+  const moved = await owner.request('/api/issues/PLT-7/move', 'PATCH', { team_id: 'studio' });
+  assert.deepEqual((await state()).favorites, [{ ...document, folder_id: folder }, { ...issue, resource_id: moved.id, folder_id: folder }]);
+  await member.request(`${folders}/${folder}`, 'DELETE', { version: 2 });
+  assert.deepEqual((await state()).favorites, [{ ...issue, resource_id: moved.id }, document]);
+  await member.request(placement, 'PATCH', { ...document, folder_id: other });
+  await member.request('/api/favorites', 'PATCH', { ...document, favorite: false });
+  await member.request('/api/favorites', 'PATCH', { ...document, favorite: true });
+  assert.ok(!(await state()).favorites.find(item => item.resource_id === doc.id).folder_id);
+});
+
 test('favorites are personal and follow issue moves and resource access', { timeout: 25_000 }, async t => {
   const address = await startServer(t);
   const owner = client(address);
@@ -1863,6 +2241,71 @@ test('saved initiative views keep personal settings and follow filtered team acc
   assert.equal((await snapshot()).favorites.some(item => item.resource_id === saved.id), false);
 });
 
+test('attached project issue views follow both project and filter access', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Project tabs', password });
+  for (const [account, role, team_ids] of [[guest, 'guest', ['studio']], [member, 'member', []]]) {
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email: `${role}@example.test`, role, team_ids }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token: invite.token, name: role, password });
+  }
+  const config = { scope: 'projects/onboarding', layout: 'board', tab: 'all', filters: { priority: '1' }, attached: true };
+  const input = { name: 'Critical work', config };
+  const tab = await owner.request('/api/views', 'POST', input, 201);
+  const lookup = async (actor, id = tab.id) => (await actor.request('/api/workspace')).views.find(view => view.id === id);
+  assert.deepEqual((await lookup(guest)).config, config);
+  assert.equal((await lookup(guest)).can_manage, false);
+  assert.equal((await lookup(owner)).can_manage, true);
+  await guest.request('/api/views', 'POST', input, 403);
+  await owner.request('/api/views', 'POST', { ...input, visibility: 'workspace' }, 400);
+  await owner.request('/api/views', 'POST', { ...input, config: { ...config, scope: 'issues' } }, 400);
+  await member.request(`/api/views/${tab.id}`, 'PATCH', { name: 'Denied' }, 404);
+  const { id: restricted } = await owner.request('/api/settings/labels', 'POST', { name: 'Platform only', team_id: 'platform' }, 201);
+  const withFilter = await owner.request('/api/views', 'POST', { ...input, config: { ...config, filters: { label: restricted } } }, 201);
+  const second = await member.request('/api/views', 'POST', { ...input, name: 'Second public tab' }, 201);
+  const order = async actor => (await actor.request('/api/workspace')).views.filter(view => view.config.attached && view.config.scope === config.scope)
+    .sort((a, b) => a.project_position - b.project_position).map(view => [view.id, view.project_position]);
+  const orderPath = '/api/projects/onboarding/views/order';
+  const expected = [tab.id, withFilter.id, second.id];
+  assert.deepEqual(await order(owner), expected.map((id, position) => [id, position]));
+  const move = { id: second.id, anchor: tab.id, direction: 'before', expected };
+  await guest.request(orderPath, 'PATCH', move, 404);
+  await member.request('/api/projects/library/views/order', 'PATCH', move, 404);
+  assert.deepEqual(await member.request(orderPath, 'PATCH', move), { moved: true });
+  await owner.request(orderPath, 'PATCH', move, 409);
+  assert.deepEqual(await order(guest), [[second.id, 0], [tab.id, 1]]);
+  await guest.request('/api/views/order', 'PATCH', { ...move, direction: 'after' });
+  assert.deepEqual(await order(guest), [[second.id, 0], [tab.id, 1]]);
+  assert.equal(await lookup(guest, withFilter.id), undefined);
+  assert.ok(await lookup(member, withFilter.id));
+  const teamConfig = { ...config, filters: { projectTeam: 'platform' } };
+  const teamTab = await owner.request('/api/views', 'POST', { name: 'Platform issues', config: teamConfig }, 201);
+  assert.deepEqual((await lookup(member, teamTab.id)).config, teamConfig);
+  assert.equal(await lookup(guest, teamTab.id), undefined);
+  await owner.request('/api/views', 'POST', { ...input, config: { ...teamConfig, scope: 'projects/library' } }, 404);
+  await owner.request('/api/views', 'POST', { ...input, config: { ...teamConfig, scope: 'issues', attached: false } }, 400);
+  const milestoneConfig = { ...config, attached: false, filters: { group: 'milestone' } };
+  const milestoneView = await owner.request('/api/views', 'POST', { name: 'Milestones', config: milestoneConfig }, 201);
+  assert.equal((await lookup(owner, milestoneView.id)).config.filters.group, 'milestone');
+  await owner.request('/api/views', 'POST', { ...input, config: { ...milestoneConfig, scope: 'issues' } }, 400);
+  const memberId = (await member.request('/api/workspace')).viewer;
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.ok(await lookup(member));
+  assert.equal(await lookup(member, withFilter.id), undefined);
+  assert.equal(await lookup(member, teamTab.id), undefined);
+  await member.request(orderPath, 'PATCH', { ...move, anchor: withFilter.id }, 404);
+  assert.deepEqual(await order(member), [[second.id, 0], [tab.id, 1]]);
+  await member.request('/api/views', 'POST', input, 403);
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [memberId] });
+  assert.ok(await lookup(member));
+  assert.equal(await lookup(guest), undefined);
+  await owner.request(`/api/views/${tab.id}`, 'PATCH', { version: tab.version, config: { ...config, attached: false } });
+  assert.ok(await lookup(owner));
+  assert.equal(await lookup(member), undefined);
+});
+
 test('saved project views distinguish collection scopes and protect private initiative filters', { timeout: 25_000 }, async t => {
   const address = await startServer(t);
   const owner = client(address);
@@ -1871,7 +2314,8 @@ test('saved project views distinguish collection scopes and protect private init
   const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
   await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
   const initiative = await owner.request('/api/initiatives', 'POST', { name: 'Platform plan', team_id: 'platform' }, 201);
-  const display = { layout: 'timeline', sort: 'target', descending: true, zoom: 'month' };
+  const display = { layout: 'timeline', sort: 'target', descending: true, zoom: 'month', group: 'status', showEmpty: true,
+    listGroup: 'none', timelineGroup: 'status', timelineSchedule: 'unscheduled', hidden: [], labelColumns: [], pinned: ['name'], showDependencies: true, showCycles: true };
   const filters = { status: 'In progress', health: 'on_track', priority: '2' };
   const config = { scope: 'projects', display, filters };
   const save = (name, config, status = 201) => member.request('/api/views', 'POST', { name, config }, status);
@@ -1879,10 +2323,25 @@ test('saved project views distinguish collection scopes and protect private init
   const scopedConfig = { ...config, scope: 'team/platform/projects' };
   const scoped = await save('Platform schedule', scopedConfig);
   const filtered = await save('Platform initiative', { ...config, filters: { initiative: initiative.id } });
-  await save('Invalid layout', { ...config, display: { ...display, layout: 'board' } }, 400);
+  await save('Invalid layout', { ...config, display: { ...display, layout: 'map' } }, 400);
+  await save('Invalid cycle overlay', { ...config, display: { ...display, showCycles: 'true' } }, 400);
+  await save('Invalid timeline grouping', { ...config, display: { ...display, timelineGroup: 'unknown' } }, 400);
+  await save('Invalid timeline schedule', { ...config, display: { ...display, timelineSchedule: 'unknown' } }, 400);
+  const { timelineSchedule, ...olderDisplay } = display;
+  const older = await save('Older display', { ...config, display: olderDisplay });
+  assert.equal((await member.request('/api/workspace')).views.find(item => item.id === older.id).config.display.timelineSchedule, 'all');
+  const board = { ...config, display: { ...display, layout: 'board', group: 'health', showEmpty: false } };
+  const boardView = await save('Health board', board);
+  await save('Invalid grouping', { ...board, display: { ...board.display, group: 'unknown' } }, 400);
+  const list = { ...config, display: { ...display, layout: 'list', listGroup: 'priority', hidden: ['assignees'], pinned: ['name', 'priority'] } };
+  const listView = await save('Grouped list', list);
+  await save('Hidden name', { ...list, display: { ...list.display, hidden: ['name'] } }, 400);
+  await save('Hidden pinned column', { ...list, display: { ...list.display, pinned: ['name', 'assignees'] } }, 400);
   await save('Invalid status', { ...config, filters: { status: 'Closed' } }, 400);
   const state = () => member.request('/api/workspace');
   assert.deepEqual((await state()).views.find(item => item.id === scoped.id).config, scopedConfig);
+  assert.deepEqual((await state()).views.find(item => item.id === boardView.id).config, board);
+  assert.deepEqual((await state()).views.find(item => item.id === listView.id).config, list);
   await member.request('/api/favorites', 'PATCH', { kind: 'view', resource_id: filtered.id, favorite: true });
   await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
   const revoked = await state();
@@ -1928,14 +2387,512 @@ test('shared saved views enforce audience, filter access, owner writes, and stal
   assert.deepEqual((await member.request('/api/workspace')).favorites, []);
   await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'workspace', member_ids: [] });
   assert.ok(await find(member));
-  const teamView = await owner.request(path, 'PATCH', { config: { ...issueConfig, filters: {} }, visibility: 'team', share_team_id: 'studio', version: workspace.version });
+  const teamView = await owner.request(path, 'PATCH', { config: { ...issueConfig, filters: { assignee: 'me', group: 'assignee' } }, visibility: 'team', share_team_id: 'studio', version: workspace.version });
   assert.equal(await find(member), undefined);
   assert.equal((await find(teammate)).share_team_id, 'studio');
   assert.equal((await find(guest)).can_manage, false);
+  assert.equal((await find(guest)).config.filters.assignee, 'me');
   await guest.request('/api/favorites', 'PATCH', favorite);
   await owner.request(path, 'DELETE', { version: teamView.version });
   assert.deepEqual((await guest.request('/api/workspace')).favorites, []);
   assert.equal(await find(teammate), undefined);
+});
+
+test('saved view order is personal and survives share revocation, retries, and deletion', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'View ordering', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const config = { scope: 'issues', tab: 'all', layout: 'list', filters: {} };
+  const create = (actor, name, visibility) => actor.request('/api/views', 'POST', { name, visibility, config }, 201);
+  const first = await create(owner, 'Shared first', 'workspace');
+  const second = await create(owner, 'Shared second', 'workspace');
+  const personal = await create(member, 'Personal view', 'private');
+  const order = async actor => (await actor.request('/api/workspace')).views.map(view => view.id).filter(id => id !== 'high-priority');
+  const move = { id: personal.id, anchor: first.id, direction: 'before' };
+  await member.request('/api/views/order', 'PATCH', move);
+  await member.request('/api/views/order', 'PATCH', move);
+  assert.deepEqual(await order(member), [personal.id, first.id, second.id]);
+  assert.deepEqual(await order(owner), [first.id, second.id]);
+  await owner.request('/api/views/order', 'PATCH', { id: second.id, anchor: personal.id, direction: 'before' }, 404);
+  await owner.request(`/api/views/${first.id}`, 'PATCH', { visibility: 'private' });
+  await member.request('/api/views/order', 'PATCH', move, 404);
+  assert.deepEqual(await order(member), [personal.id, second.id]);
+  await owner.request(`/api/views/${first.id}`, 'PATCH', { visibility: 'workspace' });
+  assert.deepEqual(await order(member), [personal.id, first.id, second.id]);
+  await owner.request(`/api/views/${first.id}`, 'DELETE', {});
+  const added = await create(member, 'New view', 'private');
+  assert.deepEqual(await order(member), [personal.id, second.id, added.id]);
+});
+
+test('saved view followers receive accessible changes through their Inbox preferences', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Follow views', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const config = { scope: 'issues', tab: 'all', layout: 'list', filters: {} };
+  const { id } = await owner.request('/api/views', 'POST', { name: 'Personal', config }, 201);
+  const path = `/api/views/${id}`;
+  const follow = (subscribed, status = 200) => member.request(path + '/subscription', 'PATCH', { subscribed }, status);
+  const snapshot = () => member.request('/api/workspace');
+  const notices = async () => (await snapshot()).inbox.filter(item => item.view_id === id);
+  await follow(true, 404);
+  await owner.request(path, 'PATCH', { visibility: 'workspace' });
+  await follow(true);
+  await follow(true);
+  assert.equal((await snapshot()).views.find(view => view.id === id).subscribed, true);
+  await owner.request(path, 'PATCH', { name: 'Personal' });
+  assert.deepEqual(await notices(), []);
+  await owner.request(path, 'PATCH', { name: 'Delivery' });
+  const [first] = await notices();
+  assert.equal(first.kind, 'saved_view_change');
+  assert.equal(first.view_change_reason, 'name');
+  await member.request('/api/inbox/read-all', 'PATCH', {});
+  assert.ok((await notices())[0].read_at);
+  await member.request('/api/inbox/' + first.id, 'PATCH', { read: false, snooze_hours: 2 });
+  assert.ok((await notices())[0].snoozed_until);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 0, pause_until: Date.now() + 60_000 });
+  await owner.request(path, 'PATCH', { name: 'Queued then unfollowed' });
+  await follow(false);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 1, pause_until: null });
+  assert.equal((await notices()).length, 1);
+  await follow(true);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 2, pause_until: Date.now() + 60_000 });
+  await owner.request(path, 'PATCH', { name: 'Queued then private' });
+  await owner.request(path, 'PATCH', { visibility: 'private' });
+  await member.request('/api/inbox/' + first.id, 'PATCH', { read: true }, 404);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 3, pause_until: null });
+  assert.deepEqual(await notices(), []);
+  await owner.request(path, 'PATCH', { visibility: 'workspace' });
+  assert.equal((await notices()).length, 1);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 4, muted: ['saved_view_changes'] });
+  await owner.request(path, 'PATCH', { name: 'Muted change' });
+  assert.equal((await notices()).length, 1);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 5, muted: [], pause_until: Date.now() + 60_000 });
+  await owner.request(path, 'PATCH', { config: { ...config, layout: 'board' } });
+  assert.equal((await notices()).length, 1);
+  await member.request('/api/notification-preferences', 'PATCH', { version: 6, pause_until: null });
+  assert.equal((await notices()).length, 2);
+  assert.ok((await notices()).some(notice => notice.view_change_reason === 'settings'));
+  await owner.request(path, 'PATCH', { name: 'Compact delivery', config });
+  assert.ok((await notices()).some(notice => notice.view_change_reason === 'name_and_settings'));
+  await owner.request(path, 'DELETE', {});
+  assert.deepEqual(await notices(), []);
+});
+
+test('bulk project edits enforce access and versions atomically', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Project operations', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const current = async actor => (await actor.request('/api/workspace')).projects;
+  const items = (await current(owner)).filter(project => ['library', 'onboarding'].includes(project.id));
+  const projects = items.map(({ id, version }) => ({ id, version })).reverse();
+  const batch = { projects, property: 'priority', value: 1 };
+  const edit = (actor, input = batch, code = 200) => actor.request('/api/projects/bulk', 'PATCH', input, code);
+  await edit(member, batch, 404);
+  await edit(owner, { ...batch, projects: [projects[0], { ...projects[1], version: projects[1].version - 1 }] }, 409);
+  assert.deepEqual((await current(owner)).filter(project => items.some(item => item.id === project.id)), items);
+  await edit(owner, { ...batch, projects: [projects[0], projects[0]] }, 400);
+  assert.deepEqual(await edit(owner), { updated: 2 });
+  await edit(owner, batch, 409);
+  const revised = (await current(owner)).filter(project => items.some(item => item.id === project.id));
+  assert.ok(revised.every(project => project.priority === 1));
+  assert.deepEqual(await edit(owner, { projects: revised.map(({ id, version }) => ({ id, version })), property: 'status', value: 'Done' }), { updated: 2 });
+  assert.ok((await current(owner)).filter(project => items.some(item => item.id === project.id)).every(project => project.status === 'Done'));
+  const library = (await current(owner)).find(project => project.id === 'library');
+  const path = '/api/projects/library/property';
+  const property = (field, value, revision = library.version, status = 200) => owner.request(path, 'PATCH', { property: field, value, version: revision }, status);
+  await property('target_date', '2000-01-01', library.version, 400);
+  await property('lead_id', 'unknown', library.version, 400);
+  await property('team_ids', ['platform'], library.version, 400);
+  await member.request('/api/projects/onboarding/property', 'PATCH', { property: 'description', value: 'Denied', version: library.version }, 404);
+  assert.deepEqual(await property('target_date', null), { updated: true });
+  await property('lead_id', null, library.version, 409);
+  assert.deepEqual(await property('lead_id', null, library.version + 1), { updated: true });
+  assert.deepEqual(await property('description', 'Updated **description**', library.version + 2), { updated: true });
+  const changed = (await current(owner)).find(project => project.id === 'library');
+  assert.deepEqual([changed.description, changed.lead_id, changed.target_date], ['Updated **description**', null, null]);
+  assert.deepEqual([changed.name, changed.status, changed.start_date, changed.priority], [library.name, library.status, library.start_date, library.priority]);
+  assert.equal(changed.summary, '');
+  assert.equal(changed.icon, 'project');
+  await property('summary', 'a'.repeat(241), changed.version, 400);
+  await property('appearance', { icon: 'unknown', color: 'rose' }, changed.version, 400);
+  await property('appearance', { icon: 'document', color: 'unknown' }, changed.version, 400);
+  assert.deepEqual((await current(owner)).find(project => project.id === 'library'), changed);
+  assert.deepEqual(await property('summary', '  A short project summary  ', changed.version), { updated: true });
+  const appearance = { icon: 'document', color: 'rose' };
+  await property('appearance', appearance, changed.version, 409);
+  assert.deepEqual(await property('appearance', appearance, changed.version + 1), { updated: true });
+  const saved = (await current(owner)).find(project => project.id === 'library');
+  assert.deepEqual(saved, {
+    ...changed, ...appearance, summary: 'A short project summary', version: changed.version + 2,
+    updated_at: saved.updated_at,
+  });
+  assert.deepEqual(await property('appearance', appearance, saved.version), { updated: false });
+  assert.deepEqual((await current(owner)).find(project => project.id === 'library'), saved);
+});
+
+test('project labels use a separate catalog and follow project team access', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Label workspace', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const issueLabel = await owner.request('/api/settings/labels', 'POST', { name: 'Launch' }, 201);
+  const catalog = '/api/settings/project-labels';
+  const publicLabel = await owner.request(catalog, 'POST', { name: 'Launch' }, 201);
+  const privateLabel = await owner.request(catalog, 'POST', { name: 'Infrastructure', team_id: 'platform' }, 201);
+  await member.request(catalog, 'POST', { name: 'Denied' }, 403);
+  await owner.request(catalog, 'POST', { name: 'launch' }, 409);
+  const draft = { name: 'Multi-team delivery', team_ids: ['studio', 'platform'], label_ids: [publicLabel.id, privateLabel.id, publicLabel.id] };
+  await owner.request('/api/projects', 'POST', { ...draft, label_ids: [issueLabel.id] }, 400);
+  await owner.request('/api/projects', 'POST', { ...draft, team_ids: ['studio'] }, 400);
+  const { id } = await owner.request('/api/projects', 'POST', draft, 201);
+  const path = `/api/projects/${id}`;
+  const workspace = actor => actor.request('/api/workspace');
+  const getProject = async actor => (await workspace(actor)).projects.find(project => project.id === id);
+  let current = await getProject(owner);
+  assert.deepEqual(current.label_ids, [privateLabel.id, publicLabel.id]);
+  assert.deepEqual((await getProject(member)).label_ids, [publicLabel.id]);
+  const visible = await workspace(member);
+  assert.deepEqual(visible.projectLabels.map(label => label.id), [publicLabel.id]);
+  assert.ok(visible.labels.some(label => label.id === issueLabel.id));
+  const patchLabels = (actor, value, version, status = 200) => actor.request(`${path}/property`, 'PATCH', { property: 'labels', value, version }, status);
+  await patchLabels(member, [], current.version, 404);
+  await patchLabels(owner, [], current.version - 1, 409);
+  const filterConfig = { scope: 'projects', filters: { label: privateLabel.id }, display: { group: 'label', listGroup: 'label' } };
+  const saved = await owner.request('/api/views', 'POST', { name: 'Private work', config: filterConfig, visibility: 'workspace' }, 201);
+  const grouped = (await workspace(owner)).views.find(view => view.id === saved.id);
+  assert.deepEqual([grouped.config.display.group, grouped.config.display.listGroup], ['label', 'label']);
+  assert.ok(!(await workspace(member)).views.some(view => view.id === saved.id));
+  await member.request('/api/views', 'POST', { name: 'Unavailable label', config: filterConfig }, 404);
+  const issueConfig = { scope: 'team/studio', filters: { projectLabel: privateLabel.id }, layout: 'list', tab: 'all' };
+  const issueView = await owner.request('/api/views', 'POST', { name: 'Issues by private label', config: issueConfig, visibility: 'workspace' }, 201);
+  assert.ok(!(await workspace(member)).views.some(view => view.id === issueView.id));
+  await member.request('/api/views', 'POST', { name: 'Inaccessible filter', config: issueConfig }, 404);
+  await member.request('/api/views', 'POST', { name: 'Wrong catalog', config: { ...issueConfig, filters: { projectLabel: issueLabel.id } } }, 404);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'workspace', member_ids: [] });
+  assert.deepEqual((await workspace(member)).views.find(view => view.id === issueView.id)?.config, issueConfig);
+  await member.request('/api/favorites', 'PATCH', { kind: 'view', resource_id: issueView.id, favorite: true });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const afterRevocation = await workspace(member);
+  assert.ok(!afterRevocation.views.some(view => view.id === issueView.id));
+  assert.ok(!afterRevocation.favorites.some(favorite => favorite.resource_id === issueView.id));
+  await owner.request(`${catalog}/${publicLabel.id}`, 'PATCH', { archived: true });
+  assert.deepEqual(await patchLabels(owner, current.label_ids, current.version), { updated: false });
+  await owner.request('/api/projects', 'POST', { ...draft, label_ids: [publicLabel.id] }, 400);
+  await owner.request(path, 'PATCH', { ...draft, team_ids: ['studio'], label_ids: [privateLabel.id], version: current.version }, 400);
+  assert.deepEqual(await getProject(owner), current);
+  const { label_ids: _labels, ...fullEdit } = draft;
+  await owner.request(path, 'PATCH', { ...fullEdit, team_ids: ['studio'], version: current.version });
+  current = await getProject(owner);
+  assert.deepEqual(current.label_ids, [publicLabel.id]);
+  await owner.request(path, 'PATCH', { ...fullEdit, version: current.version });
+  current = await getProject(owner);
+  assert.deepEqual(current.label_ids, [publicLabel.id]);
+  assert.deepEqual(await patchLabels(owner, [], current.version), { updated: true });
+  current = await getProject(owner);
+  await patchLabels(owner, [publicLabel.id], current.version, 400);
+  await owner.request(`${catalog}/${publicLabel.id}`, 'PATCH', { archived: false });
+  assert.deepEqual(await patchLabels(owner, [publicLabel.id], current.version), { updated: true });
+});
+
+test('project label groups enforce scope and selection across assignments and saved displays', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Label groups', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const groups = '/api/settings/project-label-groups';
+  const labels = '/api/settings/project-labels';
+  const { id: group } = await owner.request(groups, 'POST', { name: 'Workstream' }, 201);
+  const { id: restricted } = await owner.request(groups, 'POST', { name: 'Infrastructure', team_id: 'platform' }, 201);
+  await member.request(groups, 'POST', { name: 'Unauthorized' }, 403);
+  await owner.request(labels, 'POST', { name: 'Mismatched', group_id: restricted }, 400);
+  const { id: first } = await owner.request(labels, 'POST', { name: 'Design', group_id: group }, 201);
+  const { id: second } = await owner.request(labels, 'POST', { name: 'Engineering', group_id: group }, 201);
+  const { id: ungrouped } = await owner.request(labels, 'POST', { name: 'Design' }, 201);
+  await owner.request(labels, 'POST', { name: 'design', group_id: group }, 409);
+  const draft = { name: 'Delivery', team_ids: ['studio', 'platform'], label_ids: [first, second] };
+  await owner.request('/api/projects', 'POST', draft, 400);
+  const { id } = await owner.request('/api/projects', 'POST', { ...draft, label_ids: [first, ungrouped] }, 201);
+  await owner.request(`${labels}/${ungrouped}`, 'PATCH', { name: 'Different name', group_id: group }, 409);
+  const state = () => owner.request('/api/workspace');
+  assert.equal((await state()).projectLabels.find(label => label.id === ungrouped).group_id, null);
+  const setLabels = async (value, status = 200) => {
+    const { version } = (await state()).projects.find(project => project.id === id);
+    return owner.request(`/api/projects/${id}/property`, 'PATCH', { property: 'labels', value, version }, status);
+  };
+  await setLabels([first, second], 400);
+  await owner.request(`${groups}/${group}`, 'PATCH', { name: 'Workstream', selection_mode: 'multiple' });
+  await setLabels([first, second]);
+  await owner.request(`${groups}/${group}`, 'PATCH', { name: 'Invalid rename', selection_mode: 'single' }, 409);
+  assert.equal((await state()).projectLabelGroups.find(item => item.id === group).name, 'Workstream');
+  await owner.request(`${groups}/${group}`, 'PATCH', { archived: true });
+  await setLabels([first]);
+  await setLabels([first, second], 400);
+  await owner.request(`${groups}/${group}`, 'PATCH', { archived: false });
+  await owner.request(`${groups}/${group}`, 'PATCH', { name: 'Workstream', selection_mode: 'single' });
+  const audience = { visibility: 'workspace' };
+  const key = `group:${restricted}`;
+  const config = { scope: 'projects', filters: {}, display: { group: key, listGroup: key, labelColumns: [restricted] } };
+  const view = await owner.request('/api/views', 'POST', { name: 'Infrastructure board', ...audience, config }, 201);
+  const issueConfig = { scope: 'issues', filters: { projectLabel: key }, layout: 'list', tab: 'all' };
+  const issueView = await owner.request('/api/views', 'POST', { name: 'Infrastructure issues', ...audience, config: issueConfig }, 201);
+  const saved = (await state()).views.find(item => item.id === view.id).config.display;
+  assert.deepEqual([saved.group, saved.listGroup, saved.labelColumns], [key, key, [restricted]]);
+  const visible = await member.request('/api/workspace');
+  assert.deepEqual(visible.projectLabelGroups.map(item => item.id), [group]);
+  assert.ok(!visible.views.some(item => [view.id, issueView.id].includes(item.id)));
+  await member.request('/api/views', 'POST', { name: 'Hidden display', config }, 404);
+  const privateTimeline = { ...config, display: { layout: 'timeline', timelineGroup: key } };
+  await member.request('/api/views', 'POST', { name: 'Hidden timeline group', config: privateTimeline }, 404);
+  await member.request('/api/views', 'POST', { name: 'Hidden filter', config: issueConfig }, 404);
+  const before = (await state()).projects.find(project => project.id === id);
+  const create = { property: 'labels', value: [], version: before.version, new_label: { name: 'Delivery', group_id: group, color: 'purple' } };
+  const property = `/api/projects/${id}/property`;
+  const library = (await state()).projects.find(project => project.id === 'library');
+  await member.request('/api/projects/library/property', 'PATCH', { ...create, version: library.version }, 403);
+  await owner.request('/api/projects/library/property', 'PATCH', {
+    ...create, version: library.version, new_label: { name: 'Out of scope', team_id: 'platform' },
+  }, 400);
+  await owner.request(property, 'PATCH', { ...create, version: before.version - 1 }, 409);
+  await owner.request(property, 'PATCH', { ...create, value: [first] }, 400);
+  assert.ok(!(await state()).projectLabels.some(label => label.name === 'Delivery'));
+  assert.deepEqual((await state()).projects.find(project => project.id === id), before);
+  const created = await owner.request(property, 'PATCH', create);
+  assert.equal(created.updated, true);
+  const after = await state();
+  assert.deepEqual(after.projects.find(project => project.id === id).label_ids, [created.label_id]);
+  assert.equal(after.projectLabels.find(label => label.id === created.label_id).color, 'purple');
+  await owner.request(property, 'PATCH', { ...create, version: before.version + 1 }, 409);
+  assert.equal((await state()).projects.find(project => project.id === id).version, before.version + 1);
+});
+
+test('same-name team project labels share an assignment without merging their scopes', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Shared labels', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const label = values => owner.request('/api/settings/project-labels', 'POST', values, 201);
+  const privateLabel = await label({ name: 'Launch', team_id: 'platform', color: 'rose' });
+  const draft = { name: 'Shared readiness', team_ids: ['platform', 'studio'] };
+  const initial = await owner.request('/api/projects', 'POST', { ...draft, label_ids: [privateLabel.id] }, 201);
+  const publicLabel = await label({ name: 'launch', team_id: 'studio', color: 'green' });
+  const workspaceLabel = await label({ name: 'Launch' });
+  const group = await owner.request('/api/settings/project-label-groups', 'POST', { name: 'Stage', team_id: 'studio' }, 201);
+  const grouped = await label({ name: 'Launch', team_id: 'studio', group_id: group.id });
+  const other = await owner.request('/api/projects', 'POST', { ...draft, name: 'Joint release', label_ids: [publicLabel.id] }, 201);
+  const project = async (actor, id) => (await actor.request('/api/workspace')).projects.find(item => item.id === id);
+  assert.deepEqual(new Set((await project(owner, other.id)).label_ids), new Set([publicLabel.id, privateLabel.id]));
+  assert.deepEqual((await project(member, other.id)).label_ids, [publicLabel.id]);
+  assert.deepEqual((await project(member, initial.id)).label_ids, []);
+  const before = await project(owner, initial.id);
+  const initialPath = `/api/projects/${initial.id}`;
+  await owner.request(initialPath, 'PATCH', { ...draft, team_ids: ['studio'], version: before.version });
+  const moved = await project(owner, initial.id);
+  assert.deepEqual(moved.label_ids, [publicLabel.id]);
+  const change = (actor, version, value, status = 200) => actor.request(`${initialPath}/property`, 'PATCH', { property: 'labels', value, version }, status);
+  await change(member, moved.version, [privateLabel.id], 400);
+  await change(member, moved.version, [publicLabel.id, workspaceLabel.id, grouped.id]);
+  const saved = await project(member, initial.id);
+  assert.deepEqual(new Set(saved.label_ids), new Set([publicLabel.id, workspaceLabel.id, grouped.id]));
+  await change(member, saved.version, [workspaceLabel.id, grouped.id]);
+  assert.deepEqual(new Set((await project(owner, initial.id)).label_ids), new Set([workspaceLabel.id, grouped.id]));
+  const version = (await project(owner, other.id)).version;
+  await owner.request(`/api/projects/${other.id}/property`, 'PATCH', { property: 'labels', version, value: [] });
+  assert.deepEqual((await project(owner, other.id)).label_ids, []);
+});
+
+test('project labels inherit through team ancestors while keeping private assignments scoped', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, file => { filename = file; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Team hierarchy', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const db = new DatabaseSync(filename);
+  db.prepare("INSERT INTO teams(id, name, code, color) VALUES ('division', 'Division', 'DIV', 'blue')").run();
+  const insert = db.prepare("INSERT INTO teams(id, name, code, color, parent_id) VALUES (?, ?, ?, 'blue', ?)");
+  let above = null;
+  for (let level = 1; level <= 4; level += 1) {
+    const id = `level-${level}`;
+    insert.run(id, `Level ${level}`, `L${level}`, above);
+    above = id;
+  }
+  db.close();
+  const state = actor => actor.request('/api/workspace');
+  const memberId = (await state(member)).viewer;
+  const parent = (actor, child, parent_id, if_parent_id, status = 200) => actor.request(`/api/settings/teams/${child}/hierarchy`, 'PATCH', { parent_id, if_parent_id }, status);
+  const access = (team, visibility, member_ids, status = 200) => owner.request(`/api/settings/teams/${team}`, 'PATCH', { visibility, member_ids }, status);
+  const label = values => owner.request('/api/settings/project-labels', 'POST', values, 201);
+  const ancestor = await label({ name: 'Division objective', team_id: 'division' });
+  const parentLabel = await label({ name: 'Parent objective', team_id: 'studio' });
+  const publicLabel = await label({ name: 'Workspace objective' });
+  const draft = { name: 'Child delivery', team_ids: ['platform'], label_ids: [ancestor.id, parentLabel.id] };
+  await owner.request('/api/projects', 'POST', draft, 400);
+  await parent(member, 'platform', 'studio', null, 403);
+  await parent(owner, 'studio', 'division', null);
+  await parent(owner, 'platform', 'studio', null);
+  await parent(owner, 'division', 'platform', null, 409);
+  await parent(owner, 'division', 'level-4', null, 409);
+  await parent(owner, 'platform', null, null, 409);
+  assert.deepEqual((await state(member)).teams.find(team => team.id === 'platform').project_label_team_ids, ['platform', 'studio', 'division']);
+  const { id } = await owner.request('/api/projects', 'POST', draft, 201);
+  const project = async actor => (await state(actor)).projects.find(item => item.id === id);
+  assert.deepEqual(new Set((await project(member)).label_ids), new Set([ancestor.id, parentLabel.id]));
+  await access('studio', 'private', [], 409);
+  await access('platform', 'private', [memberId]);
+  await access('studio', 'private', []);
+  await access('platform', 'workspace', [], 409);
+  const visible = await state(member);
+  const child = visible.teams.find(team => team.id === 'platform');
+  assert.equal(child.parent_id, null);
+  assert.deepEqual(child.project_label_team_ids, ['platform', 'division']);
+  assert.ok(!visible.projectLabels.some(label => label.id === parentLabel.id));
+  const draftProperty = (version, value) => ({ property: 'labels', value, version });
+  const path = `/api/projects/${id}/property`;
+  const current = await project(member);
+  assert.deepEqual(current.label_ids, [ancestor.id]);
+  await member.request(path, 'PATCH', draftProperty(current.version, [parentLabel.id]), 400);
+  await member.request(path, 'PATCH', draftProperty(current.version, [publicLabel.id]));
+  assert.deepEqual(new Set((await project(owner)).label_ids), new Set([publicLabel.id, parentLabel.id]));
+  const before = await project(owner);
+  await parent(owner, 'platform', 'division', 'studio');
+  const after = await project(owner);
+  assert.deepEqual(after.label_ids, [publicLabel.id]);
+  assert.equal(after.version, before.version + 1);
+  await owner.request(path, 'PATCH', draftProperty(before.version, [ancestor.id]), 409);
+  await owner.request(path, 'PATCH', draftProperty(after.version, [ancestor.id, publicLabel.id]));
+  const detached = await parent(owner, 'platform', null, 'division');
+  assert.deepEqual(detached, { updated: true });
+  assert.deepEqual((await project(owner)).label_ids, [publicLabel.id]);
+});
+
+test('project ownership transfers require full team access and the current project version', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Ownership Studio', password });
+  for (const [actor, role, team_ids] of [[member, 'member', []], [guest, 'guest', ['studio']]]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: role + '@example.test', role, team_ids }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token, name: role, password });
+  }
+  const ownerId = (await owner.request('/api/workspace')).viewer;
+  const memberId = (await member.request('/api/workspace')).viewer;
+  const guestId = (await guest.request('/api/workspace')).viewer;
+  const { id } = await member.request('/api/projects', 'POST', { name: 'Ownership test', team_ids: ['studio', 'platform'], lead_id: ownerId }, 201);
+  const path = `/api/projects/${id}/ownership`;
+  const lookup = async actor => (await actor.request('/api/workspace')).projects.find(item => item.id === id);
+  const created = await lookup(member);
+  assert.equal(created.owner_id, memberId);
+  assert.equal(created.lead_id, ownerId);
+  await guest.request(path, 'GET', undefined, 404);
+  await member.request(path, 'PATCH', { owner_id: guestId, version: created.version }, 400);
+  await member.request(path, 'PATCH', { owner_id: ownerId, version: created.version - 1 }, 409);
+  await member.request(path, 'PATCH', { owner_id: ownerId, version: created.version });
+  await member.request(path, 'GET', undefined, 404);
+  assert.equal((await lookup(member)).can_edit, true);
+  const transfer = await owner.request(path);
+  assert.equal(transfer.owner_id, ownerId);
+  await owner.request(path, 'PATCH', { owner_id: memberId, version: transfer.version });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await member.request(path, 'PATCH', { owner_id: ownerId, version: transfer.version + 1 }, 404);
+  const ineligible = await lookup(owner);
+  assert.equal(ineligible.owner_eligible, false);
+  assert.equal(ineligible.owner_id, memberId);
+  assert.deepEqual((await owner.request(path)).candidates.map(person => person.id), [ownerId]);
+  await owner.request(path, 'PATCH', { owner_id: ownerId, version: ineligible.version });
+  assert.equal((await lookup(owner)).owner_eligible, true);
+});
+
+test('project team transfer previews labels, blocked issues, and access changes before applying', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Transfer Studio', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token, name: 'Guest', password });
+  const guestId = (await guest.request('/api/workspace')).viewer;
+  const { id: label } = await owner.request('/api/settings/project-labels', 'POST', { team_id: 'studio', name: 'Studio label' }, 201);
+  const { id } = await owner.request('/api/projects', 'POST', { name: 'Move plan', team_ids: ['studio'], lead_id: guestId, label_ids: [label] }, 201);
+  const path = `/api/projects/${id}`;
+  const state = () => owner.request('/api/workspace');
+  const version = async () => (await state()).projects.find(project => project.id === id).version;
+  await owner.request(`${path}/members`, 'PATCH', { version: await version(), member_ids: [guestId] });
+  const transfer = { name: 'Move plan', team_ids: ['platform'], version: await version(), lead_id: guestId };
+  const preview = (input = transfer, actor = owner, code = 200) => actor.request(`${path}/teams/preview`, 'POST', input, code);
+  await preview(transfer, guest, 404);
+  await preview({ ...transfer, version: transfer.version - 1 }, owner, 409);
+  const impact = await preview();
+  assert.deepEqual(impact, { add: ['platform'], remove: ['studio'], leadEligible: false, issueCount: 0, examples: [],
+    labelsAdded: [], labelsRemoved: ['Studio label'], membersLosingAccess: 1, ownerNeedsReassignment: false });
+  assert.equal(await version(), transfer.version);
+  const valid = { ...transfer, lead_id: null };
+  const review = await preview(valid);
+  const issue = await owner.request('/api/issues', 'POST', { team_id: 'studio', project_id: id, title: 'New blocker' }, 201);
+  await owner.request(path, 'PATCH', { ...valid, team_review: review }, 409);
+  assert.equal((await preview(valid)).examples[0].identifier, issue.identifier);
+  assert.ok((await state()).projectTeams.some(link => link.project_id === id && link.team_id === 'studio'));
+  await owner.request(`/api/issues/${issue.id}`, 'PATCH', { project_id: null });
+  await owner.request(path, 'PATCH', { ...valid, team_review: await preview(valid) });
+  const after = (await state()).projects.find(project => project.id === id);
+  assert.deepEqual([after.lead_id, after.label_ids], [null, []]);
+  assert.ok(!(await guest.request('/api/workspace')).projects.some(project => project.id === id));
+});
+
+test('project rosters are explicit, versioned, and scoped to visible project teams', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const restricted = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Project roster', password });
+  for (const [actor, email, role, team_ids] of [[member, 'member', 'member', []], [restricted, 'restricted', 'guest', ['platform']]]) {
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email: `${email}@example.test`, role, team_ids }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token: invite.token, name: email, password });
+  }
+  const workspace = actor => actor.request('/api/workspace');
+  const memberId = (await workspace(member)).viewer;
+  const guestId = (await workspace(restricted)).viewer;
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [guestId] });
+  const { id } = await owner.request('/api/projects', 'POST', { name: 'Shared roadmap', team_ids: ['studio', 'platform'] }, 201);
+  await owner.request('/api/issues', 'POST', { team_id: 'studio', title: 'Assigned work only', project_id: id, assignee_id: memberId }, 201);
+  const members = async actor => (await workspace(actor)).projectMembers.filter(link => link.project_id === id).map(link => link.person_id);
+  const version = async () => (await workspace(owner)).projects.find(project => project.id === id).version;
+  const patch = (actor, member_ids, revision, status = 200) => actor.request(`/api/projects/${id}/members`, 'PATCH', { member_ids, version: revision }, status);
+  assert.deepEqual(await members(owner), []);
+  const start = await version();
+  await patch(member, [memberId], start, 404);
+  await patch(owner, [memberId, 'missing'], start, 400);
+  assert.deepEqual(await members(owner), []);
+  assert.deepEqual(await patch(owner, [guestId, memberId, memberId], start), { updated: true });
+  assert.deepEqual(await members(owner), [guestId, memberId]);
+  assert.deepEqual(await members(member), [memberId]);
+  assert.deepEqual(await members(restricted), [guestId]);
+  await patch(owner, [], start, 409);
+  const current = await version();
+  assert.deepEqual(await patch(owner, [guestId, memberId], current), { updated: false });
+  assert.equal(await version(), current);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.deepEqual(await members(owner), [memberId]);
+  assert.deepEqual(await members(restricted), []);
 });
 
 test('team workflows preserve defaults, issue history, and saved status filters through edits', { timeout: 25_000 }, async t => {
@@ -2123,6 +3080,49 @@ test('issue templates apply scoped defaults and retain provenance without leakin
   assert.equal((await member.request(`/api/issues/${issue.id}`, 'PATCH', { priority: 3 })).template_id, null);
 });
 
+test('issue resource links follow issue access and publish atomically with drafts', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Links', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const draftId = randomUUID();
+  const values = { team_id: 'studio', title: 'Review resource links', resources: [{ url: 'HTTPS://EXAMPLE.TEST' }] };
+  const draft = await owner.request('/api/drafts', 'POST', { id: draftId, values }, 201);
+  const expected = [{ name: 'example.test', url: 'https://example.test/' }];
+  assert.deepEqual(draft.values.resources, expected);
+  await member.request(`/api/drafts/${draftId}`, 'GET', undefined, 404);
+  const payload = { ...values, draft_id: draftId, draft_version: draft.version };
+  await owner.request('/api/issues', 'POST', { ...payload, resources: [...expected, { url: 'https://secret@example.test' }] }, 400);
+  await owner.request('/api/issues', 'POST', { ...payload, resources: [...expected, { url: 'https://example.test' }] }, 400);
+  const lookup = async (viewer, issueId) => (await viewer.request('/api/workspace')).issueResources.filter(link => link.issue_id === issueId);
+  const unchanged = await owner.request('/api/workspace');
+  assert.ok(!unchanged.issues.some(issue => issue.title === values.title));
+  assert.equal((await owner.request(`/api/drafts/${draftId}`)).version, draft.version);
+  const issue = await owner.request('/api/issues', 'POST', payload, 201);
+  assert.equal((await owner.request('/api/issues', 'POST', payload, 201)).id, issue.id);
+  const [link] = await lookup(member, issue.id);
+  assert.deepEqual((await lookup(owner, issue.id)).map(({ name, url }) => ({ name, url })), expected);
+  const path = `/api/issues/${issue.id}/resources`;
+  await owner.request(path, 'POST', { url: 'https://example.test' }, 409);
+  await owner.request(path, 'POST', { url: 'javascript:alert(1)' }, 400);
+  const version = { if_updated_at: link.updated_at };
+  await member.request(`${path}/${link.id}`, 'PATCH', { ...version, name: 'Design', url: 'https://example.test/design' });
+  await owner.request(`${path}/${link.id}`, 'DELETE', version, 409);
+  await owner.request(`/api/issues/${issue.id}/move`, 'PATCH', { team_id: 'platform' });
+  assert.deepEqual(await lookup(member, issue.id), []);
+  await member.request(path, 'POST', { url: 'https://example.test/other' }, 404);
+  const [moved] = await lookup(owner, issue.id);
+  assert.equal(moved.name, 'Design');
+  await owner.request(`/api/issues/${issue.id}/archive`, 'PATCH', { archived: true });
+  await owner.request(`${path}/${link.id}`, 'DELETE', { if_updated_at: moved.updated_at }, 409);
+  await owner.request(`/api/issues/${issue.id}/archive`, 'PATCH', { archived: false });
+  await owner.request(`${path}/${link.id}`, 'DELETE', { if_updated_at: moved.updated_at });
+  assert.deepEqual(await lookup(owner, issue.id), []);
+});
+
 test('issue drafts sync privately, retain the latest revision, and are consumed with issue creation', { timeout: 25_000 }, async t => {
   const address = await startServer(t);
   const owner = client(address);
@@ -2224,6 +3224,24 @@ test('initiatives group projects, publish health updates, and preserve access an
   assert.deepEqual((await member.request('/api/workspace')).initiativeProjects, []);
   assert.deepEqual(await owner.request(`${path}/projects`, 'PATCH', undo), { updated: true, version: removed.version + 1 });
   await owner.request(`${path}/projects`, 'PATCH', undo, 409);
+  const projectInitiatives = '/api/projects/library/initiatives';
+  const reverse = { id: initiative.id, version: removed.version + 1, linked: false };
+  const addPrivate = { id: secret.id, version: 1, linked: true };
+  await member.request(projectInitiatives, 'PATCH', { changes: [reverse] }, 403);
+  await member.request(projectInitiatives, 'PATCH', { changes: [addPrivate] }, 404);
+  await guest.request(projectInitiatives, 'PATCH', { changes: [reverse] }, 404);
+  await owner.request(projectInitiatives, 'PATCH', { changes: [reverse, { ...addPrivate, version: 0 }] }, 409);
+  const projectLinks = async actor => (await actor.request('/api/workspace')).initiativeProjects
+    .filter(link => link.project_id === 'library').map(link => link.initiative_id);
+  assert.deepEqual(await projectLinks(owner), [initiative.id]);
+  const applied = await owner.request(projectInitiatives, 'PATCH', { changes: [reverse, addPrivate] });
+  assert.deepEqual(applied.changes, [{ ...reverse, version: reverse.version + 1 }, { ...addPrivate, version: 2 }]);
+  assert.deepEqual(await projectLinks(owner), [secret.id]);
+  assert.deepEqual(await projectLinks(member), []);
+  const inverse = applied.changes.map(change => ({ ...change, linked: !change.linked }));
+  const undone = await owner.request(projectInitiatives, 'PATCH', { changes: inverse });
+  await owner.request(projectInitiatives, 'PATCH', { changes: inverse }, 409);
+  assert.deepEqual(await projectLinks(owner), [initiative.id]);
   await owner.request(`${path}/projects`, 'PATCH', { link_ids: ['library'], unlink_ids: ['library'] }, 400);
   await member.request(`${path}/projects`, 'PATCH', { link_ids: [], unlink_ids: ['library'] }, 403);
   await member.request(`/api/initiatives/${secret.id}`, 'PATCH', { name: 'Hidden' }, 404);
@@ -2323,7 +3341,8 @@ test('initiatives group projects, publish health updates, and preserve access an
   await owner.request(`${path}/archive`, 'PATCH', { archived: false, version: recovered.version });
 
   const secretPath = `/api/initiatives/${secret.id}/deleted`;
-  const privateDeleted = await owner.request(secretPath, 'PATCH', { deleted: true, version: 1 });
+  const privateVersion = undone.changes.find(change => change.id === secret.id).version;
+  const privateDeleted = await owner.request(secretPath, 'PATCH', { deleted: true, version: privateVersion });
   await member.request(secretPath, 'PATCH', { deleted: false, version: privateDeleted.version }, 404);
   const db = new DatabaseSync(filename);
   db.prepare('UPDATE initiatives SET deleted_at = ? WHERE id = ?').run(Date.now() - 31 * 86_400_000, secret.id);
@@ -2519,7 +3538,13 @@ test('project dependencies cannot form cycles or disclose restricted projects, a
   const privateLink = '/api/projects/reliability/dependencies/library';
   const events = await member.events(t);
   assert.deepEqual(await owner.request(privateLink, 'PATCH', {}), { updated: true });
-  assert.deepEqual(await owner.request(visibleLink, 'PATCH', {}), { updated: true });
+  const initialProjects = (await owner.request('/api/workspace')).projects;
+  const blockingVersion = initialProjects.find(project => project.id === 'library').version;
+  const blockedVersion = initialProjects.find(project => project.id === id).version;
+  await owner.request(visibleLink, 'PATCH', { blocking_version: blockingVersion }, 400);
+  await owner.request(visibleLink, 'PATCH', { blocking_version: blockingVersion - 1, blocked_version: blockedVersion }, 409);
+  assert.deepEqual((await member.request('/api/workspace')).projectDependencies, []);
+  assert.deepEqual(await owner.request(visibleLink, 'PATCH', { blocking_version: blockingVersion, blocked_version: blockedVersion }), { updated: true });
   assert.deepEqual(await owner.request(visibleLink, 'PATCH', {}), { updated: false });
   await waitFor(() => events.messages.includes('workspace'));
   await owner.request(`/api/projects/${id}/dependencies/reliability`, 'PATCH', {}, 409);
@@ -2527,6 +3552,14 @@ test('project dependencies cannot form cycles or disclose restricted projects, a
   await member.request(privateLink, 'DELETE', {}, 404);
   assert.deepEqual((await member.request('/api/workspace')).projectDependencies, [{ blocking_id: 'library', blocked_id: id }]);
   assert.equal((await owner.request('/api/workspace')).projectDependencies.length, 2);
+  const view = { name: 'Overlapping projects', visibility: 'workspace',
+    config: { scope: 'projects', display: { layout: 'timeline', showDependencies: false }, filters: { dependency: 'conflict' } } };
+  const saved = await owner.request('/api/views', 'POST', view, 201);
+  const readerConfig = (await member.request('/api/workspace')).views.find(view => view.id === saved.id).config;
+  assert.equal(readerConfig.display.showDependencies, false);
+  assert.deepEqual(readerConfig.filters, { dependency: 'conflict' });
+  await owner.request('/api/views', 'POST', { ...view, config: { ...view.config, filters: { dependency: 'unknown' } } }, 400);
+  await owner.request('/api/views', 'POST', { ...view, config: { ...view.config, display: { showDependencies: 'false' } } }, 400);
 
   const schedule = `/api/projects/${id}/schedule`;
   const dates = { previous_start_date: null, previous_target_date: '2040-06-01', start_date: '2040-06-08', target_date: '2040-06-15' };
@@ -2541,9 +3574,103 @@ test('project dependencies cannot form cycles or disclose restricted projects, a
   assert.equal(project.target_date, dates.target_date);
   assert.equal(project.name, 'Launch prep');
 
-  assert.deepEqual(await member.request(visibleLink, 'DELETE', {}), { updated: true });
+  const beforeRemoval = (await member.request('/api/workspace')).projects.find(project => project.id === 'library');
+  await member.request(visibleLink, 'DELETE', { blocking_version: beforeRemoval.version, blocked_version: project.version - 1 }, 409);
+  assert.deepEqual((await member.request('/api/workspace')).projectDependencies, [{ blocking_id: 'library', blocked_id: id }]);
+  assert.deepEqual(await member.request(visibleLink, 'DELETE', { blocking_version: beforeRemoval.version, blocked_version: project.version }), { updated: true });
   assert.deepEqual(await member.request(visibleLink, 'DELETE', {}), { updated: false });
   assert.deepEqual((await member.request('/api/workspace')).projectDependencies, []);
+});
+
+test('schedule previews shift editable branches atomically and undo only unchanged dates', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Schedule studio', password });
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const make = async (name, start, target, team_ids = ['studio']) => (await owner.request('/api/projects', 'POST', {
+    name, team_ids, start_date: start && `2040-06-${start}`, target_date: target && `2040-06-${target}`,
+  }, 201)).id;
+  const root = await make('Source', '01', '05');
+  const left = await make('Left', '05', '07');
+  const right = await make('Right', '07', '11');
+  const sink = await make('Merge', '11', '14');
+  const independent = await make('Independent blocker', '05', '16');
+  const privateProject = await make('Private destination', '05', '07', ['platform']);
+  const unscheduled = await make('Unscheduled', null, null);
+  for (const [from, to] of [[root, left], [root, right], [root, privateProject], [root, unscheduled], [left, sink], [right, sink], [independent, sink]]) {
+    await owner.request(`/api/projects/${from}/dependencies/${to}`, 'PATCH', {});
+  }
+  const path = `/api/projects/${root}/schedule`;
+  const read = async (id, actor = member) => (await actor.request('/api/workspace')).projects.find(project => project.id === id);
+  const fields = { start_date: '2040-06-01', target_date: '2040-06-10', cascade: true, version: (await read(root)).version };
+  const preview = await member.request(`${path}/preview`, 'POST', fields);
+  assert.deepEqual(preview.warnings, [{ id: unscheduled, name: 'Unscheduled', reason: 'unscheduled' }]);
+  assert.deepEqual(Object.fromEntries(preview.changes.map(change => [change.id, Object.values(change.after)])), {
+    [root]: ['2040-06-01', '2040-06-10'], [left]: ['2040-06-10', '2040-06-12'],
+    [right]: ['2040-06-10', '2040-06-14'], [sink]: ['2040-06-16', '2040-06-19'],
+  });
+  assert.equal((await read(root)).target_date, '2040-06-05');
+  await member.request(`${path}/apply`, 'POST', { ...fields, preview: { ...preview, changes: preview.changes.slice(0, -1) } }, 409);
+  await member.request(`/api/projects/${left}/property`, 'PATCH', { property: 'summary', value: 'New context', version: (await read(left)).version });
+  await member.request(`${path}/apply`, 'POST', { ...fields, preview }, 409);
+  const updated = await member.request(`${path}/preview`, 'POST', fields);
+  await member.request(`${path}/apply`, 'POST', { ...fields, preview: updated });
+  assert.equal((await read(sink)).target_date, '2040-06-19');
+  assert.equal((await read(privateProject, owner)).target_date, '2040-06-07');
+  const changes = updated.changes.map(change => ({ id: change.id, version: change.version + 1, ...change.before }));
+  await member.request(`${path}/undo`, 'POST', { changes: changes.map(change => change.id === sink ? { ...change, version: change.version - 1 } : change) }, 409);
+  assert.equal((await read(root)).target_date, '2040-06-10');
+  await member.request(`${path}/undo`, 'POST', { changes });
+  assert.equal((await read(sink)).target_date, '2040-06-14');
+  assert.equal((await read(root)).target_date, '2040-06-05');
+  await member.request(`${path}/undo`, 'POST', { changes }, 409);
+});
+
+test('project document links follow access at both ends without moving or sharing the document', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Document links', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: [] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const memberId = (await member.request('/api/workspace')).viewer;
+  const create = fields => owner.request('/api/documents', 'POST', { title: 'Resource', ...fields }, 201);
+  const parent = await create({ scope_kind: 'workspace' });
+  const child = await create({ parent_id: parent.id });
+  const draft = await create({ scope_kind: 'workspace', draft: true });
+  const native = await create({ scope_kind: 'project', scope_id: 'library' });
+  const link = id => '/api/projects/library/documents/' + id;
+  const root = '/api/documents/' + parent.id;
+  const childPath = '/api/documents/' + child.id;
+  const links = async account => (await account.request('/api/workspace')).projectDocumentLinks;
+  const expected = [{ project_id: 'library', document_id: child.id }];
+  await owner.request(link(draft.id), 'PUT', {}, 404);
+  await owner.request(link(native.id), 'PUT', {}, 400);
+  await member.request(link(child.id), 'PUT', {}, 404);
+  assert.deepEqual(await owner.request(link(child.id), 'PUT', {}), { updated: true });
+  assert.deepEqual(await owner.request(link(child.id), 'PUT', {}), { updated: false });
+  assert.deepEqual(await links(owner), expected);
+  assert.deepEqual(await links(member), []);
+  await member.request(link(child.id), 'DELETE', {}, 404);
+  await member.request(childPath, 'GET', undefined, 404);
+  const grant = await owner.request(root + '/access', 'PATCH', { version: parent.version, person_id: memberId, role: 'viewer' });
+  assert.deepEqual(await links(member), expected);
+  assert.equal((await member.request(childPath)).parent_id, parent.id);
+  const archived = await owner.request(root + '/archive', 'PATCH', { version: grant.version, archived: true });
+  assert.deepEqual(await links(member), []);
+  await owner.request(root + '/archive', 'PATCH', { version: archived.version, archived: false });
+  assert.deepEqual(await links(member), expected);
+  const project = (await owner.request('/api/workspace')).projects.find(item => item.id === 'library');
+  await owner.request('/api/projects/library/archive', 'PATCH', { version: project.version, archived: true });
+  await owner.request(link(child.id), 'DELETE', {}, 404);
+  const readonly = (await owner.request('/api/workspace')).projects.find(item => item.id === 'library');
+  await owner.request('/api/projects/library/archive', 'PATCH', { version: readonly.version, archived: false });
+  assert.deepEqual(await member.request(link(child.id), 'DELETE', {}), { updated: true });
+  assert.deepEqual(await links(owner), []);
+  assert.equal((await member.request(childPath)).root_id, parent.id);
 });
 
 test('documents protect scoped drafts, inherited sharing, attachments and history through moves and recovery', { timeout: 25_000 }, async t => {
@@ -2582,6 +3709,17 @@ test('documents protect scoped drafts, inherited sharing, attachments and histor
   const published = await member.request(path);
   assert.equal(published.can_edit, true);
   assert.deepEqual(await member.request('/api/documents/search?q=unique'), [{ id: draft.id, title: 'Delivery handbook' }]);
+  const search = (term, team, viewer = member) => viewer.request(`/api/documents/search?${new URLSearchParams({ q: term, team })}`);
+  assert.deepEqual(await search('"unique body" handbook -missing', 'studio'), [{ id: draft.id, title: 'Delivery handbook' }]);
+  assert.deepEqual(await search('"unique body" -handbook', 'studio'), []);
+  assert.deepEqual(await search('"unique body"', 'platform'), []);
+  assert.deepEqual(await search('"unique body"', 'studio', guest), []);
+  const syntax = (q, viewer = member) => viewer.request(`/api/documents/search?${new URLSearchParams({ q, syntax: 'workspace' })}`);
+  assert.deepEqual(await syntax('type:document team:"Product Studio" -team:platform "unique body" is:active'), [{ id: draft.id, title: 'Delivery handbook' }]);
+  assert.deepEqual(await syntax('type:document team:platform "unique body"'), []);
+  assert.deepEqual(await syntax('type:issue "unique body"'), []);
+  assert.deepEqual(await syntax('is:archived "unique body"'), []);
+  assert.deepEqual(await syntax('team:studio "unique body"', guest), []);
   assert.equal(await (await member.file(file.url)).text(), 'Internal readiness sheet');
   assert.equal((await member.file(draftFile.url)).status, 404);
   await member.request(path + '/history/1', 'GET', undefined, 404);
@@ -2934,6 +4072,49 @@ test('request forms publish versioned fields, apply Triage defaults, and keep sh
   await setTriage('platform', true);
   await privateAdmin('archive', relinked.version);
   await owner.request('/api/intake/' + privateForm.id, 'GET', undefined, 404);
+});
+
+test('reviewed same-team merges copy current resources and preserve customer receipts', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Merge', password });
+  await owner.request('/api/settings/teams/studio/triage', 'PATCH', { enabled: true, require_priority: false });
+  const admin = '/api/settings/teams/studio/intake-forms';
+  const field = randomUUID();
+  const form = await owner.request(admin, 'POST', { config: { name: 'Feedback', fields: [{ id: field, type: 'text', label: 'Details', required: true }] } }, 201);
+  const published = await owner.request(`${admin}/${form.id}`, 'PATCH', { action: 'publish', version: form.version });
+  const receipt = await owner.request(`/api/intake/${form.id}`, 'POST', { title: 'Merge source', answers: { [field]: 'Needs review' }, request_id: randomUUID(), version: published.version }, 201);
+  const path = `/api/customer-requests/${form.id}/${receipt.receipt}`;
+  const source = (await owner.request(path)).original;
+  const target = await owner.request('/api/issues', 'POST', { title: 'Destination', team_id: 'studio' }, 201);
+  const outside = await owner.request('/api/issues', 'POST', { title: 'Outside', team_id: 'platform' }, 201);
+  const endpoint = `/api/issues/${source.id}/merge`;
+  await owner.request(`${endpoint}/preview`, 'POST', { target_id: target.id }, 409);
+  await owner.request(`/api/issues/${source.id}/triage`, 'PATCH', { action: 'accept' });
+  const file = await owner.upload('Review.txt', 'Private source material');
+  await owner.request(`/api/issues/${source.id}/activity`, 'POST', { body: `[Review](${file.url})` }, 201);
+  await owner.request(`/api/issues/${source.id}/resources`, 'POST', { url: 'https://example.test/shared' }, 201);
+  await owner.request(`/api/issues/${source.id}/resources`, 'POST', { url: 'https://example.test/new' }, 201);
+  await owner.request(`/api/issues/${target.id}/resources`, 'POST', { url: 'https://example.test/shared' }, 201);
+  await owner.request(`${endpoint}/preview`, 'POST', { target_id: outside.id }, 409);
+  const preview = () => owner.request(`${endpoint}/preview`, 'POST', { target_id: target.id });
+  const old = await preview();
+  await owner.request(`/api/issues/${target.id}`, 'PATCH', { priority: 2 });
+  await owner.request(endpoint, 'POST', { target_id: target.id, review: old }, 409);
+  assert.equal((await owner.request(path)).resolution.id, source.id);
+  const review = await preview();
+  assert.deepEqual(review.files.map(item => item.id), [file.id]);
+  assert.deepEqual(review.links.map(item => item.url), ['https://example.test/new']);
+  assert.equal((await owner.request(endpoint, 'POST', { target_id: target.id, review })).id, target.id);
+  const request = await owner.request(path);
+  assert.equal(request.original.id, source.id);
+  assert.equal(request.resolution.id, target.id);
+  const state = await owner.request('/api/workspace');
+  assert.equal(state.issueAttachments.filter(item => item.id === file.id).length, 2);
+  assert.equal(state.issueResources.filter(item => item.issue_id === target.id).length, 2);
+  assert.equal(state.issues.find(item => item.id === source.id).duplicate_of_id, target.id);
+  assert.equal(await (await owner.file(file.url)).text(), 'Private source material');
+  await owner.request(endpoint, 'POST', { target_id: target.id, review }, 409);
 });
 
 test('customer requests preserve separate submissions while following authorized tracking work', { timeout: 25_000 }, async t => {
@@ -3292,4 +4473,1727 @@ test('resolution targets use business hours, follow tracking work and protect it
   const customer = await owner.request('/api/customer-accounts/studio', 'POST', { name: 'Cedar Works' }, 201);
   await owner.request(path, 'PATCH', { version: restored.version, customer_id: customer.id });
   assert.equal((await owner.request(path)).resolution_target.responded_at, linkedAt);
+});
+
+test('Reviews connection requests are private, retry-safe, and managed by the workspace owner', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const other = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Reviews test', password });
+  for (const [account, name, role] of [[member, 'Reviewer', 'member'], [other, 'Teammate', 'member'], [guest, 'Guest', 'guest']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: name.toLowerCase() + '@example.test', role, team_ids: ['studio'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name, password });
+  }
+  const path = '/api/reviews/connection-request';
+  const read = async actor => (await actor.request('/api/workspace')).reviewSetup;
+  assert.equal(await read(guest), null);
+  await guest.request(path, 'POST', {}, 403);
+  await guest.request('/api/reviews/navigation', 'PATCH', { hidden: true }, 403);
+  await owner.request(path, 'POST', {}, 403);
+  await member.request('/api/reviews/navigation', 'PATCH', { hidden: 'yes' }, 400);
+  await member.request('/api/reviews/navigation', 'PATCH', { hidden: true });
+  assert.deepEqual(await read(member), { requested: false, hidden: true });
+  assert.deepEqual(await read(other), { requested: false, hidden: false });
+
+  await member.request(path, 'POST', {});
+  const [request] = (await read(owner)).requests;
+  assert.equal(request.name, 'Reviewer');
+  await member.request(path, 'POST', {});
+  assert.deepEqual((await read(owner)).requests, [request]);
+  assert.deepEqual(await read(member), { requested: true, hidden: true });
+  assert.deepEqual(await read(other), { requested: false, hidden: false });
+  await other.request(path + '/' + request.id, 'DELETE', {}, 403);
+  await member.request(path, 'DELETE', {});
+  assert.deepEqual((await read(owner)).requests, []);
+
+  await member.request(path, 'POST', {});
+  await owner.request(path + '/' + request.id, 'DELETE', {});
+  await owner.request(path + '/' + request.id, 'DELETE', {});
+  assert.deepEqual(await read(member), { requested: false, hidden: true });
+  await member.request('/api/reviews/navigation', 'PATCH', { hidden: false });
+  assert.equal((await read(member)).hidden, false);
+});
+
+test('Insights report recorded status visits, throughput and workload within current team access', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, path => { filename = path; });
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Insights test', password });
+  for (const [account, role] of [[member, 'member'], [guest, 'guest']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: role + '@example.test', role, team_ids: ['studio'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name: '=Reviewer', password });
+  }
+  const { viewer } = await member.request('/api/workspace');
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const create = (team, title, fields = {}) => owner.request('/api/issues', 'POST', { title, team_id: team, ...fields }, 201);
+  const issue = await create('studio', 'Track status across spring forward', { assignee_id: viewer });
+  const hidden = await create('platform', 'Restricted report data');
+  await owner.request('/api/issues/' + issue.id, 'PATCH', { status_id: 'studio-done' });
+  await owner.request('/api/issues/' + issue.id, 'PATCH', { status_id: 'studio-progress' });
+  const db = new DatabaseSync(filename);
+  try {
+    const history = db.prepare('SELECT id, completed FROM issue_status_history WHERE issue_id = ? ORDER BY id').all(issue.id);
+    assert.deepEqual(history.map(row => row.completed), [0, 1, 0]);
+    const moments = ['2025-03-09T04:59:00.000Z', '2025-03-09T07:00:00.000Z', '2025-03-10T04:00:00.000Z'];
+    const writeAt = db.prepare('UPDATE issue_status_history SET occurred_at = ? WHERE id = ?');
+    history.forEach((row, index) => writeAt.run(Date.parse(moments[index]), row.id));
+    const createdAt = db.prepare('UPDATE issues SET created_at = ? WHERE id = ?');
+    createdAt.run(moments[0], issue.id);
+    createdAt.run(moments[1], hidden.id);
+  } finally {
+    db.close();
+  }
+
+  const day = 'start=2025-03-09&end=2025-03-09&timezone=America%2FNew_York';
+  const read = (actor, options, status = 200) => actor.request('/api/insights?' + options, 'GET', undefined, status);
+  const time = await read(member, 'team=studio&metric=status&segment=none&' + day);
+  assert.deepEqual(time.rows.map(({ value, issueCount }) => [value, issueCount]), [[21, 1], [2, 1]]);
+  assert.ok(time.rows.every(row => row.issues[0].id === issue.id));
+  const completed = await read(member, 'metric=completed&' + day);
+  assert.deepEqual(completed.rows.map(row => [row.label, row.value]), [['2025-03-09', 1]]);
+  const created = await read(member, day);
+  assert.equal(created.rows[0].value, 0);
+  assert.equal((await read(owner, day)).rows[0].value, 1);
+  const utc = await read(member, day.replace('America%2FNew_York', 'UTC'));
+  assert.equal(utc.rows[0].value, 1);
+  assert.equal(utc.rows[0].issues[0].id, issue.id);
+
+  const workload = await read(member, 'metric=workload&segment=assignee');
+  assert.ok(workload.rows.some(row => row.label === '=Reviewer' && row.issues.some(item => item.id === issue.id)));
+  assert.ok(workload.rows.every(row => row.issues.every(item => item.id !== hidden.id)));
+  const csv = await member.file('/api/insights/export?metric=workload&segment=assignee');
+  assert.equal(csv.status, 200);
+  assert.match(csv.headers.get('content-type'), /^text\/csv/);
+  assert.ok((await csv.text()).includes("\"'=Reviewer\""));
+  await read(member, 'team=platform', 404);
+  await read(member, 'start=2025-03-10&end=2025-03-09', 400);
+  await read(member, 'start=2025-01-01&end=2026-03-09', 400);
+  await read(guest, '', 403);
+});
+
+test('saved charts use viewer access and dashboard changes require the current version', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Insights dashboards', password });
+  for (const [account, role, team_ids] of [[member, 'member', ['studio']], [guest, 'guest', ['studio']]]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: role + '@example.test', role, team_ids }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name: role, password });
+  }
+  const catalog = '/api/insights/dashboards';
+  const read = (actor, board, code = 200) => actor.request(catalog + '/' + board.id, 'GET', undefined, code);
+  const create = (actor, fields, code = 201) => actor.request(catalog, 'POST', fields, code);
+  const change = (actor, board, fields, code = 200) => actor.request(catalog + '/' + board.id, 'PATCH', { version: board.version, ...fields }, code);
+
+  await create(member, { title: 'Unauthorized workspace dashboard', visibility: 'shared' }, 403);
+  const team = await create(member, { title: 'Studio delivery', team_id: 'studio', visibility: 'shared' });
+  const personal = await create(member, { title: 'Planning workload', visibility: 'private',
+    chart: { title: 'Open work', query: 'metric=workload&segment=team&team=studio', range: 'fixed' } });
+  assert.equal(personal.chart_count, 1);
+  await read(owner, personal, 404);
+  await read(guest, team, 403);
+
+  let board = await create(owner, { title: 'Delivery overview', visibility: 'shared' });
+  const workload = { action: 'add-chart', title: 'Current work', query: 'metric=workload&segment=team', range: 'fixed' };
+  await change(owner, board, { ...workload, query: workload.query + '&team=studio' }, 400);
+  const original = board;
+  board = await change(owner, board, workload);
+  await change(owner, original, workload, 409);
+  await change(member, board, { action: 'rename', title: 'Unauthorized edit' }, 403);
+
+  const rolling = { action: 'add-chart', title: 'Last three days', range: 'rolling',
+    query: 'metric=created&segment=day&timezone=UTC&start=2025-03-07&end=2025-03-09' };
+  board = await change(owner, board, rolling);
+  const initial = await read(member, board);
+  const [first, second] = initial.charts;
+  assert.equal(initial.can_manage, false);
+  assert.equal(second.rangeDays, 3);
+  assert.equal(second.details.end, new Date().toISOString().slice(0, 10));
+  assert.equal(second.groupCount, 3);
+  assert.ok(first.rows.some(row => row.label === 'Platform'));
+  assert.ok(first.rows.every(row => !Object.hasOwn(row, 'issues')));
+
+  board = await change(owner, board, { action: 'move-chart', chart_id: second.id, direction: 'up' });
+  board = await change(owner, board, { ...rolling, action: 'edit-chart', chart_id: second.id, title: 'March dates', range: 'fixed' });
+  const edited = (await read(owner, board)).charts;
+  assert.deepEqual(edited.map(chart => chart.title), ['March dates', 'Current work']);
+  assert.equal(edited[0].details.end, '2025-03-09');
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.ok((await read(member, board)).charts[1].rows.every(row => row.label !== 'Platform'));
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  await read(member, team, 404);
+  assert.deepEqual((await read(member, personal)).charts.map(({ unavailable }) => unavailable), [true]);
+  assert.ok((await member.request('/api/workspace')).insightDashboards.every(item => item.id !== team.id));
+
+  board = await change(owner, board, { action: 'remove-chart', chart_id: first.id });
+  assert.equal((await read(owner, board)).chart_count, 1);
+  await owner.request(catalog + '/' + board.id, 'DELETE', { version: original.version }, 409);
+  await owner.request(catalog + '/' + board.id, 'DELETE', { version: board.version });
+  await read(member, board, 404);
+});
+
+test('cycle capacity freezes progress and forecasts comparable team and assignee workload', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, path => { filename = path; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Cycle capacity test', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Reviewer', password });
+  const { viewer } = await member.request('/api/workspace');
+  const day = offset => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+  const createCycle = (name, first, last) => owner.request('/api/cycles', 'POST', {
+    name, team_id: 'studio', start_date: day(first), end_date: day(last),
+  }, 201);
+  const cycle = await createCycle('Recorded iteration', -100, -98);
+  const followUp = await createCycle('Iteration receiving carryover', -97, -95);
+  const candidate = await createCycle('Similar upcoming iteration', 100, 102);
+  const different = await createCycle('Longer upcoming iteration', 110, 114);
+  const unrecorded = await createCycle('Legacy cycle without history', -130, -128);
+  const estimates = '/api/settings/teams/studio/estimates';
+  const settings = { enabled: true, scale: 'fibonacci', extended: false, allow_zero: true, include_unestimated: true };
+  await owner.request(estimates, 'PATCH', settings);
+
+  const db = new DatabaseSync(filename);
+  db.prepare('UPDATE cycle_reporting SET tracking_from = ?').run(day(-100));
+  db.prepare('INSERT INTO cycle_rollover_settings(team_id, enabled_from) VALUES (?, ?)').run('studio', day(-100));
+  db.close();
+  function capture(offset, withRollover = false) {
+    const task = withRollover
+      ? "import { snapshotCycles } from './cycle-reports.mjs'; import { rollOverCycles } from './planning.mjs'; const day = process.argv[1]; console.log(JSON.stringify([...snapshotCycles(day, 'closing'), ...rollOverCycles(day), ...snapshotCycles(day, 'active')]));"
+      : "import { snapshotCycles } from './cycle-reports.mjs'; console.log(JSON.stringify(snapshotCycles(process.argv[1])));";
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+      task, day(offset)], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, RELAY_DB: filename }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const makeIssue = (title, cycleId, fields = {}) => owner.request('/api/issues', 'POST',
+    { title, team_id: 'studio', cycle_id: cycleId, ...fields }, 201);
+  const delivered = await makeIssue('Delivered', cycle.id, { assignee_id: viewer, status_id: 'studio-progress', estimate: 3 });
+  assert.equal(capture(-100).includes('studio'), true);
+  assert.deepEqual(capture(-100), []);
+  await owner.request('/api/issues/' + delivered.id, 'PATCH', { status_id: 'studio-done' });
+  const late = await makeIssue('Late work', cycle.id, { status_id: 'studio-progress' });
+  assert.equal(capture(-98).includes('studio'), true);
+  assert.equal(capture(-97, true).includes('studio'), true);
+  assert.deepEqual(capture(-97, true), []);
+  assert.equal((await owner.request('/api/workspace')).issues.find(issue => issue.id === late.id).cycle_id, followUp.id);
+  await owner.request('/api/issues/' + delivered.id, 'PATCH', { cycle_id: null });
+  const withoutAssignments = await member.request('/api/insights/capacity?cycle=' + candidate.id + '&unit=points');
+  assert.ok(withoutAssignments.people.some(row => row.id === viewer && row.planned === 0 && row.forecast === 3));
+  await makeIssue('Planned assignment', candidate.id, { assignee_id: viewer, estimate: 5 });
+
+  const read = (actor, id, unit = 'issues', code = 200) => actor.request('/api/insights/capacity?cycle=' + id + '&unit=' + unit, 'GET', undefined, code);
+  const history = await read(member, cycle.id, 'points');
+  assert.deepEqual(history.totals, { planned: 4, completed: 3, open: 1 });
+  assert.deepEqual(history.carryover, { into: followUp.id, issues: 1, points: 1 });
+  const followUpReport = await read(member, followUp.id, 'points');
+  assert.equal(followUpReport.trend[0].planned, 1);
+  assert.deepEqual(history.trend.map(({ planned, completed, closed }) => [planned, completed, closed]), [[3, 0, false], [4, 3, false], [4, 3, true]]);
+  await owner.request('/api/cycles/' + cycle.id, 'PATCH', { name: 'Recorded iteration', team_id: 'studio', start_date: day(-101), end_date: day(-98) }, 409);
+  const planned = await read(member, candidate.id, 'points');
+  assert.equal(planned.forecast, 3);
+  assert.equal(planned.people.find(row => row.id === viewer).forecast, 3);
+  assert.deepEqual(planned.totals, { planned: 5, completed: 0, open: 5 });
+  assert.deepEqual(planned.sample.map(row => row.id), [cycle.id]);
+  assert.equal((await read(member, unrecorded.id)).totals, null);
+  assert.equal((await read(member, different.id, 'points')).forecast, null);
+  await owner.request(estimates, 'PATCH', { ...settings, scale: 'sequential' });
+  assert.equal((await read(member, candidate.id, 'points')).forecast, null);
+  assert.equal((await read(member, candidate.id)).forecast, 1);
+
+  const csv = await member.file('/api/insights/capacity/export?cycle=' + candidate.id);
+  assert.equal(csv.status, 200);
+  assert.match(await csv.text(), /"Assignee","Reviewer"/);
+  await read(member, candidate.id, 'hours', 400);
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  await read(member, candidate.id, 'points', 404);
+  assert.ok((await member.request('/api/workspace')).cycleForecastHistory.every(row => row.team_id !== 'studio'));
+});
+
+test('cycle time zones govern independent rollover and reporting boundaries across daylight saving time', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, path => { filename = path; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Cycle zones', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const settings = team => '/api/settings/teams/' + team + '/rollover';
+  const setZone = (actor, team, timezone, code = 200) => actor.request(settings(team), 'PATCH', { enabled: false, timezone }, code);
+  assert.ok((await owner.request('/api/workspace')).teams.every(team => team.cycle_timezone === 'UTC'));
+  await setZone(member, 'studio', 'Asia/Tokyo', 403);
+  await setZone(owner, 'studio', 'Invalid/Timezone', 400);
+  await setZone(owner, 'studio', 'America/New_York');
+  await setZone(owner, 'platform', 'America/Los_Angeles');
+  const [start, end, nextStart, nextEnd] = ['2025-03-08', '2025-03-09', '2025-03-10', '2025-03-11'];
+  const cycles = [];
+  for (const team of ['studio', 'platform']) {
+    const create = (name, start_date, end_date) => owner.request('/api/cycles', 'POST', { team_id: team, name, start_date, end_date }, 201);
+    const first = await create('March cycle', start, end);
+    const next = await create('April planning cycle', nextStart, nextEnd);
+    const issue = await owner.request('/api/issues', 'POST', { cycle_id: first.id, title: 'Work crossing local midnight',
+      team_id: team, status_id: team + '-progress' }, 201);
+    cycles.push({ team, first, next, issue });
+  }
+  const db = new DatabaseSync(filename);
+  db.prepare('UPDATE cycle_reporting SET tracking_from = ?').run(start);
+  for (const { team } of cycles) db.prepare('INSERT INTO cycle_rollover_settings(team_id, enabled_from) VALUES (?, ?)').run(team, start);
+  db.prepare("UPDATE issues SET updated_at = '2025-03-01T00:00:00Z' WHERE id = ?").run(cycles[0].issue.id);
+  db.close();
+  const runAt = (instant, source) => {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, instant], {
+      cwd: new URL('..', import.meta.url), env: { ...process.env, RELAY_DB: filename }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const maintenance = "import { snapshotCycles } from './cycle-reports.mjs'; import { rollOverCycles } from './planning.mjs'; const time=Date.parse(process.argv[1]); const closed=snapshotCycles(time,'closing'); const moved=rollOverCycles(time); snapshotCycles(time,'active'); console.log(JSON.stringify({closed,moved}));";
+  const issueRule = "import { previewIssueRules } from './issue-rules.mjs'; const actor={id:'mira',role:'owner'}; const result=previewIssueRules(actor,'studio',{close_days:3,close_status_id:'studio-canceled'},Date.parse(process.argv[1])); console.log(JSON.stringify(result.close.count));";
+  assert.equal(runAt(nextStart + 'T03:59:59Z', issueRule), 0);
+  assert.equal(runAt(nextStart + 'T04:00:00Z', issueRule), 1);
+  assert.deepEqual(runAt(nextStart + 'T03:59:59Z', maintenance), { closed: [], moved: [] });
+  assert.deepEqual(runAt(nextStart + 'T04:00:00Z', maintenance), { closed: ['studio'], moved: ['studio'] });
+  let state = await owner.request('/api/workspace');
+  assert.equal(state.issues.find(issue => issue.id === cycles[0].issue.id).cycle_id, cycles[0].next.id);
+  assert.equal(state.issues.find(issue => issue.id === cycles[1].issue.id).cycle_id, cycles[1].first.id);
+  assert.deepEqual(runAt(nextStart + 'T07:00:00Z', maintenance), { closed: ['platform'], moved: ['platform'] });
+  assert.deepEqual(runAt(nextStart + 'T07:00:00Z', maintenance), { closed: [], moved: [] });
+
+  const historical = await owner.request('/api/insights/capacity?cycle=' + cycles[0].first.id);
+  assert.equal(historical.cycle.timezone, 'America/New_York');
+  assert.deepEqual(historical.trend.map(point => [point.day, point.timezone, point.closed]),
+    [[end, 'America/New_York', false], [nextStart, 'America/New_York', true]]);
+  await setZone(owner, 'studio', 'Asia/Tokyo');
+  state = await owner.request('/api/workspace');
+  assert.equal(state.teams.find(team => team.id === 'studio').cycle_timezone, 'Asia/Tokyo');
+  assert.equal((await owner.request('/api/insights/capacity?cycle=' + cycles[0].first.id)).cycle.timezone, 'America/New_York');
+  const data = (await owner.request('/api/settings')).teams;
+  assert.equal(data.find(team => team.id === 'platform').cycle_timezone, 'America/Los_Angeles');
+});
+
+test('cycle preview and safe removal are independent of automatic generation and rollover', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Cycle scheduling', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token, name: 'Guest', password });
+  const path = '/api/settings/teams/studio/rollover';
+  const settings = { enabled: true, schedule: { duration_weeks: 1, cooldown_weeks: 0, upcoming_count: 3, start_weekday: 4 } };
+  const cycles = async () => (await owner.request('/api/workspace')).cycles.filter(cycle => cycle.team_id === 'studio');
+  const existing = await cycles();
+  await guest.request(path + '/preview', 'POST', settings, 403);
+  const preview = await owner.request(path + '/preview', 'POST', settings);
+  assert.ok(preview.dates.length);
+  assert.ok(preview.dates.every(cycle => new Date(cycle.start_date).getUTCDay() === 4));
+  assert.deepEqual(await cycles(), existing);
+  await owner.request(path, 'PATCH', { ...settings, schedule: { ...settings.schedule, start_weekday: 0 } }, 400);
+  await owner.request(path, 'PATCH', settings);
+  const generated = (await cycles()).filter(cycle => !existing.some(item => item.id === cycle.id));
+  assert.deepEqual(generated.map(cycle => cycle.start_date).sort(), preview.dates.map(row => row.start_date));
+  const upcoming = generated[0];
+  const removal = '/api/cycles/' + upcoming.id + '/removal';
+  const decision = await owner.request(removal);
+  assert.equal(decision.willGenerate, true);
+  await guest.request(removal, 'GET', undefined, 403);
+  await owner.request(removal, 'DELETE', { version: decision.version + 1 }, 409);
+
+  const issue = await owner.request('/api/issues', 'POST', { title: 'Plan upcoming work', team_id: 'studio', cycle_id: upcoming.id }, 201);
+  await owner.request(removal, 'DELETE', { version: decision.version }, 409);
+  assert.equal((await owner.request(removal)).issues, 1);
+  await owner.request('/api/issues/' + issue.id, 'PATCH', { cycle_id: null });
+  await owner.request(path, 'PATCH', { enabled: true, schedule: { ...settings.schedule, paused: true } });
+  const studio = (await owner.request('/api/settings')).teams.find(team => team.id === 'studio');
+  assert.equal(studio.schedule_paused, 1);
+  assert.equal(studio.rollover_enabled, 1);
+  assert.equal(studio.start_weekday, 4);
+  assert.equal((await owner.request(removal)).willGenerate, false);
+  await owner.request(removal, 'DELETE', { version: decision.version });
+  await owner.request(removal, 'GET', undefined, 404);
+  const remaining = await cycles();
+  assert.equal(remaining.length, existing.length + generated.length - 1);
+  await owner.request(path, 'PATCH', { enabled: true, schedule: null });
+  assert.deepEqual(await cycles(), remaining);
+  assert.equal((await owner.request('/api/settings')).teams.find(team => team.id === 'studio').duration_weeks, null);
+});
+
+test('bulk issue properties validate destinations, versions, and label changes atomically', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Bulk issue properties', password });
+  const makeProject = (name, teams) => owner.request('/api/projects', 'POST', { name, team_ids: teams }, 201);
+  const shared = await makeProject('Shared plan', ['studio', 'platform']);
+  const studio = await makeProject('Studio plan', ['studio']);
+  const milestone = await owner.request(`/api/projects/${shared.id}/milestones`, 'POST', { name: 'Launch' }, 201);
+  const makeLabel = (name, team_id) => owner.request('/api/settings/labels', 'POST', { name, team_id }, 201);
+  const sharedLabel = await makeLabel('Review', null);
+  const localLabel = await makeLabel('Studio follow-up', 'studio');
+  const makeIssue = (title, team_id, label_ids) => owner.request('/api/issues', 'POST', { title, team_id, label_ids }, 201);
+  const first = await makeIssue('First change', 'studio', [localLabel.id]);
+  const second = await makeIssue('Second change', 'platform', []);
+  const ids = [first.id, second.id];
+  const read = () => owner.request('/api/workspace');
+  const versions = state => Object.fromEntries(state.issues.filter(issue => ids.includes(issue.id)).map(issue => [issue.id, issue.updated_at]));
+  const bulk = (value, expectedVersions, status = 200) => owner.request('/api/issues/bulk', 'PATCH', {
+    ids, property: 'properties', value, versions: expectedVersions,
+  }, status);
+  const before = await read();
+  const date = '2099-01-31';
+  const changes = { project_id: shared.id, milestone_id: milestone.id, due_date: date, add_labels: [sharedLabel.id], remove_labels: [localLabel.id] };
+  await bulk({ ...changes, project_id: studio.id }, versions(before), 400);
+  await bulk({ ...changes, add_labels: [localLabel.id], remove_labels: [] }, versions(before), 400);
+  await bulk({ ...changes, estimate: 99 }, versions(before), 400);
+  assert.deepEqual(versions(await read()), versions(before));
+  await owner.request(`/api/issues/${second.id}`, 'PATCH', { priority: 3 });
+  await bulk(changes, versions(before), 409);
+  const review = await read();
+  assert.equal(versions(review)[first.id], first.updated_at);
+  assert.deepEqual(await bulk(changes, versions(review)), { count: 2 });
+  const applied = await read();
+  for (const issue of applied.issues.filter(issue => ids.includes(issue.id))) {
+    assert.equal(issue.project_id, shared.id);
+    assert.equal(issue.milestone_id, milestone.id);
+    assert.equal(issue.due_date, date);
+    assert.deepEqual(applied.issueLabels.filter(label => label.issue_id === issue.id).map(label => label.label_id), [sharedLabel.id]);
+  }
+  assert.deepEqual(await bulk(changes, versions(applied)), { count: 0 });
+  assert.deepEqual(await bulk({ project_id: null, due_date: null, remove_labels: [sharedLabel.id] }, versions(applied)), { count: 2 });
+  const cleared = await read();
+  assert.ok(cleared.issues.filter(issue => ids.includes(issue.id)).every(issue => !issue.project_id && !issue.milestone_id && !issue.due_date));
+  assert.ok(!cleared.issueLabels.some(label => ids.includes(label.issue_id)));
+});
+
+test('bulk cycle assignment is atomic and honors issue versions and cycle workflow', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, path => { filename = path; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Cycle assignment', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const createCycle = (name, first, last) => owner.request('/api/cycles', 'POST', {
+    name, team_id: 'studio', start_date: first, end_date: last,
+  }, 201);
+  const from = await createCycle('Past window', '2025-04-01', '2025-04-06');
+  const into = await createCycle('Next iteration', '2090-04-07', '2090-04-13');
+  const archived = await createCycle('Archived window', '2025-03-01', '2025-03-06');
+  await owner.request('/api/cycles/' + archived.id + '/archive', 'PATCH', { archived: true, version: 1 });
+  const create = (actor, title, info = {}) => actor.request('/api/issues', 'POST', { title, team_id: 'studio', ...info }, 201);
+  let first = await create(member, 'Move this issue', { cycle_id: from.id, status_id: 'studio-progress' });
+  let second = await create(member, 'Schedule this work', { status_id: 'studio-todo' });
+  const other = await create(owner, 'Another team', { team_id: 'platform' });
+  const request = (actor, items, value, status = 200) => actor.request('/api/issues/bulk', 'PATCH', {
+    ids: items.map(issue => issue.id), property: 'cycle_id', value,
+    versions: Object.fromEntries(items.map(issue => [issue.id, issue.updated_at])),
+  }, status);
+  const read = async (id) => (await owner.request('/api/workspace')).issues.find(issue => issue.id === id);
+  const original = { ...first };
+  first = await member.request('/api/issues/' + first.id, 'PATCH', { title: 'Edited while selected' });
+  await request(member, [second, original], into.id, 409);
+  assert.equal((await read(second.id)).cycle_id, null);
+  await request(owner, [second, other], into.id, 400);
+  assert.equal((await read(second.id)).cycle_id, null);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await request(member, [second, other], into.id, 404);
+  assert.equal((await read(second.id)).cycle_id, null);
+  await request(member, [first], archived.id, 400);
+
+  assert.deepEqual(await request(member, [first, second], into.id), { count: 2 });
+  assert.deepEqual(await request(member, [first, second], into.id), { count: 0 });
+  first = await read(first.id);
+  second = await read(second.id);
+  assert.equal(first.cycle_id, into.id);
+  assert.equal(second.cycle_id, into.id);
+  assert.deepEqual(await request(member, [first], null), { count: 1 });
+  assert.equal((await read(first.id)).cycle_id, null);
+
+  const db = new DatabaseSync(filename);
+  db.prepare('INSERT INTO cycle_rollovers(cycle_id, next_cycle_id, total, completed, carried, recorded_at) VALUES (?, ?, 1, 0, 1, ?)').run(from.id, into.id, new Date().toISOString());
+  db.close();
+  await request(member, [second], from.id, 400);
+  assert.equal((await read(second.id)).cycle_id, into.id);
+  const closed = await create(member, 'Work already completed', { status_id: 'studio-done' });
+  assert.deepEqual(await request(member, [closed], from.id), { count: 1 });
+  assert.equal((await read(closed.id)).cycle_id, from.id);
+});
+
+test('Insights groups by project, cycle, status and labels without leaking hidden names or inflating dashboard totals', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Insights breakdowns', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const { id: cycle } = await owner.request('/api/cycles', 'POST', { name: 'Release window', team_id: 'studio', start_date: '2090-04-07', end_date: '2090-04-13' }, 201);
+  const issue = await owner.request('/api/issues', 'POST', { title: 'Work with two labels', team_id: 'studio',
+    label_ids: ['bug', 'design'], cycle_id: cycle, status_id: 'studio-progress', project_id: 'library' }, 201);
+  const view = (segment, actor = member) => actor.request('/api/insights?metric=workload&team=studio&segment=' + segment);
+  for (const [segment, name] of [['project', 'Component library'], ['cycle', 'Release window'], ['status', 'In progress']]) {
+    const report = await view(segment);
+    assert.ok(report.rows.some(row => row.label === name && row.issues.some(item => item.id === issue.id)));
+  }
+  const labels = await view('label');
+  assert.equal(labels.total, (await view('none')).total);
+  assert.ok(labels.rows.reduce((sum, row) => sum + row.value, 0) > labels.total);
+  assert.deepEqual(labels.rows.filter(row => row.issues.some(item => item.id === issue.id)).map(row => row.label).sort(), ['Bug', 'Design']);
+  const paths = '/api/insights/dashboards';
+  const board = await owner.request(paths, 'POST', { title: 'Studio work', team_id: 'studio', visibility: 'shared',
+    chart: { title: 'By label', query: 'metric=workload&team=studio&segment=label', range: 'fixed' } }, 201);
+  assert.equal((await member.request(paths + '/' + board.id)).charts[0].total, labels.total);
+
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const workspaceProjectReport = await member.request('/api/insights?metric=workload&segment=project');
+  assert.ok(workspaceProjectReport.rows.every(row => row.label !== 'Platform reliability'));
+  const library = (await owner.request('/api/workspace')).projects.find(project => project.id === 'library');
+  await owner.request('/api/projects/library/deleted', 'PATCH', { deleted: true, version: library.version });
+  const privateProjection = await view('project');
+  assert.ok(privateProjection.rows.some(row => row.label === 'No visible project' && row.issues.some(item => item.id === issue.id)));
+  assert.ok(privateProjection.rows.every(row => row.label !== 'Platform reliability'));
+  assert.ok(privateProjection.rows.every(row => row.label !== 'Component library'));
+  const csv = await member.file('/api/insights/export?metric=workload&team=studio&segment=label');
+  assert.match(await csv.text(), /"Breakdown","Report total"/);
+});
+
+test('cycle availability reports working hours with permission, private dates, and stale-write guards', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const other = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Availability', password });
+  for (const [account, name] of [[member, 'Planner'], [other, 'Teammate']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: name.toLowerCase() + '@example.test', role: 'member', team_ids: ['studio'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name, password });
+  }
+  const { viewer } = await member.request('/api/workspace');
+  const { id } = await owner.request('/api/cycles', 'POST', {
+    name: 'Capacity planning', team_id: 'studio', start_date: '2090-04-03', end_date: '2090-04-16',
+  }, 201);
+  const read = async actor => (await actor.request('/api/insights/capacity?cycle=' + id)).availability;
+  const path = '/api/cycles/' + id + '/availability/' + viewer;
+  const entry = { version: 0, workingDays: [1, 2, 3, 4, 5], dailyMinutes: 450, daysOff: ['2090-04-03', '2090-04-10'] };
+  assert.equal((await read(member)).configured, 0);
+  await other.request(path, 'PATCH', entry, 403);
+  await member.request(path, 'PATCH', { ...entry, daysOff: ['2090-04-17'] }, 400);
+  assert.deepEqual(await member.request(path, 'PATCH', entry), { version: 1 });
+  await member.request(path, 'PATCH', entry, 409);
+  const { people, configured, availableMinutes } = await read(member);
+  const count = entry.daysOff.filter(day => entry.workingDays.includes(new Date(day).getUTCDay() || 7)).length;
+  assert.equal(configured, 1);
+  assert.equal(availableMinutes, (10 - count) * 450);
+  assert.deepEqual(people.find(person => person.id === viewer).daysOff, entry.daysOff);
+  const publicEntry = (await read(other)).people.find(person => person.id === viewer);
+  assert.equal(publicEntry.canEdit, false);
+  assert.equal(Object.hasOwn(publicEntry, 'daysOff'), false);
+  assert.equal(publicEntry.availableMinutes, availableMinutes);
+  await owner.request(path, 'PATCH', { version: 1, workingDays: [], dailyMinutes: 0, daysOff: [] });
+  assert.equal((await read(member)).configured, 1);
+  assert.equal((await read(member)).availableMinutes, 0);
+  const csv = await other.file('/api/insights/capacity/export?cycle=' + id);
+  assert.match(await csv.text(), /"Availability","Planner"/);
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  await member.request(path, 'PATCH', { ...entry, version: 2 }, 404);
+  await member.request('/api/insights/capacity?cycle=' + id, 'GET', undefined, 404);
+});
+
+test('workspace identity changes preserve the workspace ID and enforce owner access and versioned writes', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Initial Space', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const path = '/api/settings/identity';
+  const current = (await owner.request('/api/workspace')).workspace;
+  assert.deepEqual(current, { id: 1, name: 'Initial Space', badge: null, identity_version: 0 });
+  await member.request(path, 'PATCH', { name: 'Invalid rename', version: 0 }, 403);
+  await owner.request(path, 'PATCH', { name: '  ', version: 0 }, 400);
+  await owner.request(path, 'PATCH', { name: 'Changed', version: 0, badge: '<!>' }, 400);
+  const result = await owner.request(path, 'PATCH', { name: '  Delivery & Planning  ', version: 0, badge: 'ｄ２' });
+  assert.deepEqual(result, { id: current.id, name: 'Delivery & Planning', badge: 'D2', identity_version: 1 });
+  assert.deepEqual((await member.request('/api/workspace')).workspace, result);
+  await owner.request(path, 'PATCH', { name: 'Stale name', version: 0 }, 409);
+  assert.deepEqual(await owner.request(path, 'PATCH', { name: result.name, version: 1, badge: 'D2' }), result);
+  const reset = await owner.request(path, 'PATCH', { name: result.name, version: 1, badge: '' });
+  assert.equal(reset.identity_version, 2);
+  assert.equal(reset.badge, null);
+});
+
+test('workspace role changes review access and assignments and apply to existing sessions', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Role testing', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const original = await member.request('/api/workspace');
+  const id = original.viewer;
+  const path = '/api/settings/members/' + id + '/role';
+  const preview = role => owner.request(path + '/preview', 'POST', role);
+  const assign = (team_id, title) => owner.request('/api/issues', 'POST', { team_id, title, assignee_id: id }, 201);
+  const studio = await assign('studio', 'Keep explicit team access');
+  const platform = await assign('platform', 'Clear assignment after access changes');
+  const request = { role: 'guest', version: 0 };
+  await member.request(path + '/preview', 'POST', request, 403);
+  await owner.request('/api/settings/members/mira/role/preview', 'POST', request, 409);
+  await owner.request(path + '/preview', 'POST', { ...request, role: 'owner' }, 400);
+  const reviewed = await preview(request);
+  assert.deepEqual(reviewed, { lost: [{ id: 'platform', name: 'Platform' }], gained: [], issues: 1 });
+  const fresh = await assign('platform', 'New assignment after review');
+  await owner.request(path, 'PATCH', { ...request, reviewed }, 409);
+  assert.equal((await member.request('/api/workspace')).role, 'member');
+
+  const nextReview = await preview(request);
+  assert.deepEqual(await owner.request(path, 'PATCH', { ...request, reviewed: nextReview }), { role: 'guest', role_version: 1 });
+  const limited = await member.request('/api/workspace');
+  assert.equal(limited.role, 'guest');
+  assert.deepEqual(limited.teams.map(team => team.id), ['studio']);
+  assert.equal(limited.issues.find(issue => issue.id === studio.id).assignee_id, id);
+  assert.ok(limited.issues.every(issue => ![platform.id, fresh.id].includes(issue.id)));
+  const full = await owner.request('/api/workspace');
+  assert.ok([platform.id, fresh.id].every(issueId => full.issues.find(issue => issue.id === issueId).assignee_id === null));
+  assert.equal(full.activity.filter(item => item.body.includes('after a workspace role change')).length, 2);
+  await owner.request(path, 'PATCH', { ...request, reviewed: nextReview }, 409);
+
+  const promote = { role: 'member', version: 1 };
+  const regained = await preview(promote);
+  assert.deepEqual(regained.gained, [{ id: 'platform', name: 'Platform' }]);
+  await owner.request(path, 'PATCH', { ...promote, reviewed: regained });
+  const restored = await member.request('/api/workspace');
+  assert.equal(restored.role, 'member');
+  assert.ok(restored.issues.some(issue => issue.id === platform.id && issue.assignee_id === null));
+});
+
+test('member deactivation revokes sessions and sign-in while retaining history and explicit team access for reactivation', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Account access', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const { viewer } = await member.request('/api/workspace');
+  const signIn = (code = 200) => member.request('/api/sign-in', 'POST', { email: 'member@example.test', password }, code);
+  const path = '/api/settings/members/' + viewer + '/access';
+  const input = { version: 0, deactivated: true };
+  const issue = await member.request('/api/issues', 'POST', { title: 'Historical work', team_id: 'studio', assignee_id: viewer }, 201);
+  await member.request('/api/issues/' + issue.id + '/activity', 'POST', { body: 'Historical comment by the member' }, 201);
+  const archived = await owner.request('/api/issues', 'POST', { title: 'Archived work', team_id: 'studio', assignee_id: viewer }, 201);
+  await owner.request('/api/issues/' + archived.id + '/archive', 'PATCH', { archived: true });
+  await member.request(path + '/preview', 'POST', input, 403);
+  await owner.request('/api/settings/members/mira/access/preview', 'POST', input, 409);
+  const reviewed = await owner.request(path + '/preview', 'POST', input);
+  assert.equal(reviewed.issues, 1);
+  await owner.request(path, 'PATCH', { ...input, reviewed: { issues: 0 } }, 409);
+  const result = await owner.request(path, 'PATCH', { ...input, reviewed });
+  assert.ok(result.deactivated_at);
+  assert.equal(result.role_version, 1);
+  await member.request('/api/workspace', 'GET', undefined, 401);
+  await signIn(401);
+  const data = await owner.request('/api/workspace');
+  assert.equal(data.issues.find(item => item.id === issue.id).assignee_id, null);
+  assert.ok(data.activity.some(item => item.actor_id === viewer && item.body === 'Historical comment by the member'));
+  assert.ok(!data.assignable.studio.includes(viewer));
+  assert.ok(!data.mentionable.studio.includes(viewer));
+  const restoredIssue = await owner.request('/api/issues/' + archived.id + '/archive', 'PATCH', { archived: false });
+  assert.equal(restoredIssue.assignee_id, null);
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+
+  const restored = { version: 1, deactivated: false };
+  await owner.request(path, 'PATCH', { ...restored, reviewed: await owner.request(path + '/preview', 'POST', restored) });
+  await member.request('/api/workspace', 'GET', undefined, 401);
+  await signIn();
+  const state = await member.request('/api/workspace');
+  assert.ok(state.teams.some(team => team.id === 'studio' && team.is_team_member));
+  assert.equal(state.issues.find(item => item.id === issue.id).assignee_id, null);
+});
+
+test('workspace audit records committed changes and paginates owner-only results', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Auditor', workspace: 'Initial identity', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Review target', password });
+  const { viewer } = await member.request('/api/workspace');
+  const audit = '/api/settings/audit';
+  const memberPath = '/api/settings/members/' + viewer;
+  const change = async (name, input) => {
+    const path = memberPath + '/' + name;
+    const reviewed = await owner.request(path + '/preview', 'POST', input);
+    return owner.request(path, 'PATCH', { ...input, reviewed });
+  };
+  await member.request(audit, 'GET', undefined, 403);
+  const initialEvents = (await owner.request(audit)).events;
+  assert.deepEqual(initialEvents.map(event => event.action), ['invitation_accepted', 'invitation_created']);
+  await owner.request('/api/settings/identity', 'PATCH', { name: 'Initial identity', version: 0 });
+  await owner.request('/api/settings/identity', 'PATCH', { name: 'Failed write', version: -1 }, 409);
+  assert.deepEqual((await owner.request(audit)).events, initialEvents);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await change('role', { role: 'guest', version: 0 });
+  await change('access', { deactivated: true, version: 1 });
+  await change('access', { deactivated: false, version: 2 });
+  const filtered = (await owner.request(audit + '?q=Review%20target')).events;
+  assert.deepEqual(filtered.map(event => event.action), ['member_reactivated', 'member_deactivated', 'member_role', 'invitation_accepted']);
+  assert.ok(filtered.slice(0, 3).every(event => event.actor_name === 'Auditor' && event.occurred_at));
+  assert.equal((await owner.request(audit + '?action=team_access')).events.length, 1);
+  for (let version = 0; version < 25; version++) {
+    await owner.request('/api/settings/identity', 'PATCH', { name: 'Identity ' + version, version });
+  }
+  const first = await owner.request(audit);
+  assert.equal(first.events.length, 25);
+  assert.equal(first.events[0].target_name, 'Identity 24');
+  const second = await owner.request(audit + '?before=' + first.next);
+  assert.deepEqual(second.events.map(event => event.action), ['member_reactivated', 'member_deactivated', 'member_role', 'team_access',
+    'invitation_accepted', 'invitation_created']);
+  assert.equal(second.next, null);
+  await owner.request(audit + '?before=-1', 'GET', undefined, 400);
+  await owner.request(audit + '?action=unknown', 'GET', undefined, 400);
+});
+
+test('audit records invitation state changes and team hierarchy moves without exposing invitation tokens', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Audited invites', password });
+  const invitePath = '/api/settings/invitations';
+  const invite = (email, teams = ['studio']) => owner.request(invitePath, 'POST', { email, role: 'guest', team_ids: teams }, 201);
+  const first = await invite('guest@example.test');
+  const replacement = await invite('guest@example.test', ['platform']);
+  await guest.request('/api/invitations/accept', 'POST', { token: first.token, name: 'Guest', password }, 404);
+  await guest.request('/api/invitations/accept', 'POST', { token: replacement.token, name: 'Guest', password });
+  await guest.request('/api/invitations/accept', 'POST', { token: replacement.token, name: 'Guest', password }, 404);
+  const withdrawn = await invite('withdrawn@example.test');
+  await owner.request(invitePath + '/' + withdrawn.id, 'DELETE', {});
+  await owner.request(invitePath + '/' + withdrawn.id, 'DELETE', {}, 404);
+  const hierarchy = '/api/settings/teams/studio/hierarchy';
+  await owner.request(hierarchy, 'PATCH', { parent_id: 'platform', if_parent_id: null });
+  await owner.request(hierarchy, 'PATCH', { parent_id: 'platform', if_parent_id: 'platform' });
+  await owner.request(hierarchy, 'PATCH', { parent_id: null, if_parent_id: null }, 409);
+  await owner.request(hierarchy, 'PATCH', { parent_id: null, if_parent_id: 'platform' });
+
+  const { events } = await owner.request('/api/settings/audit');
+  assert.deepEqual(events.map(event => event.action), ['team_hierarchy', 'team_hierarchy', 'invitation_revoked', 'invitation_created',
+    'invitation_accepted', 'invitation_replaced', 'invitation_created']);
+  assert.match(events[0].detail, /from “Platform” to “No parent”/);
+  assert.equal(events[4].actor_name, 'Guest');
+  assert.equal(events[4].target_name, 'Guest');
+  assert.equal(events[2].target_name, 'withdrawn@example.test');
+  const exported = JSON.stringify(events);
+  for (const { token } of [first, replacement, withdrawn]) assert.ok(!exported.includes(token));
+});
+
+test('owners can create teams with a usable workflow and edit details without changing issue identifiers', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const guest = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Team setup', password });
+  for (const [account, role] of [[guest, 'guest'], [member, 'member']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: role + '@example.test', role, team_ids: ['studio'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name: role, password });
+  }
+  const guestId = (await guest.request('/api/workspace')).viewer;
+  const path = '/api/settings/teams';
+  const body = { name: 'Field Research', code: 'res2', description: 'Research projects', color: 'green', visibility: 'private', parent_id: null, member_ids: [guestId] };
+  await member.request(path, 'POST', body, 403);
+  await owner.request(path, 'POST', { ...body, code: 'PRD' }, 409);
+  await owner.request(path, 'POST', { ...body, code: '_NO' }, 400);
+  await owner.request(path, 'POST', { ...body, member_ids: ['missing'] }, 400);
+  const team = await owner.request(path, 'POST', body, 201);
+  assert.equal(team.code, 'RES2');
+  const guestView = await guest.request('/api/workspace');
+  assert.ok(guestView.teams.some(item => item.id === team.id && item.is_team_member && item.description === body.description));
+  assert.ok((await member.request('/api/workspace')).teams.every(item => item.id !== team.id));
+  await owner.request(path, 'POST', { ...body, name: 'field research', code: 'RES3' }, 409);
+  await owner.request(path, 'POST', { ...body, name: 'Child', code: 'CHD', parent_id: team.id, visibility: 'workspace' }, 409);
+  const child = await owner.request(path, 'POST', { ...body, name: 'Child', code: 'CHD', parent_id: team.id, member_ids: [] }, 201);
+  assert.equal(child.parent_id, team.id);
+  assert.ok((await guest.request('/api/workspace')).teams.every(item => item.id !== child.id));
+
+  const createIssue = () => owner.request('/api/issues', 'POST', { title: 'A finding', team_id: team.id }, 201);
+  const issue = await createIssue();
+  assert.equal(issue.identifier, 'RES2-1');
+  assert.equal(issue.status_id, team.id + '-backlog');
+  const details = path + '/' + team.id + '/details';
+  await guest.request(details, 'PATCH', { name: 'Unauthorized', version: 0 }, 403);
+  const changed = await owner.request(details, 'PATCH', { name: 'Field Studies', description: 'Updated description', color: 'gold', version: 0 });
+  assert.equal(changed.details_version, 1);
+  await owner.request(details, 'PATCH', { name: 'Stale', version: 0 }, 409);
+  const updated = await guest.request('/api/workspace');
+  assert.equal(updated.teams.find(item => item.id === team.id).name, 'Field Studies');
+  assert.equal(updated.issues.find(item => item.id === issue.id).identifier, 'RES2-1');
+  assert.equal((await createIssue()).identifier, 'RES2-2');
+  const audit = await owner.request('/api/settings/audit?action=team_created');
+  assert.deepEqual(audit.events.map(item => item.target_name), ['Child', 'Field Research']);
+});
+
+test('team access reviews report affected people and guard against changes to issue assignments', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Team access', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST',
+    { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const { viewer } = await member.request('/api/workspace');
+  const team = await owner.request('/api/settings/teams', 'POST', { name: 'Field Testing', code: 'FT',
+    visibility: 'workspace', member_ids: [viewer] }, 201);
+  const path = '/api/settings/teams/' + team.id;
+  const next = { visibility: 'private', member_ids: [] };
+  const create = (title, assignee_id) => owner.request('/api/issues', 'POST', { team_id: team.id, title, assignee_id }, 201);
+  const first = await create('Assigned work', viewer);
+  const second = await create('Unassigned work', null);
+  await member.request(path + '/access/preview', 'POST', next, 403);
+  const impact = await owner.request(path + '/access/preview', 'POST', next);
+  assert.deepEqual(impact.lost, [{ id: viewer, name: 'Member' }]);
+  assert.deepEqual(impact.gained, []);
+  assert.equal(impact.issues, 1);
+  assert.equal(impact.removed, 1);
+  assert.ok((await member.request('/api/workspace')).issues.some(issue => issue.id === first.id && issue.assignee_id === viewer));
+  await owner.request('/api/issues/' + first.id, 'PATCH', { assignee_id: null });
+  await owner.request('/api/issues/' + second.id, 'PATCH', { assignee_id: viewer });
+  await owner.request(path, 'PATCH', { ...next, reviewed: impact.revision }, 409);
+  const refreshed = await owner.request(path + '/access/preview', 'POST', next);
+  assert.equal(refreshed.issues, 1);
+  assert.notEqual(refreshed.revision, impact.revision);
+  await owner.request(path, 'PATCH', { ...next, reviewed: refreshed.revision });
+  assert.ok(!(await member.request('/api/workspace')).teams.some(item => item.id === team.id));
+  assert.equal((await owner.request('/api/workspace')).issues.find(issue => issue.id === second.id).assignee_id, null);
+  const reopen = { visibility: 'workspace', member_ids: [] };
+  const reopening = await owner.request(path + '/access/preview', 'POST', reopen);
+  assert.deepEqual(reopening.gained, [{ id: viewer, name: 'Member' }]);
+  await owner.request(path, 'PATCH', { ...reopen, reviewed: reopening.revision });
+  assert.ok((await member.request('/api/workspace')).teams.some(item => item.id === team.id));
+  assert.equal((await owner.request('/api/settings/audit?action=team_access')).events.length, 2);
+});
+
+test('retiring teams preserves scoped history and blocks new work until restoration', { timeout: 25_000 }, async t => {
+  let database;
+  const address = await startServer(t, file => { database = file; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Retirement', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST',
+    { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const createTeam = (name, code, parent_id) => owner.request('/api/settings/teams', 'POST',
+    { name, code, visibility: 'workspace', parent_id }, 201);
+  const parent = await createTeam('Research', 'RES', null);
+  const child = await createTeam('Research Operations', 'OPS', parent.id);
+  const path = team => '/api/settings/teams/' + team.id + '/retirement';
+  const preview = (team, retired = true) => owner.request(path(team) + '/preview', 'POST', { retired });
+  const change = (team, reviewed, retired = true, status = 200) => owner.request(path(team), 'PATCH', { retired, reviewed }, status);
+  const newIssue = (actor, team, status = 201) => actor.request('/api/issues', 'POST', { team_id: team.id, title: 'Historical work' }, status);
+  await member.request(path(child) + '/preview', 'POST', { retired: true }, 403);
+  const parentReview = await preview(parent);
+  assert.deepEqual(parentReview.activeChildren, [{ id: child.id, name: child.name }]);
+  await change(parent, parentReview, true, 409);
+  const blank = await preview(child);
+  const issue = await newIssue(member, child);
+  const project = await owner.request('/api/projects', 'POST', { name: 'Research archive', team_ids: [child.id] }, 201);
+  const shared = await owner.request('/api/projects', 'POST', { name: 'Shared history', team_ids: [child.id, 'studio'] }, 201);
+  const cycle = await owner.request('/api/cycles', 'POST', { name: 'First cycle', team_id: child.id,
+    start_date: '2026-01-01', end_date: '2026-01-14' }, 201);
+  await owner.request('/api/settings/teams/' + child.id + '/rollover', 'PATCH', {
+    enabled: true, schedule: { duration_weeks: 1, cooldown_weeks: 0, upcoming_count: 2 },
+  });
+  await change(child, blank, true, 409);
+  const childReview = await preview(child);
+  assert.equal(childReview.openIssues, 1);
+  const { retired_at } = await change(child, childReview);
+  assert.ok(retired_at);
+  const history = await member.request('/api/workspace');
+  assert.equal(history.teams.find(item => item.id === child.id).retired_at, retired_at);
+  assert.ok(history.issues.some(item => item.id === issue.id));
+  assert.equal(history.projects.find(item => item.id === project.id).can_edit, false);
+  assert.equal(history.projects.find(item => item.id === shared.id).can_edit, true);
+  assert.ok(history.cycles.some(item => item.id === cycle.id));
+  const worker = spawnSync(process.execPath, ['--input-type=module', '--eval',
+    `import { generateCycles } from './planning.mjs';
+    console.log(JSON.stringify(generateCycles(Date.now() + 21 * 86_400_000)));`], {
+    cwd: new URL('..', import.meta.url), env: { ...process.env, RELAY_DB: database }, encoding: 'utf8',
+  });
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.ok(!JSON.parse(worker.stdout).includes(child.id));
+  const afterWorker = await owner.request('/api/workspace');
+  assert.equal(afterWorker.cycles.filter(item => item.team_id === child.id).length, history.cycles.filter(item => item.team_id === child.id).length);
+  await newIssue(owner, child, 409);
+  await member.request('/api/issues/' + issue.id, 'PATCH', { title: 'Edited' }, 409);
+  await owner.request('/api/issues/' + issue.id + '/activity', 'POST', { body: 'Comment' }, 409);
+  await owner.request('/api/issues/' + issue.id + '/archive', 'PATCH', { archived: true }, 409);
+  await owner.request('/api/projects', 'POST', { name: 'New work', team_ids: [child.id] }, 409);
+  await owner.request('/api/projects/' + shared.id, 'PATCH', { name: 'Active project', team_ids: [child.id, 'studio'] });
+  await owner.request('/api/cycles/' + cycle.id + '/archive', 'PATCH', { archived: true, version: 0 }, 409);
+  await owner.request('/api/settings/teams/' + child.id + '/details', 'PATCH', { name: 'Changed', version: 0 }, 409);
+  await change(parent, await preview(parent));
+  const restoreBlocked = await preview(child, false);
+  assert.equal(restoreBlocked.parent, parent.name);
+  await change(child, restoreBlocked, false, 409);
+  await change(parent, await preview(parent, false), false);
+  await change(child, await preview(child, false), false);
+  assert.equal((await newIssue(member, child)).identifier, 'OPS-2');
+  const audit = await owner.request('/api/settings/audit?action=team_retired');
+  assert.deepEqual(audit.events.map(event => event.target_name), [parent.name, child.name]);
+});
+
+test('retiring a team can transfer its open issues atomically after reviewing access and linked work', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Transfer', password });
+  for (const [account, role] of [[member, 'member'], [guest, 'guest']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST',
+      { email: role + '@example.test', role, team_ids: ['platform'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name: role, password });
+  }
+  const { viewer } = await guest.request('/api/workspace');
+  const source = await owner.request('/api/settings/teams', 'POST',
+    { name: 'Private Research', code: 'SEC', visibility: 'private', member_ids: [viewer] }, 201);
+  const { id: project } = await owner.request('/api/projects', 'POST', { name: 'Old project', team_ids: [source.id] }, 201);
+  const create = (title, status, properties = {}) => owner.request('/api/issues', 'POST',
+    { title, team_id: source.id, status_id: source.id + '-' + status, ...properties }, 201);
+  const first = await create('Move this', 'progress', { project_id: project, assignee_id: viewer });
+  const completed = await create('Completed history', 'done');
+  const archived = await create('Archived history', 'backlog');
+  await owner.request('/api/issues/' + archived.id + '/archive', 'PATCH', { archived: true });
+  const path = '/api/settings/teams/' + source.id + '/retirement';
+  const body = { retired: true, destination_id: 'studio' };
+  await owner.request(path + '/preview', 'POST', { ...body, destination_id: source.id }, 400);
+  const initial = await owner.request(path + '/preview', 'POST', body);
+  assert.equal(initial.openIssues, 1);
+  assert.equal(initial.transfer.destination.id, 'studio');
+  assert.equal(initial.transfer.gained, 1);
+  assert.equal(initial.transfer.lost, 1);
+  assert.equal(initial.transfer.projects, 1);
+  assert.equal(initial.transfer.assignees, 1);
+  assert.ok(!(await member.request('/api/workspace')).issues.some(item => item.id === first.id));
+
+  await owner.request('/api/issues/' + first.id, 'PATCH', { title: 'Edited since review' });
+  await owner.request(path, 'PATCH', { ...body, reviewed: initial }, 409);
+  const preview = await owner.request(path + '/preview', 'POST', body);
+  assert.equal(preview.openIssues, initial.openIssues);
+  assert.notEqual(preview.transfer.revision, initial.transfer.revision);
+  await owner.request(path, 'PATCH', { ...body, destination_id: 'platform', reviewed: preview }, 409);
+  const before = await guest.request('/api/workspace');
+  assert.equal(before.teams.find(item => item.id === source.id).retired_at, null);
+  assert.ok(before.issues.some(item => item.id === first.id && item.team_id === source.id));
+  const result = await owner.request(path, 'PATCH', { ...body, reviewed: preview });
+  assert.equal(result.moved, 1);
+  assert.equal(result.destination_id, 'studio');
+  const moved = (await member.request('/api/workspace')).issues.find(item => item.id === first.id);
+  assert.equal(moved.team_id, 'studio');
+  assert.match(moved.identifier, /^PRD-/);
+  assert.equal(moved.project_id, null);
+  assert.equal(moved.assignee_id, null);
+  const after = await guest.request('/api/workspace');
+  assert.ok(!after.issues.some(item => item.id === first.id));
+  for (const item of [completed, archived]) assert.ok(after.issues.some(issue => issue.id === item.id && issue.team_id === source.id));
+  assert.ok((await owner.request('/api/workspace')).issueAliases.some(item => item.identifier === first.identifier && item.issue_id === first.id));
+  const audit = await owner.request('/api/settings/audit?action=team_retired');
+  assert.equal(audit.events.length, 1);
+  assert.match(audit.events[0].detail, /Open issues moved to “Product Studio”/);
+});
+
+test('team owners can manage their own team with reviewed access and lose the role on workspace demotion', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const delegate = client(address);
+  const peer = client(address);
+  const guest = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Delegation', password });
+  const onboard = async (account, name, role = 'member') => {
+    const { token } = await owner.request('/api/settings/invitations', 'POST',
+      { email: name.toLowerCase() + '@example.test', role, team_ids: ['studio'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name, password });
+    return (await account.request('/api/workspace')).viewer;
+  };
+  const delegateId = await onboard(delegate, 'Delegate');
+  const peerId = await onboard(peer, 'Peer');
+  const guestId = await onboard(guest, 'Guest', 'guest');
+  const ownerId = (await owner.request('/api/workspace')).viewer;
+  const team = await owner.request('/api/settings/teams', 'POST', { name: 'Field Office', code: 'FOD',
+    color: 'blue', visibility: 'private', member_ids: [delegateId, guestId] }, 201);
+  const path = '/api/team-settings/' + team.id;
+  const grant = { owner: true, if_owner: false };
+  await delegate.request(path, 'GET', undefined, 403);
+  await owner.request(path + '/owners/' + guestId, 'PATCH', grant, 409);
+  await owner.request(path + '/owners/' + peerId, 'PATCH', grant, 409);
+  await owner.request(path + '/owners/' + delegateId, 'PATCH', grant);
+  await owner.request(path + '/owners/' + delegateId, 'PATCH', grant, 409);
+  const opened = await delegate.request(path);
+  assert.ok(opened.people.find(person => person.id === delegateId).is_team_owner);
+  assert.ok(opened.people.every(person => !Object.hasOwn(person, 'email')));
+  await delegate.request('/api/team-settings/studio', 'GET', undefined, 403);
+  await delegate.request('/api/settings', 'GET', undefined, 403);
+  await delegate.request(path + '/owners/' + peerId, 'PATCH', grant, 403);
+  await delegate.request(path + '/details', 'PATCH', { name: 'Research Office', color: 'green', version: opened.team.details_version });
+  assert.equal((await guest.request('/api/workspace')).teams.find(item => item.id === team.id).name, 'Research Office');
+
+  const changes = { visibility: 'private', member_ids: [ownerId, delegateId, peerId] };
+  await delegate.request(path + '/access/preview', 'POST', { ...changes, visibility: 'workspace' }, 403);
+  await delegate.request(path + '/access/preview', 'POST', { ...changes, member_ids: [delegateId, peerId] }, 403);
+  await delegate.request(path + '/access', 'PATCH', changes, 409);
+  const impact = await delegate.request(path + '/access/preview', 'POST', changes);
+  assert.deepEqual(impact.gained, [{ id: peerId, name: 'Peer' }]);
+  assert.deepEqual(impact.lost, [{ id: guestId, name: 'Guest' }]);
+  await delegate.request(path + '/access', 'PATCH', { ...changes, reviewed: impact.revision });
+  await guest.request(path, 'GET', undefined, 403);
+  await owner.request(path + '/owners/' + peerId, 'PATCH', grant);
+  await delegate.request(path + '/access/preview', 'POST', { ...changes, member_ids: [ownerId, delegateId] }, 403);
+
+  const memberRole = '/api/settings/members/' + delegateId + '/role';
+  const demote = { role: 'guest', version: 0 };
+  const review = await owner.request(memberRole + '/preview', 'POST', demote);
+  assert.deepEqual(review.ownerships, [{ id: team.id, name: 'Research Office' }]);
+  await owner.request(memberRole, 'PATCH', { ...demote, reviewed: review });
+  await delegate.request(path, 'GET', undefined, 403);
+  const memberView = await delegate.request('/api/workspace');
+  assert.ok(memberView.teams.some(item => item.id === team.id && !item.can_manage_team));
+  assert.ok(memberView.teamMembers.some(item => item.team_id === team.id && item.person_id === delegateId && !item.is_team_owner));
+  assert.ok((await peer.request('/api/workspace')).teams.some(item => item.id === team.id && item.can_manage_team));
+  const memberAccess = '/api/settings/members/' + peerId + '/access';
+  const deactivate = { deactivated: true, version: 0 };
+  const peerReview = await owner.request(memberAccess + '/preview', 'POST', deactivate);
+  assert.deepEqual(peerReview.ownerships, [{ id: team.id, name: 'Research Office' }]);
+  await owner.request(memberAccess, 'PATCH', { ...deactivate, reviewed: peerReview });
+  await peer.request(path, 'GET', undefined, 401);
+  const reactivate = { deactivated: false, version: 1 };
+  const reactivationReview = await owner.request(memberAccess + '/preview', 'POST', reactivate);
+  await owner.request(memberAccess, 'PATCH', { ...reactivate, reviewed: reactivationReview });
+  await peer.request('/api/sign-in', 'POST', { email: 'peer@example.test', password });
+  assert.ok((await peer.request('/api/workspace')).teams.some(item => item.id === team.id && !item.can_manage_team));
+  assert.equal((await owner.request('/api/settings/audit?action=team_owner')).events.length, 2);
+});
+
+test('deleted teams can be recovered and expire without removing a shared project or surviving issues', { timeout: 25_000 }, async t => {
+  let database;
+  const address = await startServer(t, file => { database = file; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Team recovery', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST',
+    { email: 'member@example.test', role: 'member', team_ids: ['platform'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const team = 'studio';
+  const path = '/api/settings/teams/' + team + '/deletion';
+  const body = { deleted: true, confirmation: 'PRD' };
+  const shared = await owner.request('/api/projects', 'POST', { name: 'Shared project', team_ids: [team, 'platform'] }, 201);
+  const privateProject = await owner.request('/api/projects', 'POST', { name: 'Source project', team_ids: [team] }, 201);
+  const document = await owner.request('/api/documents', 'POST', { title: 'Team research', body: 'Retained during recovery',
+    scope_kind: 'team', scope_id: team, audience: 'scope' }, 201);
+  const guest = client(address);
+  const invitation = await owner.request('/api/settings/invitations', 'POST',
+    { email: 'guest@example.test', role: 'guest', team_ids: [team] }, 201);
+  const gone = await owner.request('/api/issues', 'POST', { team_id: team, title: 'Work in recovery', project_id: privateProject.id }, 201);
+  const surviving = await owner.request('/api/issues', 'POST', { team_id: 'platform', title: 'Surviving work', project_id: shared.id }, 201);
+  await owner.request('/api/issues/' + surviving.id, 'PATCH', { parent_id: gone.id }, 400);
+  const sql = new DatabaseSync(database);
+  sql.prepare('UPDATE issues SET parent_id = ? WHERE id = ?').run(gone.id, surviving.id);
+  sql.close();
+  await member.request('/api/settings/deleted-teams', 'GET', undefined, 403);
+  await member.request(path + '/preview', 'POST', body, 403);
+  const impact = await owner.request(path + '/preview', 'POST', body);
+  assert.ok(impact.issues > 0);
+  assert.ok(impact.projects > 0);
+  assert.ok(impact.sharedProjects >= 1);
+  const child = await owner.request('/api/settings/teams', 'POST', { name: 'Child', code: 'CLD', visibility: 'workspace', parent_id: team }, 201);
+  await owner.request(path, 'PATCH', { ...body, reviewed: impact }, 409);
+  await owner.request('/api/settings/teams/' + child.id + '/hierarchy', 'PATCH', { parent_id: null, if_parent_id: team });
+  const ready = await owner.request(path + '/preview', 'POST', body);
+  await owner.request(path, 'PATCH', { ...body, confirmation: 'confirm', reviewed: ready }, 400);
+  await owner.request(path, 'PATCH', { ...body, reviewed: ready });
+  const listing = await owner.request('/api/settings/deleted-teams');
+  assert.equal(listing.teams.length, 1);
+  assert.equal(listing.teams[0].recover_until - listing.teams[0].deleted_at, 30 * 86_400_000);
+  const hidden = await member.request('/api/workspace');
+  assert.ok(!hidden.teams.some(item => item.id === team));
+  assert.ok(!hidden.issues.some(item => item.id === gone.id));
+  assert.ok(!hidden.projects.some(item => item.id === privateProject.id));
+  assert.ok(hidden.projects.some(item => item.id === shared.id && item.can_edit));
+  await member.request('/api/documents/' + document.id, 'GET', undefined, 404);
+  await guest.request('/api/invitations/accept', 'POST', { token: invitation.token, name: 'Guest', password }, 404);
+  await member.request('/api/issues/' + gone.id, 'PATCH', { title: 'Hidden work' }, 404);
+  await member.request('/api/projects/' + shared.id, 'PATCH', { name: 'Edited shared project', team_ids: ['platform'] });
+  const recover = { deleted: false };
+  const recovery = await owner.request(path + '/preview', 'POST', recover);
+  await owner.request(path, 'PATCH', { ...recover, reviewed: recovery });
+  const recovered = await member.request('/api/workspace');
+  assert.ok(recovered.issues.some(item => item.id === gone.id));
+  assert.ok(recovered.projectTeams.some(item => item.team_id === team && item.project_id === shared.id));
+  await member.request('/api/documents/' + document.id);
+  await guest.request('/api/invitations/accept', 'POST', { token: invitation.token, name: 'Guest', password });
+  const restored = await owner.request(path + '/preview', 'POST', body);
+  await owner.request(path, 'PATCH', { ...body, reviewed: restored });
+
+  const worker = spawnSync(process.execPath, ['--input-type=module', '--eval',
+    `import assert from 'node:assert/strict';
+    import { all } from './db.mjs';
+    import { purgeDeletedTeams } from './team-deletion.mjs';
+    assert.deepEqual(purgeDeletedTeams(Date.now() + 29 * 86_400_000), []);
+    assert.ok(purgeDeletedTeams(Date.now() + 31 * 86_400_000).includes('studio'));
+    assert.deepEqual(purgeDeletedTeams(Date.now() + 31 * 86_400_000), []);
+    assert.deepEqual(all("SELECT id FROM documents WHERE scope_kind = 'team' AND scope_id = 'studio'"), []);
+    assert.deepEqual(all('PRAGMA foreign_key_check'), []);`], {
+    cwd: new URL('..', import.meta.url), env: { ...process.env, RELAY_DB: database }, encoding: 'utf8',
+  });
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.deepEqual((await owner.request('/api/settings/deleted-teams')).teams, []);
+  const found = await member.request('/api/workspace');
+  assert.ok(found.projects.some(item => item.id === shared.id && item.name === 'Edited shared project'));
+  assert.ok(found.issues.some(item => item.id === surviving.id && item.parent_id === null));
+  await owner.request(path + '/preview', 'POST', recover, 404);
+});
+
+test('team default issue views enforce sharing and fall back when a view becomes unavailable', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const other = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Team defaults', password });
+  for (const [account, name] of [[member, 'Member'], [other, 'Other']]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST',
+      { email: name.toLowerCase() + '@example.test', role: 'member', team_ids: ['studio'] }, 201);
+    await account.request('/api/invitations/accept', 'POST', { token, name, password });
+  }
+  const { viewer } = await member.request('/api/workspace');
+  const team = await owner.request('/api/settings/teams', 'POST', { name: 'Planning', code: 'PLN',
+    visibility: 'workspace', member_ids: [viewer] }, 201);
+  const root = '/api/team-settings/' + team.id;
+  const path = root + '/default-view';
+  const createView = (name, visibility, scope = 'team/' + team.id, extra = {}) => owner.request('/api/views', 'POST', {
+    name, visibility, config: { scope, tab: 'active', layout: 'board', filters: { priority: 'high' } }, ...extra,
+  }, 201);
+  const selected = await createView('Team priorities', 'team', undefined, { share_team_id: team.id });
+  const privateView = await createView('Private priorities', 'private');
+  const wrongScope = await createView('Workspace priorities', 'workspace', 'issues');
+  const body = { view_id: selected.id, tab: 'backlog', layout: 'list', version: 0 };
+  await member.request(path, 'PATCH', body, 403);
+  await owner.request(path, 'PATCH', { ...body, view_id: privateView.id }, 409);
+  await owner.request(path, 'PATCH', { ...body, view_id: wrongScope.id }, 409);
+  await owner.request(root + '/owners/' + viewer, 'PATCH', { owner: true, if_owner: false });
+  const choices = await member.request(root);
+  assert.deepEqual(choices.views, [{ id: selected.id, name: 'Team priorities' }]);
+  const saved = await member.request(path, 'PATCH', body);
+  assert.equal(saved.version, 1);
+  await owner.request(path, 'PATCH', body, 409);
+  const defaults = async account => (await account.request('/api/workspace')).teamIssueDefaults.find(preference => preference.team_id === team.id);
+  assert.equal((await defaults(member)).view_id, selected.id);
+  assert.deepEqual(await defaults(other), { team_id: team.id, view_id: null, tab: 'backlog', layout: 'list' });
+  await owner.request('/api/views/' + selected.id, 'PATCH', { visibility: 'private', version: selected.version });
+  assert.equal((await defaults(member)).view_id, null);
+  const changed = await owner.request(root);
+  assert.equal(changed.defaultView.version, 2);
+  const replacement = await createView('Shared priorities', 'workspace');
+  await member.request(path, 'PATCH', { ...body, view_id: replacement.id, version: changed.defaultView.version });
+  assert.equal((await defaults(other)).view_id, replacement.id);
+  await owner.request('/api/views/' + replacement.id, 'DELETE', { version: replacement.version });
+  assert.equal((await defaults(other)).view_id, null);
+  assert.equal((await owner.request(root)).defaultView.version, 4);
+  assert.equal((await owner.request('/api/settings/audit?action=team_default_view')).events.length, 2);
+});
+
+test('saved issue boards retain swimlanes and stale cross-lane moves leave both properties intact', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Board planning', password });
+  const config = { scope: 'team/studio', layout: 'board', tab: 'all', filters: { group: 'status', swimlane: 'priority' } };
+  const view = await owner.request('/api/views', 'POST', { name: 'Priority lanes', config }, 201);
+  await owner.request('/api/views', 'POST', { name: 'Invalid lanes', config: { ...config, filters: { swimlane: 'milestone' } } }, 400);
+  const saved = (await owner.request('/api/workspace')).views.find(item => item.id === view.id);
+  assert.deepEqual(saved.config, config);
+  let issue = await owner.request('/api/issues', 'POST', {
+    team_id: 'studio', title: 'Cross-lane work', priority: 4, status_id: 'studio-todo',
+  }, 201);
+  const path = '/api/issues/' + issue.id;
+  const original = issue.updated_at;
+  issue = await owner.request(path, 'PATCH', { title: 'Edited before drop', if_updated_at: original });
+  await owner.request(path, 'PATCH', { status_id: 'studio-progress', priority: 1, if_updated_at: original }, 409);
+  const unchanged = (await owner.request('/api/workspace')).issues.find(item => item.id === issue.id);
+  assert.equal(unchanged.status_id, 'studio-todo');
+  assert.equal(unchanged.priority, 4);
+  const moved = await owner.request(path, 'PATCH', { status_id: 'studio-progress', priority: 1, if_updated_at: issue.updated_at });
+  assert.equal(moved.status_id, 'studio-progress');
+  assert.equal(moved.priority, 1);
+});
+
+test('manual issue order is shared and atomically reorders a selection around an accessible anchor', { timeout: 25_000 }, async t => {
+  let database;
+  const address = await startServer(t, file => { database = file; });
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Manual issues', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST',
+    { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const create = (title, team_id = 'studio') => owner.request('/api/issues', 'POST', { title, team_id }, 201);
+  const first = await create('First card');
+  const hidden = await create('Filtered card');
+  const last = await create('Last card');
+  const other = await create('Other card');
+  const privateTeam = await owner.request('/api/settings/teams', 'POST', { name: 'Private queue', code: 'PQ', visibility: 'private' }, 201);
+  const secret = await create('Private anchor', privateTeam.id);
+  const tracked = new Set([first.id, hidden.id, last.id, other.id]);
+  const read = async actor => (await actor.request('/api/workspace')).issues.filter(issue => tracked.has(issue.id))
+    .sort((a, b) => a.manual_rank - b.manual_rank);
+  const initial = await read(member);
+  assert.deepEqual(initial.map(issue => issue.id), [other.id, last.id, hidden.id, first.id]);
+  assert.ok(initial.every(issue => !Object.hasOwn(issue, 'manual_position')));
+  const manual = (issue, anchor, direction) => ({ anchor_id: anchor.id, direction, version: issue.manual_version,
+    anchor_version: anchor.manual_version, anchor_updated_at: anchor.updated_at });
+  const path = '/api/issues/' + first.id;
+  await member.request(path, 'PATCH', { if_updated_at: first.updated_at, manual_order: manual(first, secret, 'before') }, 404);
+  const moved = await member.request(path, 'PATCH', { if_updated_at: first.updated_at, manual_order: manual(first, last, 'before') });
+  assert.equal(moved.updated_at, first.updated_at);
+  assert.equal(moved.manual_version, first.manual_version + 1);
+  assert.deepEqual((await read(owner)).map(issue => issue.id), [other.id, first.id, last.id, hidden.id]);
+  await owner.request(path, 'PATCH', { if_updated_at: first.updated_at, manual_order: manual(first, last, 'after'), priority: 1 }, 409);
+  assert.equal((await read(owner)).find(issue => issue.id === first.id).priority, first.priority);
+
+  const order = { ...manual(last, other, 'before'), issues: [hidden, last].map(issue => ({
+    id: issue.id, updated_at: issue.updated_at, version: issue.manual_version,
+  })) };
+  await member.request('/api/issues/order', 'POST', order);
+  assert.deepEqual((await read(owner)).map(issue => issue.id), [last.id, hidden.id, other.id, first.id]);
+  await member.request('/api/issues/order', 'POST', order, 409);
+  assert.deepEqual((await read(member)).map(issue => issue.id), [last.id, hidden.id, other.id, first.id]);
+  const db = new DatabaseSync(database);
+  const position = db.prepare('UPDATE issues SET manual_position = ? WHERE id = ?');
+  for (const [index, issue] of [last, hidden, other, first].entries()) position.run(100 + index, issue.id);
+  db.close();
+  const [, , anchor, moving] = await read(member);
+  await member.request(path, 'PATCH', { if_updated_at: moving.updated_at, manual_order: manual(moving, anchor, 'before') });
+  assert.deepEqual((await read(owner)).map(issue => issue.id), [last.id, hidden.id, first.id, other.id]);
+});
+
+test('shared issue views retain display and lane order without exposing private lane IDs', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Board display', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST',
+    { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token, name: 'Member', password });
+  const team = await owner.request('/api/settings/teams', 'POST', { name: 'Private queue', code: 'PQ', visibility: 'private' }, 201);
+  const config = { scope: 'issues', tab: 'all', layout: 'board', filters: { group: 'status', swimlane: 'team' },
+    display: { priority: false, cycle: true, columnOrder: { status: [team.id + '-progress', 'studio-todo'] },
+      swimlaneOrder: { team: [team.id, 'studio'] } } };
+  const view = await owner.request('/api/views', 'POST', { name: 'Planning board', visibility: 'workspace', config }, 201);
+  const read = async actor => (await actor.request('/api/workspace')).views.find(item => item.id === view.id);
+  assert.deepEqual((await read(owner)).config.display, config.display);
+  assert.deepEqual((await read(member)).config.display, { priority: false, cycle: true,
+    columnOrder: { status: ['studio-todo'] }, swimlaneOrder: { team: ['studio'] } });
+  await owner.request('/api/views/' + view.id, 'PATCH', { version: view.version,
+    config: { ...config, display: { columnOrder: { status: ['studio-todo', 'studio-todo'] } } } }, 400);
+  assert.deepEqual((await read(owner)).config.display, config.display);
+});
+
+test('project and cycle issue grouping validates saved lane order and combined moves', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Combined board', password });
+  const project = await owner.request('/api/projects', 'POST', { name: 'Next release', team_ids: ['studio'] }, 201);
+  const makeCycle = team_id => owner.request('/api/cycles', 'POST', {
+    name: 'Future cycle', team_id, start_date: '2099-01-01', end_date: '2099-01-14',
+  }, 201);
+  const cycle = await makeCycle('studio');
+  const other = await makeCycle('platform');
+  const config = { scope: 'team/studio', tab: 'all', layout: 'board', filters: { group: 'project', swimlane: 'cycle' },
+    display: { columnOrder: { project: [project.id, 'none'] }, swimlaneOrder: { cycle: [cycle.id, 'none'] } } };
+  const view = await owner.request('/api/views', 'POST', { name: 'Delivery board', config }, 201);
+  assert.deepEqual((await owner.request('/api/workspace')).views.find(item => item.id === view.id).config, config);
+  const issue = await owner.request('/api/issues', 'POST', { title: 'Move both axes', team_id: 'studio' }, 201);
+  const path = '/api/issues/' + issue.id;
+  await owner.request(path, 'PATCH', { project_id: project.id, cycle_id: other.id, if_updated_at: issue.updated_at }, 400);
+  const unchanged = (await owner.request('/api/workspace')).issues.find(item => item.id === issue.id);
+  assert.equal(unchanged.project_id, null);
+  assert.equal(unchanged.cycle_id, null);
+  const moved = await owner.request(path, 'PATCH', { project_id: project.id, cycle_id: cycle.id, if_updated_at: issue.updated_at });
+  assert.equal(moved.project_id, project.id);
+  assert.equal(moved.cycle_id, cycle.id);
+});
+
+test('issue views persist reverse sort direction and reject unsupported directions', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Sort options', password });
+  const config = { scope: 'team/studio', tab: 'all', layout: 'board',
+    filters: { group: 'priority', sort: 'links', sortDirection: 'reverse' } };
+  const view = await owner.request('/api/views', 'POST', { name: 'Triage ordering', config }, 201);
+  await owner.request('/api/views/' + view.id, 'PATCH', {
+    version: view.version, config: { ...config, filters: { ...config.filters, sortDirection: 'sideways' } },
+  }, 400);
+  assert.deepEqual((await owner.request('/api/workspace')).views.find(item => item.id === view.id).config, config);
+});
+
+test('saved issue views preserve the query mode and validate unsupported modes', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Operator views', password });
+  const config = { scope: 'team/studio', tab: 'all', layout: 'list', filters: { query: 'status:todo -has:assignee due:week', querySyntax: 'operators' } };
+  const view = await owner.request('/api/views', 'POST', { name: 'Upcoming work', config }, 201);
+  await owner.request(`/api/views/${view.id}`, 'PATCH', { version: view.version, config: { ...config, filters: { ...config.filters, querySyntax: 'other' } } }, 400);
+  assert.deepEqual((await owner.request('/api/workspace')).views.find(item => item.id === view.id).config, config);
+});
+
+test('issue subscribers can be managed by members while respecting team access and guest restrictions', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Subscribers', password });
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const memberId = (await member.request('/api/workspace')).viewer;
+  const issue = await owner.request('/api/issues', 'POST', { title: 'Subscription access', team_id: 'studio', status_id: 'studio-todo', priority: 0 }, 201);
+  const path = `/api/issues/${issue.id}/subscription`;
+  await owner.request(path, 'PATCH', { person_id: memberId, subscribed: true });
+  assert.ok((await member.request('/api/workspace')).subscriptions.includes(issue.id));
+  assert.equal((await owner.request(path)).find(person => person.id === memberId).subscribed, 1);
+  await owner.request(path, 'PATCH', { person_id: memberId, subscribed: false });
+  assert.ok(!(await member.request('/api/workspace')).subscriptions.includes(issue.id));
+  await owner.request(path, 'PATCH', { person_id: 'missing', subscribed: true }, 400);
+  const guest = client(address);
+  const guestInvite = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token: guestInvite.token, name: 'Guest', password });
+  await guest.request(path, 'PATCH', { person_id: memberId, subscribed: true }, 403);
+  await guest.request(path, 'PATCH', { subscribed: true });
+  assert.ok((await guest.request(path)).every(person => person.subscribed));
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.ok(!(await owner.request(path)).some(person => person.id === memberId));
+  await owner.request(path, 'PATCH', { person_id: memberId, subscribed: true }, 400);
+  await member.request(path, 'GET', undefined, 404);
+});
+
+test('initiative managers can manage eligible subscribers while other members retain self follow', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Initiative subscribers', password });
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const memberId = (await member.request('/api/workspace')).viewer;
+  const ownerId = (await owner.request('/api/workspace')).viewer;
+  const initiative = await owner.request('/api/initiatives', 'POST', { name: 'Managed follows', team_id: 'studio' }, 201);
+  const path = `/api/initiatives/${initiative.id}/subscription`;
+  await owner.request(path, 'PATCH', { person_id: memberId, subscribed: true });
+  assert.ok((await member.request('/api/workspace')).initiativeSubscriptions.includes(initiative.id));
+  assert.equal((await member.request(path)).can_manage, false);
+  assert.ok((await member.request(path)).people.every(person => person.subscribed));
+  await member.request(path, 'PATCH', { person_id: ownerId, subscribed: false }, 403);
+  await member.request(path, 'PATCH', { subscribed: false });
+  assert.ok(!(await member.request('/api/workspace')).initiativeSubscriptions.includes(initiative.id));
+  await owner.request(path, 'PATCH', { person_id: 'missing', subscribed: true }, 400);
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.ok(!(await owner.request(path)).people.some(person => person.id === memberId));
+  await owner.request(path, 'PATCH', { person_id: memberId, subscribed: true }, 400);
+  await member.request(path, 'GET', undefined, 404);
+});
+
+test('members edit only their own profile and stale edits preserve newer values', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Profiles', password });
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const before = await member.request('/api/workspace');
+  const current = before.people.find(person => person.id === before.viewer);
+  const input = { previous_name: current.name, previous_color: current.color, name: 'Updated Member', color: 'purple' };
+  const result = await member.request('/api/profile', 'PATCH', { ...input, person_id: (await owner.request('/api/workspace')).viewer });
+  assert.equal(result.id, before.viewer);
+  assert.equal(result.initials, 'UM');
+  await member.request('/api/profile', 'PATCH', input, 409);
+  await member.request('/api/profile', 'PATCH', { ...input, name: ' ' }, 400);
+  await member.request('/api/profile', 'PATCH', { ...input, color: 'unrecognized' }, 400);
+  const after = await owner.request('/api/workspace');
+  assert.equal(after.people.find(person => person.id === after.viewer).name, 'Owner');
+  assert.equal(after.people.find(person => person.id === before.viewer).name, 'Updated Member');
+});
+
+test('appearance preferences belong to the signed-in account and reject stale saves', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Appearance', password });
+  assert.equal((await owner.request('/api/workspace')).appearance, null);
+  const input = { theme: 'system', density: 'comfortable', version: 0 };
+  const saved = await owner.request('/api/appearance', 'PATCH', input);
+  assert.deepEqual(saved, { theme: 'system', density: 'comfortable', version: 1, single_key_shortcuts: 1 });
+  await owner.request('/api/appearance', 'PATCH', input, 409);
+  await owner.request('/api/appearance', 'PATCH', { ...input, version: 1, theme: 'unknown' }, 400);
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  assert.equal((await member.request('/api/workspace')).appearance, null);
+  await member.request('/api/appearance', 'PATCH', { theme: 'light', density: 'compact', version: 0 });
+  assert.deepEqual((await owner.request('/api/workspace')).appearance, saved);
+  const disabled = await owner.request('/api/appearance', 'PATCH', { ...input, version: 1, single_key_shortcuts: false });
+  assert.equal(disabled.single_key_shortcuts, 0);
+  const legacy = await owner.request('/api/appearance', 'PATCH', { ...input, version: 2 });
+  assert.equal(legacy.single_key_shortcuts, 0);
+  await owner.request('/api/appearance', 'PATCH', { ...input, version: 3, single_key_shortcuts: 'false' }, 400);
+});
+
+test('account session listing and revocation stay scoped to the signed-in account', async t => {
+  let filename;
+  const address = await startServer(t, path => { filename = path; });
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Sessions', password });
+  const second = client(address);
+  await second.request('/api/sign-in', 'POST', { email: 'owner@example.test', password });
+  const sessions = await owner.request('/api/sessions');
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions.filter(session => session.current).length, 1);
+  assert.ok(sessions.every(session => Object.keys(session).sort().join(',') === 'created_at,current,expires_at,id,last_active_at,user_agent'));
+  assert.ok(sessions.every(session => session.created_at > 0 && session.last_active_at >= session.created_at && typeof session.user_agent === 'string'));
+  const other = sessions.find(session => !session.current);
+  const database = new DatabaseSync(filename);
+  database.prepare('UPDATE sessions SET last_active_at = 1').run();
+  const touched = await owner.request('/api/sessions');
+  assert.ok(touched.find(session => session.current).last_active_at > 1);
+  assert.equal(touched.find(session => !session.current).last_active_at, 1);
+  database.close();
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  await member.request(`/api/sessions/${other.id}`, 'DELETE', {}, 404);
+  await owner.request(`/api/sessions/${sessions.find(session => session.current).id}`, 'DELETE', {}, 409);
+  await owner.request(`/api/sessions/${other.id}`, 'DELETE', {});
+  await second.request('/api/workspace', 'GET', undefined, 401);
+  await second.request('/api/sign-in', 'POST', { email: 'owner@example.test', password });
+  await owner.request('/api/sessions/other', 'DELETE', {});
+  await owner.request('/api/sessions/other', 'DELETE', {});
+  await second.request('/api/workspace', 'GET', undefined, 401);
+  assert.equal((await owner.request('/api/sessions')).length, 1);
+  assert.equal((await member.request('/api/sessions')).length, 1);
+});
+
+test('password changes validate the current password and revoke other sessions atomically', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Passwords', password });
+  const other = client(address);
+  await other.request('/api/sign-in', 'POST', { email: 'owner@example.test', password });
+  const next = 'changed-workspace-password-2026';
+  await owner.request('/api/account/password', 'POST', { current_password: 'incorrect', new_password: next }, 403);
+  await owner.request('/api/account/password', 'POST', { current_password: password, new_password: 'short' }, 400);
+  await other.request('/api/workspace');
+  await owner.request('/api/account/password', 'POST', { current_password: password, new_password: next });
+  await owner.request('/api/workspace');
+  await other.request('/api/workspace', 'GET', undefined, 401);
+  await other.request('/api/sign-in', 'POST', { email: 'owner@example.test', password }, 401);
+  await other.request('/api/sign-in', 'POST', { email: 'owner@example.test', password: next });
+  assert.equal((await owner.request('/api/sessions')).length, 2);
+});
+
+test('bulk self-subscription validates every issue before changing personal follows', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Bulk follows', password });
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const create = team => owner.request('/api/issues', 'POST', { title: 'Follow batch', team_id: team, status_id: `${team}-todo`, priority: 0 }, 201);
+  const a = await create('studio');
+  const b = await create('studio');
+  const hidden = await create('platform');
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const path = '/api/issues/bulk-subscription';
+  await member.request(path, 'PATCH', { ids: [a.id, hidden.id], subscribed: true }, 404);
+  assert.ok(!(await member.request('/api/workspace')).subscriptions.includes(a.id));
+  await member.request(path, 'PATCH', { ids: [a.id, a.id], subscribed: true }, 400);
+  await member.request(path, 'PATCH', { ids: [a.id], subscribed: 'true' }, 400);
+  assert.equal((await member.request(path, 'PATCH', { ids: [a.id, b.id], subscribed: true })).count, 2);
+  let snapshot = await member.request('/api/workspace');
+  assert.ok([a.id, b.id].every(id => snapshot.subscriptions.includes(id)));
+  assert.equal(snapshot.issues.find(issue => issue.id === a.id).updated_at, a.updated_at);
+  await member.request(path, 'PATCH', { ids: [a.id, b.id], subscribed: false });
+  snapshot = await member.request('/api/workspace');
+  assert.ok([a.id, b.id].every(id => !snapshot.subscriptions.includes(id)));
+  const ownerFollows = (await owner.request('/api/workspace')).subscriptions;
+  assert.ok([a.id, b.id].every(id => ownerFollows.includes(id)));
+});
+
+test('releases follow team access, reject stale edits, and keep issues the editor cannot see', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Release Studio', password });
+  const join = async (email, role) => {
+    const person = client(address);
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email, role, team_ids: ['studio'] }, 201);
+    await person.request('/api/invitations/accept', 'POST', { token: invite.token, name: role, password });
+    return person;
+  };
+  const member = await join('member@example.test', 'member');
+  const guest = await join('guest@example.test', 'guest');
+  const issue = team => owner.request('/api/issues', 'POST', { title: 'Ship it', team_id: team, status_id: `${team}-todo`, priority: 0 }, 201);
+  const [shown, hidden] = [await issue('studio'), await issue('platform')];
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const draft = { team_id: 'studio', name: 'Winter release', version: '1.0.0', stage: 'planned', target_date: '2027-01-15', notes: '' };
+  const read = async (actor, id) => (await actor.request('/api/workspace')).releases.find(release => release.id === id);
+
+  await guest.request('/api/releases', 'POST', draft, 403);
+  await member.request('/api/releases', 'POST', { ...draft, team_id: 'platform' }, 404);
+  await member.request('/api/releases', 'POST', { ...draft, stage: 'unknown' }, 400);
+  const { id } = await member.request('/api/releases', 'POST', draft, 201);
+  await member.request('/api/releases', 'POST', draft, 409);
+  assert.equal((await read(guest, id)).name, draft.name);
+
+  await member.request(`/api/releases/${id}/issues`, 'PATCH', { issue_ids: [hidden.id], revision: 1 }, 404);
+  await owner.request(`/api/releases/${id}/issues`, 'PATCH', { issue_ids: [shown.id, hidden.id], revision: 1 });
+  assert.deepEqual((await read(member, id)).issue_ids, [shown.id]);
+  await member.request(`/api/releases/${id}/issues`, 'PATCH', { issue_ids: [], revision: 1 }, 409);
+  await member.request(`/api/releases/${id}/issues`, 'PATCH', { issue_ids: [], revision: 2 });
+  assert.deepEqual((await read(owner, id)).issue_ids, [hidden.id]);
+
+  await member.request(`/api/releases/${id}`, 'PATCH', { ...draft, stage: 'released', revision: 3 });
+  const released = await read(owner, id);
+  assert.ok(released.released_at);
+  await member.request(`/api/releases/${id}`, 'PATCH', { ...draft, stage: 'building', revision: 4 });
+  assert.equal((await read(owner, id)).released_at, null);
+
+  const secret = await owner.request('/api/releases', 'POST', { ...draft, team_id: 'platform' }, 201);
+  assert.equal(await read(member, secret.id), undefined);
+  await member.request(`/api/releases/${secret.id}`, 'DELETE', { revision: 1 }, 404);
+  await guest.request(`/api/releases/${id}`, 'DELETE', { revision: 5 }, 403);
+  await member.request(`/api/releases/${id}`, 'DELETE', { revision: 5 });
+  assert.equal(await read(owner, id), undefined);
+  assert.ok((await owner.request('/api/workspace')).issues.some(item => item.id === hidden.id));
+});
+
+test('issue import previews problems, writes all rows once, and export stays within team access', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Transfer Studio', password });
+  const join = async (email, role) => {
+    const person = client(address);
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email, role, team_ids: ['studio'] }, 201);
+    await person.request('/api/invitations/accept', 'POST', { token: invite.token, name: role, password });
+    return person;
+  };
+  const member = await join('member@example.test', 'member');
+  const guest = await join('guest@example.test', 'guest');
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  const path = '/api/issues/import';
+  const read = async () => (await owner.request('/api/workspace')).issues;
+  const before = (await read()).length;
+  const good = [{ title: 'First imported', status: 'todo', priority: 'high', assignee: 'member', labels: 'Design' }, { title: 'Second imported', due_date: '2027-02-01' }];
+  const bad = [...good, { title: '' }, { title: 'Bad status', status: 'Nowhere' }, { title: 'Bad date', due_date: '1/2/27' }];
+
+  await guest.request(path, 'POST', { team_id: 'studio', rows: good, preview: true }, 403);
+  await member.request(path, 'POST', { team_id: 'platform', rows: good, preview: true }, 404);
+  const preview = await member.request(path, 'POST', { team_id: 'studio', rows: bad, preview: true });
+  assert.equal(preview.invalid, 3);
+  assert.deepEqual(preview.rows.filter(row => row.error).map(row => row.line), [4, 5, 6]);
+  const key = randomUUID();
+  await member.request(path, 'POST', { team_id: 'studio', rows: bad, key }, 409);
+  await member.request(path, 'POST', { team_id: 'studio', rows: good }, 400);
+  assert.equal((await read()).length, before);
+
+  assert.deepEqual(await member.request(path, 'POST', { team_id: 'studio', rows: good, key }), { imported: 2 });
+  assert.equal((await member.request(path, 'POST', { team_id: 'studio', rows: good, key })).repeated, true);
+  const issues = await read();
+  assert.equal(issues.length, before + 2);
+  assert.deepEqual(issues.slice(0, 2).map(issue => issue.title), ['First imported', 'Second imported']);
+  assert.equal(issues[0].priority, 2);
+  assert.ok(issues[0].assignee_id);
+
+  const csv = await (await member.file('/api/issues/export')).text();
+  assert.match(csv, /"First imported".*"High","member".*"Design"/);
+  assert.doesNotMatch(csv, /"PLT-/);
+  assert.match(await (await owner.file('/api/issues/export')).text(), /"PLT-/);
+});
+
+test('automations respect team ownership, run once per event, avoid loops, and report failures', { timeout: 25_000 }, async t => {
+  let filename;
+  const address = await startServer(t, file => { filename = file; });
+  const owner = client(address);
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Automation Studio', password });
+  const member = client(address);
+  const invite = await owner.request('/api/settings/invitations', 'POST', { email: 'member@example.test', role: 'member', team_ids: ['studio'] }, 201);
+  await member.request('/api/invitations/accept', 'POST', { token: invite.token, name: 'Member', password });
+  const read = () => owner.request('/api/workspace');
+  const start = await read();
+  const memberId = start.people.find(person => person.name === 'Member').id;
+  const status = category => start.statuses.find(item => item.team_id === 'studio' && item.category === category).id;
+  const none = { status_id: null, priority: null, label_id: null };
+  const rule = (trigger, conditions, actions, name = trigger) => ({ team_id: 'studio', name, trigger, conditions: { ...none, title: '', ...conditions }, actions: { ...none, assignee_id: null, comment: '', ...actions } });
+  const save = async (...args) => (await owner.request('/api/automations', 'POST', rule(...args), 201)).id;
+  const issue = async id => (await read()).issues.find(item => item.id === id);
+  const create = (title, fields = {}) => owner.request('/api/issues', 'POST', { title, team_id: 'studio', status_id: 'studio-todo', priority: 0, ...fields }, 201);
+
+  await member.request('/api/automations', 'POST', rule('created', {}, { priority: 1 }), 404);
+  await owner.request('/api/automations', 'POST', rule('created', {}, {}), 400);
+  await owner.request('/api/automations', 'POST', rule('created', {}, { status_id: 'platform-todo' }), 400);
+  assert.deepEqual((await member.request('/api/workspace')).automations, []);
+
+  const urgent = await save('created', { title: 'OUTAGE' }, { priority: 1, assignee_id: memberId, comment: 'Check the status page.' });
+  assert.equal((await create('Routine work')).priority, 0);
+  const outage = await create('Login outage');
+  assert.equal(outage.priority, 1);
+  assert.equal(outage.assignee_id, memberId);
+  let state = await read();
+  assert.ok(state.activity.some(entry => entry.issue_id === outage.id && entry.actor_id === 'issue-rules' && entry.body === 'Check the status page.'));
+  assert.ok((await member.request('/api/workspace')).inbox.some(notice => notice.issue_id === outage.id));
+
+  // Two rules that undo each other must not run in a loop.
+  await save('status', { status_id: status('started') }, { status_id: status('completed') }, 'Finish');
+  await save('status', { status_id: status('completed') }, { status_id: status('started') }, 'Reopen');
+  const moved = await owner.request(`/api/issues/${outage.id}`, 'PATCH', { status_id: status('started') });
+  assert.equal(moved.status_id, status('completed'));
+  state = await read();
+  assert.equal(state.automationRuns.filter(run => run.issue_id === outage.id).length, 2);
+
+  await owner.request(`/api/automations/${urgent}`, 'PATCH', { enabled: false, version: 9 }, 409);
+  await owner.request(`/api/automations/${urgent}`, 'PATCH', { enabled: false, version: 1 });
+  assert.equal((await create('Another outage')).priority, 0);
+
+  // A rule whose assignee lost access fails visibly and leaves the issue as it was.
+  const broken = await save('created', { title: 'handoff' }, { priority: 2, assignee_id: memberId });
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: [] });
+  const handoff = await create('Design handoff');
+  assert.equal(handoff.priority, 0);
+  assert.match((await read()).automationRuns.find(run => run.automation_id === broken).error, /assignee/i);
+
+  const late = await create('Late work', { due_date: '2026-01-02' });
+  const overdue = await save('overdue', { title: 'late' }, { priority: 1 });
+  const sweep = () => {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `const server = await import(${JSON.stringify(new URL('../server.mjs', import.meta.url).href)});
+      server.maintainAutomations(); process.exit(0);`], { env: { ...process.env, RELAY_DB: filename, PORT: '0' }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  sweep();
+  sweep();
+  assert.equal((await issue(late.id)).priority, 1);
+  assert.equal((await read()).automationRuns.filter(run => run.automation_id === overdue).length, 1);
+
+  await owner.request(`/api/automations/${overdue}`, 'DELETE', { version: 1 });
+  assert.equal((await read()).automations.some(item => item.id === overdue), false);
+});
+
+test('saved project and initiative views keep nested filters and protect the resources inside them', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  const password = 'A local test passphrase';
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Planning filters', password });
+  for (const [actor, name, role] of [[member, 'member', 'member'], [guest, 'guest', 'guest']]) {
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email: `${name}@example.test`, role, team_ids: ['studio'] }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token: invite.token, name, password });
+  }
+  const is = (field, ...values) => ({ field, op: 'is', values });
+  const any = (...rules) => ({ match: 'any', rules });
+  const all = (...rules) => ({ match: 'all', rules });
+  const save = (scope, rules, status = 201, more = { visibility: 'workspace' }) => owner.request('/api/views', 'POST', { name: 'Nested', config: { scope, display: {}, filters: { priority: '1', rules } }, ...more }, status);
+  const studio = { visibility: 'team', share_team_id: 'studio' };
+  const find = async (actor, id) => (await actor.request('/api/workspace')).views.find(view => view.id === id);
+
+  // Project views.
+  const statuses = '/api/settings/project-statuses';
+  const { id: status } = await owner.request(statuses, 'POST', { name: 'In delivery', category: 'started', color: 'purple' }, 201);
+  const { id: later } = await owner.request(statuses, 'POST', { name: 'Shipping', category: 'started', color: 'green' }, 201);
+  const rules = all(is('status', status, 'Planned'), any(is('lead', 'me', 'none'), { field: 'label', op: 'not', values: ['none'] }, is('initiative', 'none'), is('target', 'overdue')));
+  const saved = await save('projects', rules, 201, studio);
+  assert.deepEqual((await find(member, saved.id)).config.filters, { priority: '1', rules });
+  assert.ok(await find(guest, saved.id));
+  for (const invalid of [null, [], all(), all(is('assignee', 'me')), all(is('status', 'missing')), all(is('health', 'great')), all(is('target', 'week'))]) await save('projects', invalid, 400);
+
+  const platform = await save('projects', any(all(is('team', 'platform'))), 201, studio);
+  assert.ok(await find(member, platform.id));
+  assert.equal(await find(guest, platform.id), undefined);
+  const { id: initiative } = await owner.request('/api/initiatives', 'POST', { name: 'Platform goals', status: 'Active', team_id: 'platform' }, 201);
+  const linked = await save('projects', any(is('initiative', initiative)));
+  const goals = await save('initiatives', all(is('status', 'Active', 'Planned'), any(is('team', 'platform'), is('owner', 'me'))));
+  assert.ok(await find(member, linked.id));
+  assert.ok(await find(member, goals.id));
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  for (const view of [platform, linked, goals]) assert.equal(await find(member, view.id), undefined);
+  assert.ok(await find(member, saved.id));
+
+  // People outside a guest's teams stay hidden.
+  const { people } = await owner.request('/api/workspace');
+  const outside = await owner.request('/api/settings/invitations', 'POST', { email: 'outside@example.test', role: 'member', team_ids: [] }, 201);
+  await client(address).request('/api/invitations/accept', 'POST', { token: outside.token, name: 'Outside', password });
+  const hidden = (await owner.request('/api/workspace')).people.find(person => !people.some(known => known.id === person.id));
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: people.filter(person => ['member', 'guest'].includes(person.name)).map(person => person.id) });
+  const personal = await save('projects', all(is('member', hidden.id)), 201, studio);
+  assert.ok(await find(member, personal.id));
+  assert.equal(await find(guest, personal.id), undefined);
+
+  // Initiative views.
+  for (const invalid of [all(is('member', 'me')), all(is('status', 'Todo')), all(is('favorite', 'no'))]) await save('initiatives', invalid, 400);
+
+  // Replacing a project status updates nested conditions.
+  const replacement = `${statuses}/${status}/replacement`;
+  const input = { replacement_id: later, version: 1 };
+  const impact = await owner.request(replacement, 'POST', input);
+  assert.equal(impact.views, 1);
+  await owner.request(replacement, 'PATCH', { ...input, revision: impact.revision });
+  const updated = await find(owner, saved.id);
+  assert.deepEqual(updated.config.filters.rules.rules[0].values, [later, 'Planned']);
+  assert.equal(updated.version, saved.version + 1);
+});
+
+test('saved issue views keep nested filters and protect the resources inside them', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  const password = 'A local test passphrase';
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Nested filters', password });
+  for (const [actor, name, role] of [[member, 'member', 'member'], [guest, 'guest', 'guest']]) {
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email: `${name}@example.test`, role, team_ids: ['studio'] }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token: invite.token, name, password });
+  }
+  const is = (field, ...values) => ({ field, op: 'is', values });
+  const config = (rules, scope = 'issues') => ({ scope, layout: 'list', tab: 'all', filters: { priority: '1', rules } });
+  const save = (rules, status = 201, more = {}, scope) => owner.request('/api/views', 'POST', { name: 'Nested', config: config(rules, scope), ...more }, status);
+  const find = async (actor, id) => (await actor.request('/api/workspace')).views.find(view => view.id === id);
+
+  const rules = { match: 'all', rules: [is('status', 'Todo', 'In progress'),
+    { match: 'any', rules: [is('assignee', 'me', 'none'), { field: 'project', op: 'not', values: ['none', 'reliability'] }] }] };
+  const saved = await save(rules, 201, { visibility: 'workspace' });
+  assert.deepEqual((await find(owner, saved.id)).config.filters, { priority: '1', rules });
+  assert.deepEqual((await find(member, saved.id)).config.filters.rules, rules);
+
+  for (const invalid of [null, 'all', [], { match: 'all', rules: [] }, is('status', 'Todo'), { match: 'none', rules: [is('status', 'Todo')] },
+    { match: 'all', rules: [is('status')] }, { match: 'all', rules: [is('status', 'Todo', 'Todo')] }, { match: 'all', rules: [is('sort', 'title')] },
+    { match: 'all', rules: [is('priority', '9')] }, { match: 'all', rules: [{ ...is('status', 'Todo'), extra: true }] },
+    { match: 'all', rules: [{ match: 'all', rules: [{ match: 'all', rules: [{ match: 'all', rules: [is('status', 'Todo')] }] }] }] },
+    { match: 'all', rules: Array.from({ length: 51 }, () => is('status', 'Todo')) }]) await save(invalid, 400);
+
+  // Nested resources follow the same access rules as quick filters.
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  assert.equal(await find(member, saved.id), undefined);
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'workspace', member_ids: [] });
+  assert.ok(await find(member, saved.id));
+  const platform = await save({ match: 'any', rules: [is('team', 'platform')] }, 201, { visibility: 'team', share_team_id: 'studio' });
+  assert.ok(await find(member, platform.id));
+  assert.equal(await find(guest, platform.id), undefined);
+
+  // A cycle used inside a nested filter counts as referenced.
+  const removal = () => owner.request('/api/cycles/studio-14/removal');
+  assert.equal((await removal()).referenced, false);
+  await save({ match: 'all', rules: [{ match: 'any', rules: [is('cycle', 'studio-14')] }] });
+  assert.equal((await removal()).referenced, true);
+
+  // Replacing a status updates nested conditions, by name only where the view has one team.
+  const status = await owner.request('/api/settings/teams/studio/statuses', 'POST', { name: 'Ready', category: 'unstarted' }, 201);
+  const exact = await save({ match: 'all', rules: [{ match: 'any', rules: [is('status', `id:${status.id}`, 'id:studio-todo')] }] });
+  const named = await save({ match: 'all', rules: [is('status', 'Ready')] }, 201, {}, 'team/studio');
+  const shared = await save({ match: 'all', rules: [is('status', 'Ready')] });
+  await owner.request(`/api/settings/teams/studio/statuses/${status.id}`, 'DELETE', { replacement_id: 'studio-todo' });
+  assert.deepEqual((await find(owner, exact.id)).config.filters.rules.rules[0].rules[0].values, ['id:studio-todo']);
+  assert.deepEqual((await find(owner, named.id)).config.filters.rules.rules[0].values, ['id:studio-todo']);
+  assert.deepEqual((await find(owner, shared.id)).config.filters.rules.rules[0].values, ['Ready']);
+  assert.equal((await find(owner, exact.id)).version, exact.version + 1);
 });

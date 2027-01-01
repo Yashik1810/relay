@@ -1,7 +1,7 @@
 import { all, one, run, transaction } from './db.mjs';
 import { notifyAssignment, notifySubscribers } from './notifications.mjs';
 import { activeCycleStatus, hasRolledOver } from './planning.mjs';
-import { canSeeTeam, nextIssueTimestamp, recordActivity, teamReviewer } from './workspace.mjs';
+import { canSeeTeam, requireActiveTeam, nextIssueTimestamp, recordActivity, teamReviewer } from './workspace.mjs';
 import { assert, snoozeDeadline, snoozeUntil, string } from './validation.mjs';
 import { defaultIssueStatus } from './workflow.mjs';
 import { changeDuplicate } from './duplicates.mjs';
@@ -48,6 +48,7 @@ export function reviewTriage(actor, issueId, input) {
   return transaction(() => {
     const issue = one('SELECT * FROM issues WHERE (id = ? OR identifier = ?) AND deleted_at IS NULL', issueId, issueId);
     assert(issue && canSeeTeam(actor, issue.team_id), 'Issue not found.', 404);
+    requireActiveTeam(issue.team_id);
     assert(teamReviewer(actor, issue.team_id), 'Only team reviewers can process this issue.', 403);
     const intake = triageStatus(issue.team_id);
     assert(intake && issue.status_id === intake.id && !issue.archived_at, 'This issue is no longer in triage.', 409);
