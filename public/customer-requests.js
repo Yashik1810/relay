@@ -1,4 +1,6 @@
 import { escape, relayMark } from './accounts.js';
+import { customerStatuses } from './customer-fields.js';
+import { customerLink, customerRows, customerSortOptions } from './customers.js';
 
 const statuses = { new: 'In Triage', open: 'Open', resolved: 'Resolved', closed: 'Closed', unavailable: 'Tracking unavailable' };
 const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
@@ -29,10 +31,6 @@ function issueLink(issue) {
   return `<a href="#issues?issue=${encodeURIComponent(issue.identifier)}">${escape(issue.identifier)} · ${escape(issue.title)}</a>`;
 }
 
-function countText(count) {
-  return `${count} ${count === 1 ? 'request' : 'requests'}`;
-}
-
 const option = (id, name, chosen) => `<option value="${escape(id)}"${id === chosen ? ' selected' : ''}>${escape(name)}</option>`;
 
 export function requestRows(state, teams, filters) {
@@ -57,31 +55,22 @@ export function requestRows(state, teams, filters) {
     <p>${state.requests.length ? 'Try another filter or search.' : 'Requests you submit or review will appear here.'}</p></div>`;
 }
 
-export function requestDirectory(state, teams, filters, tab) {
-  const reviewers = teams.filter(team => team.is_team_member);
-  const accountControls = reviewers.length > 0 || state.customers.length > 0;
+export function requestDirectory(state, workspace, filters, tab) {
+  const { teams } = workspace;
+  const canAdd = workspace.role !== 'guest' || teams.some(team => team.is_team_member);
+  const customerTabs = canAdd || workspace.customers.length > 0;
   const archived = tab === 'archived-accounts';
   const accountsTab = archived || tab === 'accounts';
   const tabs = `<nav class="tabs" aria-label="Customer requests">
     <a class="tab ${accountsTab ? '' : 'current'}" href="#requests"${accountsTab ? '' : ' aria-current="page"'}>Requests</a>
-    ${accountControls ? `<a class="tab ${tab === 'accounts' ? 'current' : ''}" href="#requests?tab=accounts"${tab === 'accounts' ? ' aria-current="page"' : ''}>Accounts</a>
-      <a class="tab ${archived ? 'current' : ''}" href="#requests?tab=archived-accounts"${archived ? ' aria-current="page"' : ''}>Archived accounts</a>` : ''}</nav>`;
-  if (accountsTab && accountControls) {
-    const names = new Map(teams.map(team => [team.id, team.name]));
-    const counts = new Map();
-    for (const item of state.requests) if (item.customer_id) counts.set(item.customer_id, (counts.get(item.customer_id) || 0) + 1);
-    const accounts = state.customers.filter(item => Boolean(item.archived_at) === archived);
-    return `<div class="tracker-bar customer-toolbar">${tabs}${!archived && reviewers.length ? '<button type="button" class="button primary compact" data-action="create-customer-account">New customer account</button>' : ''}</div>
-      ${accounts.length ? `<ul class="customer-rows settings-list">${accounts.map(item => `<li>
-        <div class="settings-identity"><strong>${escape(item.name)}</strong><span>${escape(names.get(item.team_id))}${item.notes ? ' · ' + escape(item.notes) : ''}</span></div>
-        <div class="settings-actions">${item.website ? `<a class="button compact" href="${escape(item.website)}" rel="noreferrer" target="_blank">Website</a>` : ''}
-          <button type="button" class="button compact" data-action="filter-customer-account" data-id="${item.id}">${countText(counts.get(item.id) || 0)}</button>
-          ${archived ? '' : `<button type="button" class="button compact" data-action="edit-customer-account" data-id="${item.id}" aria-label="Edit ${escape(item.name)}">Edit</button>`}
-          <button type="button" class="button compact" data-action="change-customer-account-lifecycle" data-id="${item.id}"
-            aria-label="${archived ? 'Restore' : 'Archive'} ${escape(item.name)}">${archived ? 'Restore' : 'Archive'}</button></div></li>`).join('')}</ul>`
-        : archived ? '<div class="empty"><strong>No archived customer accounts</strong></div>'
-          : '<div class="empty"><strong>No customer accounts</strong><p>Create an account to group requests from the same customer.</p></div>'}`;
-  }
+    ${customerTabs ? `<a class="tab ${tab === 'accounts' ? 'current' : ''}" href="#requests?tab=accounts"${tab === 'accounts' ? ' aria-current="page"' : ''}>Customers</a>
+      <a class="tab ${archived ? 'current' : ''}" href="#requests?tab=archived-accounts"${archived ? ' aria-current="page"' : ''}>Archived customers</a>` : ''}</nav>`;
+  if (accountsTab && customerTabs) return `<div class="tracker-bar customer-toolbar">${tabs}<div class="customer-filters">
+    <input type="search" data-request-filter="accountQuery" value="${escape(filters.accountQuery)}" placeholder="Search customers…" aria-label="Search customers">
+    <select data-request-filter="accountStatus" aria-label="Customer status">${option('', 'All statuses', filters.accountStatus)}${customerStatuses.map(item => option(item.id, item.name, filters.accountStatus)).join('')}</select>
+    <select data-request-filter="accountSort" aria-label="Sort customers">${customerSortOptions.map(item => option(item.id, item.name, filters.accountSort)).join('')}</select>
+    ${!archived && canAdd ? '<button type="button" class="button primary compact" data-action="create-customer-account">New customer</button>' : ''}</div></div>
+    <div id="customer-account-results">${customerRows(workspace, filters, archived)}</div>`;
   return `<div class="tracker-bar customer-toolbar">${tabs}<div class="customer-filters">
     <input type="search" data-request-filter="query" value="${escape(filters.query)}" placeholder="Search requests…" aria-label="Search requests">
     <select data-request-filter="team" aria-label="Request team">${option('', 'All teams', filters.team)}${teams.map(team => option(team.id, team.name, filters.team)).join('')}</select>
@@ -118,7 +107,7 @@ export function requestDetail(item, team, customer, draft) {
       <div><dt>Team</dt><dd>${escape(team?.name || '')}</dd></div>
       <div><dt>Source</dt><dd>${escape(item.form_name)} · ${item.channel === 'shared_link' ? 'Shared link' : 'Workspace form'}</dd></div>
       <div><dt>Submitted</dt><dd>${format.format(new Date(item.submitted_at))}</dd></div>
-      ${customer ? `<div><dt>Customer</dt><dd>${escape(customer.name)}${customer.archived_at ? ' · Archived' : ''}</dd></div>` : ''}
+      ${customer ? `<div><dt>Customer</dt><dd><a href="${customerLink(customer.id)}">${escape(customer.name)}</a>${customer.archived_at ? ' · Archived' : ''}</dd></div>` : ''}
       ${contact ? `<div><dt>Submitted contact</dt><dd>${contact}</dd></div>` : ''}
       ${item.response_target ? `<div><dt>First response deadline</dt><dd>${responseBadge(item.response_target, true)}</dd></div>` : ''}
       ${item.resolution_target ? `<div><dt>Resolution deadline</dt><dd>${responseBadge(item.resolution_target, true, 'resolution')}</dd></div>` : ''}

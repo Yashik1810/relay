@@ -41,6 +41,15 @@ export function commentRecord(comment) {
     created_at: comment.created_at, edited_at: comment.edited_at, url: link(`#issues?issue=${encodeURIComponent(issue.identifier)}`) };
 }
 
+export function customerRecord(customer) {
+  return { id: customer.id, name: customer.name, status: customer.status, tier: customer.tier, revenue: customer.revenue, size: customer.size,
+    owner: personRecord(customer.owner_id), website: customer.website, team: customer.team_id ? teamRecord(customer.team_id) : null, archived_at: customer.archived_at, url: link(`#requests/customer/${customer.id}`) };
+}
+
+export function customerNeedRecord(need) {
+  return { id: need.id, customer: reference('customer_accounts', need.customer_id), body: need.body, important: Boolean(need.important), creator: personRecord(need.creator_id), created_at: need.created_at, updated_at: need.updated_at };
+}
+
 export function projectCommentRecord(comment) {
   return { id: comment.id, project: reference('projects', comment.project_id), body: comment.body, author: personRecord(comment.author_id), reply_to_id: comment.reply_to_id,
     quote: comment.quote, resolved_at: comment.resolved_at, resolved_by: personRecord(comment.resolved_by_id), created_at: comment.created_at,

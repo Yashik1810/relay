@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { customerStatuses } from './public/customer-fields.js';
 import { externalUrl } from './validation.mjs';
 
 const endpoint = 'https://api.linear.app/graphql';
@@ -37,6 +38,8 @@ export const collections = [
     ${ref('owner')} ${ref('creator')} ${ref('leadTeam')} ${ref('parentInitiative')} ${links('links')}`],
   ['initiativeToProjects', 100, `id archivedAt ${ref('initiative')} ${ref('project')}`],
   ['initiativeUpdates', 50, `id body health createdAt updatedAt archivedAt ${ref('initiative')} ${ref('user')}`],
+  ['customers', 50, `id name domains revenue size archivedAt status { name } tier { displayName } ${ref('owner')}`],
+  ['customerNeeds', 50, `id body priority createdAt updatedAt archivedAt ${ref('customer')} ${ref('issue')} ${ref('creator')}`],
   ['documents', 20, `id title content createdAt updatedAt archivedAt trashed ${ref('creator')} ${ref('owner')} ${ref('project')} ${ref('initiative')}
     ${ref('team')} issue { id team { id } } cycle { id team { id } } ${ref('parentDocument')} ${ref('personalUser')}`],
 ];
@@ -379,6 +382,28 @@ export function loadWorkspace(db, source, { dryRun = false } = {}) {
       if (!initiatives.has(update.initiative?.id) || update.archivedAt) continue;
       put('initiative_activity', { update_key: update.id, initiative_id: update.initiative.id, author_id: author(update.user), health: healths[update.health], body: update.body, created_at: update.createdAt, updated_at: update.updatedAt }, { key: 'update_key' });
       count('initiative updates');
+    }
+
+    // Snapshots saved by earlier versions have no customers.
+    const customers = new Set();
+    for (const customer of source.customers || []) {
+      const name = clip(customer.name, 120);
+      if (one('SELECT id FROM customer_accounts WHERE team_id IS NULL AND name = ? COLLATE NOCASE AND id <> ?', name, customer.id)) { note('customers with a name Relay already uses, left out'); continue; }
+      const status = customer.status?.name.toLowerCase();
+      if (!customerStatuses.some(item => item.id === status)) note('customers with a status Relay doesn’t have, added as Active');
+      const website = customer.domains?.[0] ? URL.parse(`https://${customer.domains[0]}`)?.href : null;
+      const known = one('SELECT website, notes FROM customer_accounts WHERE id = ?', customer.id);
+      put('customer_accounts', { id: customer.id, team_id: null, name, website: website || known?.website || null, notes: known?.notes || '', status: customerStatuses.some(item => item.id === status) ? status : 'active',
+        tier: clip(customer.tier?.displayName, 40) || null, revenue: customer.revenue ?? null, size: customer.size == null ? null : Math.round(customer.size), owner_id: person(customer.owner), archived_at: customer.archivedAt || null }, { bump: 'version' });
+      customers.add(customer.id);
+      count('customers');
+    }
+    for (const need of source.customerNeeds || []) {
+      if (need.archivedAt) continue;
+      if (!customers.has(need.customer?.id) || !issues.has(need.issue?.id)) { note('customer requests without an imported issue, left out'); continue; }
+      put('customer_needs', { id: need.id, customer_id: need.customer.id, issue_id: need.issue.id, body: need.body || '', important: Number(need.priority > 0), creator_id: author(need.creator),
+        created_at: need.createdAt, updated_at: need.updatedAt }, { bump: 'version' });
+      count('customer requests');
     }
 
     const documents = new Map(live(source.documents, 'documents').map(document => [document.id, document]));

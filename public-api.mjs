@@ -1,5 +1,6 @@
-import { all, one } from './db.mjs';
-import { commentRecord, issueRecord, personRecord, projectCommentRecord, projectRecord, projectVisible } from './api-records.mjs';
+import { all, one, transaction } from './db.mjs';
+import { commentRecord, customerNeedRecord, customerRecord, issueRecord, personRecord, projectCommentRecord, projectRecord, projectVisible } from './api-records.mjs';
+import { changeCustomerNeed, visibleCustomers } from './customers.mjs';
 import { assert } from './validation.mjs';
 import { projectDiscussion } from './project-comments.mjs';
 import { projectTeamIds, visibleTeams } from './workspace.mjs';
@@ -142,6 +143,20 @@ export function handlePublicApi({ actor, access }, method, path, search, input, 
       only(input, ['body', 'reply_to_id']);
       const { issue, activityId } = issues.comment(actor, id, input);
       return { status: 201, body: { data: commentRecord(one('SELECT * FROM activity WHERE id = ?', activityId)) }, teams: [issue.team_id] };
+    }
+    case 'GET customers': return { body: everything(visibleCustomers(actor).map(customerRecord)) };
+    case 'GET issues/:id/requests': {
+      const issue = issues.find(actor, id);
+      const customers = new Set(actor.role === 'guest' ? [] : visibleCustomers(actor).map(customer => customer.id));
+      return { body: everything(all('SELECT * FROM customer_needs WHERE issue_id = ? ORDER BY created_at, rowid', issue.id).filter(need => customers.has(need.customer_id)).map(customerNeedRecord)) };
+    }
+    case 'POST issues/:id/requests': {
+      only(input, ['customer_id', 'body', 'important']);
+      return transaction(() => {
+        const issue = issues.active(actor, id);
+        const created = changeCustomerNeed(actor, issue, input);
+        return { status: 201, body: { data: customerNeedRecord(one('SELECT * FROM customer_needs WHERE id = ?', created)) }, teams: [issue.team_id] };
+      });
     }
     default: return assert(false, 'Not found. The API reference in API.md lists every address.', 404);
   }

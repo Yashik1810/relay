@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { all, now, one, run, transaction } from './db.mjs';
 import { canSeeTeam, recordActivity, teamReviewer, visibleTeams } from './workspace.mjs';
-import { assert, externalUrl, string } from './validation.mjs';
+import { assert, string } from './validation.mjs';
+import { visibleCustomers } from './customers.mjs';
 import { recordRequestResponse, requestDeadline, requestResolutionDeadline } from './request-sla.mjs';
 
 const requestSelect = `SELECT sub.form_id, sub.request_id, sub.channel, sub.submitter_id, sub.submitted_at, sub.issue_id,
@@ -98,7 +99,7 @@ export function listCustomerRequests(actor) {
     const original = viewableIssue(actor, row.issue_id);
     if (original) requests.push({ ...summarize(actor, row, reviewing.has(row.team_id), original), unread: unread.has(`${row.form_id}/${row.request_id}`) });
   }
-  const customers = all('SELECT * FROM customer_accounts ORDER BY name COLLATE NOCASE, id').filter(customer => reviewing.has(customer.team_id));
+  const customers = visibleCustomers(actor);
   return { requests, customers };
 }
 
@@ -183,8 +184,8 @@ export function setCustomerRequestLinks(actor, formId, id, input) {
     const account = Object.hasOwn(input, 'customer_id') ? input.customer_id : row.customer_id;
     const target = Object.hasOwn(input, 'issue_id') ? input.issue_id : row.target_issue_id;
     assert(account === row.customer_id || account === null || typeof account === 'string' && one(
-      'SELECT id FROM customer_accounts WHERE id = ? AND team_id = ? AND archived_at IS NULL', account, row.team_id),
-      'Choose an active customer account from the original team.');
+      'SELECT id FROM customer_accounts WHERE id = ? AND (team_id = ? OR team_id IS NULL AND ?) AND archived_at IS NULL', account, row.team_id, Number(actor.role !== 'guest')),
+      'Choose an active customer from the workspace or the original team.');
     if (target !== row.target_issue_id && target !== null) {
       const issue = typeof target === 'string' && viewableIssue(actor, target);
       assert(issue && !issue.archived_at && issue.id !== original.id, 'Choose another active issue you can access.');
@@ -196,33 +197,5 @@ export function setCustomerRequestLinks(actor, formId, id, input) {
       target_issue_id = excluded.target_issue_id, target_linked_at = excluded.target_linked_at, version = customer_request_links.version + 1`, formId, id, account, target, started);
     if (row.target_issue_id !== target) recordActivity(original.id, actor.id, target ? 'linked this request to a tracking issue' : 'removed the tracking issue link');
     return { version: row.version + 1, teamId: row.team_id };
-  });
-}
-
-export function saveCustomerAccount(actor, teamId, id, input) {
-  assert(canSeeTeam(actor, teamId), 'Team not found.', 404);
-  assert(teamReviewer(actor, teamId), 'Only team reviewers can manage customer accounts.', 403);
-  return transaction(() => {
-    const account = id && one('SELECT * FROM customer_accounts WHERE team_id = ? AND id = ?', teamId, id);
-    assert(!id || account, 'Customer account not found.', 404);
-    assert(!account || account.version === input.version, 'This customer changed. Reload it before saving again.', 409);
-    if (Object.hasOwn(input, 'archived')) {
-      assert(account && typeof input.archived === 'boolean', 'Choose whether to archive this account.');
-      if (Boolean(account.archived_at) === input.archived) return { id, version: account.version };
-      run('UPDATE customer_accounts SET archived_at = ?, version = version + 1 WHERE id = ?', input.archived ? now() : null, id);
-      return { id, version: account.version + 1 };
-    }
-    assert(!account?.archived_at, 'Restore this customer account before editing it.', 409);
-    const name = string(input.name, 120, 'Customer name');
-    const notes = string(input.notes ?? '', 2000, 'Notes', false);
-    const website = input.website ? externalUrl(input.website) : null;
-    assert(!one('SELECT id FROM customer_accounts WHERE team_id = ? AND id <> ? AND name = ? COLLATE NOCASE', teamId, id || '', name),
-      'This team already has a customer account with that name.', 409);
-    if (account) run('UPDATE customer_accounts SET name = ?, website = ?, notes = ?, version = version + 1 WHERE id = ?', name, website, notes, id);
-    else {
-      id = randomUUID();
-      run('INSERT INTO customer_accounts(id, team_id, name, website, notes) VALUES (?, ?, ?, ?, ?)', id, teamId, name, website, notes);
-    }
-    return { id, version: (account?.version ?? 0) + 1 };
   });
 }

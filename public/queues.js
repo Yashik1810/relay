@@ -3,12 +3,12 @@ import { icon } from './icons.js';
 import { responseBadge } from './customer-requests.js';
 
 const noticeLabels = { assigned: 'assigned this issue to you', comment: 'commented', mention: 'mentioned you', reply: 'replied in your thread',
-  completed: 'completed this issue', canceled: 'canceled this issue', auto_closed: 'closed this issue', auto_archived: 'archived this issue',
+  completed: 'completed this issue', canceled: 'canceled this issue', auto_closed: 'closed this issue', auto_archived: 'archived this issue', customer_request: 'added a customer request',
   document_mention: 'mentioned you in a document', document_comment_mention: 'mentioned you in a document comment', document_reply: 'replied in your document thread', project_update: 'posted a project update',
   project_comment: 'commented on this project', project_comment_mention: 'mentioned you in a project comment', project_comment_reply: 'replied in your project thread',
   initiative_update: 'posted an initiative update', saved_view_change: 'updated a saved view' };
 const noticeMarks = { assigned: 'external', comment: 'comment', reply: 'comment', completed: 'check', canceled: 'close', auto_closed: 'close',
-  auto_archived: 'archive', project_update: 'project', project_comment: 'comment', project_comment_reply: 'comment', initiative_update: 'initiative', saved_view_change: 'views' };
+  auto_archived: 'archive', customer_request: 'team', project_update: 'project', project_comment: 'comment', project_comment_reply: 'comment', initiative_update: 'initiative', saved_view_change: 'views' };
 const deadlineNotices = { response_due_soon: 'First response due soon', response_overdue: 'First response overdue',
   resolution_due_soon: 'Resolution due soon', resolution_overdue: 'Resolution overdue' };
 const viewChangeLabels = { name: 'renamed this view', settings: 'changed this view’s settings', name_and_settings: 'renamed this view and changed its settings' };

@@ -23,6 +23,8 @@ import { dayValue, dependencyConflict, disconnectRoadmap, initiativeDetail, init
 import { currentUserFilter, defaultProjectStatus, initiativeDirectorySettings, planningViewMenu, projectBoardGroups, projectColorOptions, projectDependencyFilters, projectDirectorySettings, projectIconOptions, projectLabelChoiceKey, projectLabelGroupId, projectLabelGroupKey, projectListColumns, projectSorts, projectStatusCategories, projectViewFilters, projectViewScope, resolvePersonFilter, roadmapScales } from './planning-views.js';
 import { documentAutosave, documentDetail, documentDirectory, documentDirectoryRows, documentFields, documentGroup, documentIcons, documentLocation, documentScopeName } from './documents.js';
 import { intakeBuilder, intakeDirectory, intakeFormLink, intakeSettingsLink, intakeTeamLink, manageIntakePage, readIntakeBuilder, rebuildIntakeFields, requestPage, syncResponseFields, updateIntakeBuilderPreview } from './intake.js';
+import { customerRequestFilters, customerSorts, customerStatuses } from './customer-fields.js';
+import { customerBadge, customerDetail, customerRows, customerTiers, issueCustomerSection, issueCustomers } from './customers.js';
 import { followupLink, publicFollowupPage, requestDetail, requestDirectory, requestLink, requestRows, responseBadge, trackingIssueOptions } from './customer-requests.js';
 import { notificationEvents } from './notification-events.js';
 import { matchesTerms, matchesSearchOperator, matchesWorkspaceSearch, searchTerms, workspaceSearchQuery } from './search-query.js';
@@ -87,7 +89,8 @@ let intakeManagement;
 let customerPage;
 let publicFollowup;
 let customerMessage;
-const customerFilters = { query: '', team: '', account: '', status: '', response: '', resolution: '' };
+const noCustomerFilters = { query: '', team: '', account: '', status: '', response: '', resolution: '', accountQuery: '', accountStatus: '', accountSort: 'name' };
+const customerFilters = { ...noCustomerFilters };
 let collapsedGroups = new Set();
 let scope;
 let lastTeamIssueRoute;
@@ -1511,6 +1514,10 @@ async function submitInsightDashboard(form) {
 }
 
 function showCustomerPage(container, formId, requestId) {
+  if (formId === 'customer') {
+    container.innerHTML = customerDetail(get('customers', requestId), data, { issueHref: issue => issueLink(issue, scope), statusIcon: issueStatusIcon, renderMarkdown, canEditIssue: canEditNeeds });
+    return;
+  }
   const path = '/api/customer-requests';
   const detail = Boolean(formId && requestId);
   if (!customerPage) {
@@ -1532,7 +1539,7 @@ function showCustomerPage(container, formId, requestId) {
   if (error) container.innerHTML = empty('Customer requests unavailable', error);
   else if (!directory) container.innerHTML = '<p class="settings-loading" role="status">Loading customer requests…</p>';
   else if (item) container.innerHTML = requestDetail(item, get('teams', item.team_id), directory.customers.find(customer => customer.id === item.customer_id), customerMessage?.body);
-  else container.innerHTML = requestDirectory(directory, data.teams, customerFilters, currentRoute().tab);
+  else container.innerHTML = requestDirectory(directory, data, customerFilters, currentRoute().tab);
 }
 
 async function showPublicFollowup(token) {
@@ -1600,29 +1607,64 @@ function requestFollowupForm(item) {
 function refreshCustomerRows() {
   const results = main.querySelector('#customer-request-results');
   if (results && customerPage?.directory) results.innerHTML = requestRows(customerPage.directory, data.teams, customerFilters);
+  const accounts = main.querySelector('#customer-account-results');
+  if (accounts) accounts.innerHTML = customerRows(data, customerFilters, currentRoute().tab === 'archived-accounts');
 }
 
 function customerAccountForm(account) {
-  const teams = data.teams.filter(team => team.is_team_member);
-  if (!teams.length) return;
-  const team = account && get('teams', account.team_id);
-  openForm(account ? 'Edit customer account' : 'New customer account', 'customer-account',
-    `${team ? `<p class="form-context">${escape(team.name)}</p>` : field('team_id', 'Team', teams, currentRoute().team || teams[0].id, null, true)}
-      ${input('name', 'Name', account?.name, 'text', 'required maxlength="120" autofocus')}
-      ${input('website', 'Website', account?.website || '', 'url', 'maxlength="2048"')}${textArea('notes', 'Internal notes', account?.notes, 2000)}`,
-  account ? 'Save changes' : 'Create account', account?.id);
-  editing.teamId = account?.team_id;
-  editing.version = account?.version;
+  const scopes = [...(data.role === 'guest' ? [] : [{ id: 'workspace', name: 'All members' }]), ...data.teams.filter(team => team.is_team_member).map(team => ({ id: team.id, name: `${team.name} reviewers` }))];
+  if (!account && !scopes.length) return;
+  const amount = (name, label, value) => input(name, label, value ?? '', 'number', 'min="0" max="1000000000000" step="1" inputmode="numeric"');
+  openForm(account ? 'Edit customer' : 'New customer', 'customer-account',
+    `${input('name', 'Name', account?.name, 'text', 'required maxlength="120" autofocus')}
+      <div class="form-grid">${field('status', 'Status', customerStatuses, account?.status || 'active', null)}
+      ${input('tier', 'Tier', account?.tier || '', 'text', 'maxlength="40" list="customer-tiers"')}<datalist id="customer-tiers">${customerTiers(data.customers).map(tier => `<option value="${escape(tier.name)}"></option>`).join('')}</datalist>
+      ${amount('revenue', 'Revenue', account?.revenue)}${amount('size', 'Size (people)', account?.size)}
+      ${field('owner_id', 'Owner', customerOwners(account), account?.owner_id, 'No owner')}
+      ${account ? '' : field('scope', 'Visible to', scopes, scopes[0].id, null)}</div>
+      ${input('website', 'Website', account?.website || '', 'url', 'maxlength="2048" placeholder="https://"')}${textArea('notes', 'Notes', account?.notes, 2000)}`,
+  account ? 'Save changes' : 'Add customer', account?.id);
+  editing.account = account;
+}
+
+function customerOwners(account) {
+  return data.people.filter(person => person.id === account?.owner_id || data.initiativeOwners.includes(person.id));
+}
+
+function canEditNeeds(issue) {
+  return data.role !== 'guest' && !issueReadOnly(issue);
+}
+
+function customerNeedForm(issue, need, remove = false) {
+  if (!issue || !canEditNeeds(issue)) return;
+  const customers = data.customers.filter(customer => !customer.archived_at || customer.id === need?.customer_id);
+  const title = remove ? 'Remove customer request' : need ? 'Edit customer request' : 'Add customer request';
+  openForm(title, 'customer-need', `<p class="form-context">${escape(issue.identifier)} · ${escape(issue.title)}</p>${remove ? `<p>Remove this request from ${escape(get('customers', need.customer_id).name)}? This can’t be undone.</p>`
+    : `${field('customer_id', 'Customer', customers, need?.customer_id, need ? null : 'Choose a customer', true)}
+      ${markdownEditor({ name: 'body', id: 'customer-need-body', label: 'What they asked for', value: need?.body || '', max: 5000 })}
+      <label class="setting-check"><input type="checkbox" name="important" ${need?.important ? 'checked' : ''}> Important to this customer</label>`}`,
+  remove ? 'Remove request' : need ? 'Save changes' : 'Add request', need?.id);
+  Object.assign(editing, { issueId: issue.id, version: need?.version, remove });
+}
+
+async function submitCustomerNeed(form) {
+  const { id, issueId, version, remove } = editing;
+  const values = remove ? {} : { customer_id: form.elements.customer_id.value, body: form.elements.body.value, important: form.elements.important.checked };
+  await api(`/api/issues/${issueId}/customer-requests${id ? `/${id}` : ''}`, remove ? 'DELETE' : id ? 'PATCH' : 'POST', { ...values, version });
+  formDialog.close();
+  await refreshQueueState();
+  issueDialog.querySelector('#issue-customers')?.focus({ preventScroll: true });
+  toast(remove ? 'Customer request removed' : 'Customer request saved');
 }
 
 function customerRequestForm(item) {
   if (!item?.can_manage) return;
-  const accounts = customerPage.directory.customers.filter(account => account.team_id === item.team_id
+  const accounts = customerPage.directory.customers.filter(account => (account.team_id === item.team_id || !account.team_id)
     && (!account.archived_at || account.id === item.customer_id));
   const issues = data.issues.filter(issue => issue.id !== item.original.id && !issue.archived_at);
   const selected = item.linked_issue?.id || '';
   openForm('Manage request links', 'customer-request',
-    `${field('customer_id', 'Customer account', accounts, item.customer_id, 'No customer account')}
+    `${field('customer_id', 'Customer', accounts, item.customer_id, 'No customer')}
       ${input('tracking_query', 'Find an issue by ID or title', '', 'search', 'maxlength="160"')}
       <label class="form-field">Tracking issue<select name="issue_id">${trackingIssueOptions(issues, '', selected, item.linked_issue)}</select></label>
       <p class="form-context">Requests can follow the same issue while retaining their own source and answers.</p>`, 'Save links', item.request_id);
@@ -1633,9 +1675,9 @@ function customerRequestForm(item) {
 
 function customerAccountLifecycleForm(account) {
   const archive = !account.archived_at;
-  const title = archive ? 'Archive customer account' : 'Restore customer account';
-  const summary = archive ? 'Existing requests stay linked. Reviewers can link new requests after you restore the account.'
-    : 'Reviewers will be able to link new requests to this account.';
+  const title = archive ? 'Archive customer' : 'Restore customer';
+  const summary = archive ? 'Existing requests stay on their issues. New requests can be added after you restore the customer.'
+    : 'New requests can be added for this customer again.';
   openForm(title, 'customer-account-lifecycle', `<p class="form-context">${escape(account.name)}</p><p>${summary}</p>`, title, account.id);
   editing.account = account;
 }
@@ -1643,14 +1685,16 @@ function customerAccountLifecycleForm(account) {
 async function submitCustomerChange(form) {
   const values = Object.fromEntries(new FormData(form));
   if (editing.kind === 'customer-account') {
-    const team = editing.teamId || values.team_id;
-    await api(`/api/customer-accounts/${team}${editing.id ? '/' + editing.id : ''}`, editing.id ? 'PATCH' : 'POST',
-      { name: values.name, website: values.website, notes: values.notes, version: editing.version });
+    const { account } = editing;
+    const { scope: chosen, ...fields } = values;
+    for (const name of ['revenue', 'size']) fields[name] = fields[name] === '' ? null : Number(fields[name]);
+    await api(`/api/customer-accounts/${account ? `${account.team_id || 'workspace'}/${account.id}` : chosen}`, account ? 'PATCH' : 'POST', { ...fields, version: account?.version });
+    toast(account ? 'Customer saved' : 'Customer added');
   } else if (editing.kind === 'customer-account-lifecycle') {
     const account = editing.account;
     const archived = !account.archived_at;
-    await api(`/api/customer-accounts/${account.team_id}/${account.id}`, 'PATCH', { archived, version: account.version });
-    toast(archived ? 'Customer account archived' : 'Customer account restored');
+    await api(`/api/customer-accounts/${account.team_id || 'workspace'}/${account.id}`, 'PATCH', { archived, version: account.version });
+    toast(archived ? 'Customer archived' : 'Customer restored');
   } else if (editing.kind === 'customer-followup') {
     const item = editing.request;
     await api(`/api/customer-requests/${item.form_id}/${item.request_id}/follow-up`, 'PATCH', { enabled: editing.enableLink, version: item.followup_version });
@@ -2587,7 +2631,7 @@ async function initialize() {
   intakeRequest = intakeManagement = undefined;
   customerPage = undefined;
   publicFollowup = customerMessage = undefined;
-  Object.assign(customerFilters, { query: '', team: '', account: '', status: '', response: '', resolution: '' });
+  Object.assign(customerFilters, noCustomerFilters);
   clearTimeout(documentSearchTimer);
   live?.close();
   live = null;
@@ -3682,6 +3726,8 @@ function issueFilterTests(issueDependencies) {
     const label = get('labels', value);
     return label && !label.archived_at && severalTeams ? label.name.toLowerCase() : null;
   };
+  const requests = issueCustomers(data);
+  const requested = (issue, test) => [...requests.get(issue.id)?.customers || []].some(test);
   const labeledProjects = value => new Set(data.projects.filter(project => matchesProjectLabel(project, value)).map(project => project.id));
   return {
     status: (issue, value) => statusMatchesFilter(get('statuses', issue.status_id), value),
@@ -3704,6 +3750,10 @@ function issueFilterTests(issueDependencies) {
     due: (issue, value) => value === 'overdue' ? Boolean(overdue(issue, day))
       : value === 'week' ? isOpen(issue) && issue.due_date >= day && issue.due_date <= endOfWeek : !issue.due_date,
     dependency: (issue, value) => issueDependencies[value].has(issue.id),
+    customer: (issue, value) => requested(issue, customer => customer.id === value),
+    customerRequest: (issue, value) => value === 'none' ? !requests.has(issue.id) : value === 'important' ? Boolean(requests.get(issue.id)?.important) : requests.has(issue.id),
+    customerStatus: (issue, value) => requested(issue, customer => customer.status === value),
+    customerTier: (issue, value) => requested(issue, customer => customer.tier?.toLowerCase() === value.toLowerCase()),
   };
 }
 
@@ -3736,6 +3786,7 @@ function issueComparator() {
     return (a, b) => direction * activityOrder(activity.get(a.id), activity.get(b.id));
   }
   const status = sort === 'status' ? new Map(data.statuses.map(item => [item.id, item])) : null;
+  const requests = issueCustomers(data);
   const links = new Map();
   if (sort === 'links') {
     for (const { source_id, target_id } of data.issueRelations) {
@@ -3754,6 +3805,8 @@ function issueComparator() {
     due: (a, b) => (a.due_date || '').localeCompare(b.due_date || ''),
     status: (a, b) => sortStatuses(status.get(a.status_id), status.get(b.status_id)),
     links: (a, b) => (links.get(b.id)?.size || 0) - (links.get(a.id)?.size || 0),
+    customers: (a, b) => (requests.get(b.id)?.customers.size || 0) - (requests.get(a.id)?.customers.size || 0),
+    revenue: (a, b) => (requests.get(b.id)?.revenue || 0) - (requests.get(a.id)?.revenue || 0),
   };
   const compare = Object.hasOwn(comparators, sort) ? comparators[sort] : priority;
   return (a, b) => {
@@ -3846,7 +3899,7 @@ function renderIssuePage(container, title, view, projectTracker = false) {
             <div class="segmented" aria-label="Layout"><button title="List layout" aria-pressed="${layout === 'list'}" data-layout="list"><span aria-hidden="true">▤</span> List</button><button title="Board layout" aria-pressed="${layout === 'board'}" data-layout="board"><span aria-hidden="true">▥</span> Board</button></div>
             ${filterField('group', 'Group by', [...issueGroupOptions(), { id: 'none', name: 'None' }], tab === 'activity' ? 'None (default)' : 'Status (default)')}
             ${layout === 'board' ? swimlaneField() : ''}
-            ${filterField('sort', 'Sort by', issueSortFields,
+            ${filterField('sort', 'Sort by', issueSortFields.filter(item => data.role !== 'guest' || !customerSorts.includes(item.id)),
               tab === 'activity' ? 'My latest activity' : layout === 'board' ? 'Manual (default)' : 'Priority (default)')}
             <label><span>Sort direction</span><select data-filter="sortDirection" class="filter-select" ${issueOrdering() === 'manual' ? 'disabled' : ''}>
               ${placeholder('Default', [{ id: 'reverse', name: 'Reverse' }], filters.sortDirection || '')}</select></label>
@@ -4026,7 +4079,12 @@ function filterDefinitions() {
     ...(estimatedTeams.length || filters.estimate ? { estimate: ['Estimate', [{ id: 'none', name: 'No estimate' }, ...[...estimates].sort((a, b) => a - b).map(id => ({ id, name: pointLabel(id) }))]] } : {}),
     due: ['Due date', dueOptions],
     dependency: ['Dependency', dependencyOptions],
+    ...(offersCustomerFilters() || filters.customer || filters.customerRequest ? { customer: ['Customer', data.customers], customerRequest: ['Customer requests', customerRequestFilters] } : {}),
   };
+}
+
+function offersCustomerFilters() {
+  return data.role !== 'guest' && data.customers.length > 0;
 }
 
 function filterField(key, name, items, fallback) {
@@ -4069,10 +4127,11 @@ function filterRuleFields() {
   return { ...fields, creator: ['Creator', [{ id: currentUserFilter, name: 'Me' }, ...data.people]],
     label: ['Label', [none('No label'), ...fields.label[1]]], milestone: ['Milestone', [none('No milestone'), ...fields.milestone[1]]],
     project: ['Project', [none('No project'), ...fields.project[1]]], cycle: ['Cycle', [none('No cycle'), ...fields.cycle[1]]],
-    ...(teams.length > 1 ? { team: ['Team', data.teams.filter(team => teams.includes(team.id))] } : {}) };
+    ...(teams.length > 1 ? { team: ['Team', data.teams.filter(team => teams.includes(team.id))] } : {}),
+    ...(offersCustomerFilters() ? { customerStatus: ['Customer status', customerStatuses], customerTier: ['Customer tier', customerTiers(data.customers)] } : {}) };
 }
 
-function filterValueNames(fields, labels = issueFilterFields, collections = { label: 'labels', team: 'teams' }) {
+function filterValueNames(fields, labels = issueFilterFields, collections = { label: 'labels', team: 'teams', customer: 'customers' }) {
   const names = new Map(Object.entries(fields).map(([field, [, items]]) => [field, new Map(items.map(item => [String(item.id), item.name]))]));
   return (field, value) => {
     const name = names.get(field)?.get(value);
@@ -4549,7 +4608,7 @@ function issueRow(issue, blocked) {
   const project = get('projects', issue.project_id);
   return `<div class="issue-row ${selection.has(issue.id) ? 'row-selected' : ''}"><span class="row-leading">${selectionCheckbox(issue)}${priorityIcon(issue.priority)}</span>
     <a class="issue-link" data-issue-link="${issue.id}" href="${issueLink(issue)}" ${canReorderIssue(issue) ? `draggable="true" data-drag="${escape(issue.id)}"` : ''}><span class="issue-id">${escape(issue.identifier)}</span><span class="issue-name">${issueStatusIcon(issue)}${blockedMark(blocked)}<span title="${escape(issue.title)}">${escape(issue.title)}</span></span><span class="row-labels">${issueLabels(issue)}${estimateBadge(issue)}</span></a>
-    <div class="row-properties"><span class="row-project">${project ? `<span class="project-pill">${escape(project.name)}</span>` : ''}</span><span class="row-owner">${rowAssignee(issue)}</span>
+    <div class="row-properties">${customerBadge(issueCustomers(data).get(issue.id))}<span class="row-project">${project ? `<span class="project-pill">${escape(project.name)}</span>` : ''}</span><span class="row-owner">${rowAssignee(issue)}</span>
     <span class="row-due ${overdue(issue, today()) ? 'overdue' : ''}">${label}</span>${tab === 'activity' ? activityDate(issue) : ''}${rowActionControl(issue)}</div></div>`;
 }
 
@@ -4662,7 +4721,7 @@ function boardCard(issue, canDrag, blocked, display) {
   const cycle = get('cycles', issue.cycle_id);
   const milestone = get('milestones', issue.milestone_id);
   const visible = key => issuePropertyVisible(display, key);
-  const properties = `${visible('labels') ? issueLabels(issue) : ''}${visible('estimate') ? estimateBadge(issue) : ''}
+  const properties = `${visible('labels') ? issueLabels(issue) : ''}${visible('estimate') ? estimateBadge(issue) : ''}${visible('customers') ? customerBadge(issueCustomers(data).get(issue.id)) : ''}
     ${visible('project') && project ? `<span class="project-pill">${escape(project.name)}</span>` : ''}
     ${visible('cycle') && cycle ? `<span class="project-pill board-cycle">${escape(cycle.name)}</span>` : ''}
     ${visible('milestone') && milestone ? `<span class="project-pill board-milestone">${escape(milestone.name)}</span>` : ''}
@@ -4787,6 +4846,7 @@ function renderDetail(identifier) {
             ${issueFileList(issue)}
             ${issuePullRequests(issue, data.pullRequests)}
             ${resourceLinks('issue', issue)}
+            ${data.role === 'guest' ? '' : issueCustomerSection(issue, data, { editable: canEditNeeds(issue), renderMarkdown })}
             ${subIssuesSection(issue, children)}
             ${copies.length ? `<section class="detail-section issue-duplicates"><div class="detail-section-heading"><h3>Duplicates <span class="lane-count">${copies.length}</span></h3></div>
               ${copies.map(copy => `<a class="sub-issue" href="${issueLink(copy)}">${issueStatusIcon(copy)}<span class="issue-id">${escape(copy.identifier)}</span>${escape(copy.title)}</a>`).join('')}</section>` : ''}
@@ -4812,7 +4872,7 @@ function renderDetail(identifier) {
   if (focus && detailAnchor !== location.hash && /^(comment-\d+|description-content)$/.test(focus)) {
     const target = issueDialog.querySelector(`#${focus}`);
     if (target) focusDiscussionTarget(target);
-  } else if (!openedDifferentIssue && /^(comment-\d+|description-content)$/.test(focusedId || '')) {
+  } else if (!openedDifferentIssue && /^(comment-\d+|description-content|issue-customers)$/.test(focusedId || '')) {
     (issueDialog.querySelector(`#${focusedId} > .activity-content > .resolved-thread > summary`) || issueDialog.querySelector(`#${focusedId}`))?.focus({ preventScroll: true });
   } else if (!openedDifferentIssue && reactionComment) {
     focusCommentReaction(reactionComment.id, focused.dataset.emoji);
@@ -10054,7 +10114,7 @@ document.addEventListener('click', event => {
     case 'create-customer-account':
     case 'edit-customer-account':
     case 'change-customer-account-lifecycle': {
-      const account = customerPage?.directory?.customers.find(item => item.id === control.dataset.id);
+      const account = get('customers', control.dataset.id);
       if (action === 'change-customer-account-lifecycle' && account) customerAccountLifecycleForm(account);
       else if (action === 'create-customer-account' || account && !account.archived_at) customerAccountForm(account);
       break;
@@ -10073,10 +10133,15 @@ document.addEventListener('click', event => {
       });
       break;
     }
-    case 'filter-customer-account':
-      Object.assign(customerFilters, { query: '', team: '', status: '', response: '', resolution: '', account: control.dataset.id });
-      location.hash = '#requests';
+    case 'add-customer-need':
+      customerNeedForm(openedIssue());
       break;
+    case 'edit-customer-need':
+    case 'remove-customer-need': {
+      const need = get('customerNeeds', control.dataset.id);
+      if (need) customerNeedForm(get('issues', need.issue_id), need, action === 'remove-customer-need');
+      break;
+    }
     case 'new-intake-form':
     case 'edit-intake-form': {
       const team = get('teams', intakeManagement?.id);
@@ -11841,8 +11906,8 @@ document.addEventListener('input', event => {
     form.querySelector('#initiative-project-no-matches').hidden = matches;
   }
   if (event.target.form?.id === 'customer-message-form') newMessageDraft(event.target.value);
-  if (event.target.dataset.requestFilter === 'query') {
-    customerFilters.query = event.target.value;
+  if (['query', 'accountQuery'].includes(event.target.dataset.requestFilter)) {
+    customerFilters[event.target.dataset.requestFilter] = event.target.value;
     refreshCustomerRows();
   }
   if (event.target.name === 'tracking_query' && editing?.kind === 'customer-request') {
@@ -11939,7 +12004,7 @@ document.addEventListener('change', event => {
     calendar.hidden = calendar.disabled = event.target.value !== 'business';
   }
   const requestFilter = event.target.dataset.requestFilter;
-  if (requestFilter && requestFilter !== 'query') {
+  if (requestFilter && !['query', 'accountQuery'].includes(requestFilter)) {
     customerFilters[requestFilter] = event.target.value;
     refreshCustomerRows();
   }
@@ -12593,6 +12658,7 @@ document.addEventListener('submit', event => {
       if (editing.kind === 'notification-preferences') return submitNotificationPreferences(form);
       if (editing.kind === 'triage-routing') return submitTriageRouting(form);
       if (['customer-account', 'customer-account-lifecycle', 'customer-request', 'customer-followup'].includes(editing.kind)) return submitCustomerChange(form);
+      if (editing.kind === 'customer-need') return submitCustomerNeed(form);
       if (editing.kind === 'page-comment') return submitPageComment(form);
       if (editing.kind.startsWith('document-')) return submitDocumentForm(form);
       if (['delete-project', 'delete-initiative', 'archive-initiative'].includes(editing.kind)) {

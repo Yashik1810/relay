@@ -250,3 +250,15 @@ test('failed deliveries are retried on schedule, then the webhook stops until it
   const { events } = await owner('/api/settings/audit');
   assert.ok(['webhook_created', 'webhook_changed'].every(action => events.some(event => event.action === action)));
 });
+
+test('customers and their requests are available to members through the API', async () => {
+  const customer = await owner('/api/customer-accounts/workspace', 'POST', { name: 'Acme', tier: 'Gold' }, 201);
+  const { data: issue } = await write('/issues', 'POST', { team_id: 'studio', title: 'Customer export' }, 201);
+  const { data: listed } = await read('/customers');
+  assert.deepEqual(listed.map(item => [item.id, item.name, item.tier, item.status]), [[customer.id, 'Acme', 'Gold', 'active']]);
+  const { data: request } = await write(`/issues/${issue.identifier}/requests`, 'POST', { customer_id: customer.id, body: 'Weekly', important: true }, 201);
+  assert.deepEqual([request.customer, request.body, request.important], [{ id: customer.id, name: 'Acme' }, 'Weekly', true]);
+  assert.deepEqual((await read(`/issues/${issue.id}/requests`)).data, [request]);
+  await read(`/issues/${issue.id}/requests`, 'POST', { customer_id: customer.id }, 403);
+  await write(`/issues/${issue.id}/requests`, 'POST', { customer_id: customer.id, extra: 1 }, 400);
+});

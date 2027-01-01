@@ -282,7 +282,7 @@ h1 { font-size: 1.375rem; line-height: 1.25; letter-spacing: -.015em; font-weigh
 .tracker-content:has(.issue-preview:not([hidden])) .issue-link { grid-template-columns: 60px minmax(0, 1fr); }
 .tracker-content:has(.issue-preview:not([hidden])) :is(.row-project, .row-due, .row-labels) { display: none; }
 .hide-labels :is(.row-labels .tag, .board-meta .tag), .hide-estimate .estimate-pill, .hide-project .project-pill:not(.board-cycle, .board-milestone), .hide-assignee .row-owner, .hide-due :is(.row-due, .board-due) { display: none; }
-.hide-project .row-project { display: none; }
+.hide-project .row-project, .hide-customers .customer-pill { display: none; }
 
 .issue-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 9px; align-items: center; padding-inline: 12px; }
 .row-properties { display: flex; align-items: center; justify-content: flex-end; gap: 9px; min-width: 0; }
@@ -1791,6 +1791,15 @@ a.project-dependency-badge:is(:hover, :focus-visible) { border-color: currentCol
   .customer-filters input { max-width: 100%; }
 }
 
+.customer-pill { display: inline-block; flex: 0 0 auto; max-width: 150px; overflow: hidden; padding: 1px 7px; color: var(--muted); font-size: .75rem; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--line); border-radius: 999px; }
+.customer-pill.important { color: var(--ink); font-weight: 600; }
+.customer-needs { display: grid; gap: 14px; margin: 8px 0 0; padding: 0; list-style: none; }
+.customer-need { display: grid; gap: 4px; min-width: 0; font-size: .875rem; overflow-wrap: anywhere; }
+.customer-need-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.customer-need-heading > a { color: var(--ink); font-weight: 600; }
+.customer-need-heading .settings-actions { margin-left: auto; }
+.customer-notes { white-space: pre-wrap; }
+@media (max-width: 700px) { .row-properties .customer-pill { display: none; } }
 .customer-unread { color: var(--accent); font-size: .78rem; font-weight: 650; }
 .public-followup > header { display: flex; align-items: start; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
 .request-conversation { margin-block-start: 24px; }

@@ -3,6 +3,7 @@
 export const issueFilterFields = {
   status: 'Status', priority: 'Priority', assignee: 'Assignee', creator: 'Creator', label: 'Label', team: 'Team', project: 'Project',
   projectLabel: 'Project label', milestone: 'Milestone', cycle: 'Cycle', template: 'Template', estimate: 'Estimate', due: 'Due date', dependency: 'Dependency',
+  customer: 'Customer', customerRequest: 'Customer requests', customerStatus: 'Customer status', customerTier: 'Customer tier',
 };
 export const projectFilterFields = {
   status: 'Status', health: 'Health', priority: 'Priority', lead: 'Lead', member: 'Member', team: 'Team', label: 'Project label',
@@ -17,7 +18,8 @@ export const filterRuleLimits = { depth: 3, conditions: 50, values: 50 };
 const planningValues = { health: /^(?:none|on_track|at_risk|off_track)$/, priority: /^[0-4]$/, target: /^(?:overdue|month|none)$/ };
 export const filterSchemas = {
   issue: { fields: issueFilterFields, values: {
-    priority: /^(?:high|[0-4])$/, due: /^(?:overdue|week|none)$/, dependency: /^(?:blocked|blocking)$/, estimate: /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/ } },
+    priority: /^(?:high|[0-4])$/, due: /^(?:overdue|week|none)$/, dependency: /^(?:blocked|blocking)$/, estimate: /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/,
+    customerRequest: /^(?:any|important|none)$/, customerStatus: /^(?:prospect|active|churned|lost)$/ } },
   project: { fields: projectFilterFields, values: { ...planningValues, dependency: /^(?:blocked|blocking|conflict|linked|none)$/ } },
   initiative: { fields: initiativeFilterFields, values: { ...planningValues, favorite: /^yes$/, status: /^(?:Proposed|Planned|Active|Completed|Canceled)$/ } },
 };

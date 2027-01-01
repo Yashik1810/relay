@@ -52,6 +52,7 @@ import { createDraft, draftForSubmission, draftSummaries, readDraft, removeDraft
 import { changeDuplicate } from './duplicates.mjs';
 import { attachmentId } from './public/markdown-config.js';
 import { issueDisplaySettings } from './public/issue-display.js';
+import { customerRequestFilters } from './public/customer-fields.js';
 import { filterFieldValues, filterSchemas, validFilterRules } from './public/issue-filters.js';
 import { downloadAttachment, projectFileSnapshot, removeCommentAttachments, removeProjectFile, saveCommentAttachments, saveDescriptionAttachments, uploadAttachment } from './attachments.mjs';
 import { issueRetention, purgeDeletedIssues, recentlyDeletedIssues } from './issue-retention.mjs';
@@ -61,7 +62,8 @@ import { changeProjectLifecycle, purgeDeletedProjects, recentlyDeletedProjects }
 import { changeTeamParent } from './team-hierarchy.mjs';
 import { applyProjectUpdateReminders, previewProjectCadence, projectReminderNotifications, readProjectCadence, saveProjectCadence } from './project-update-reminders.mjs';
 import { allowPublicIntake, intakeFormDirectory, intakeIssueSources, manageIntakeForms, readIntakeAnswers, readIntakeForm, saveIntakeForm, submitIntakeForm } from './intake.mjs';
-import { listCustomerRequests, manageFollowupLink, markCustomerConversationRead, postCustomerMessage, readCustomerRequest, readPublicFollowup, saveCustomerAccount, setCustomerRequestLinks } from './customer-requests.mjs';
+import { listCustomerRequests, manageFollowupLink, markCustomerConversationRead, postCustomerMessage, readCustomerRequest, readPublicFollowup, setCustomerRequestLinks } from './customer-requests.mjs';
+import { changeCustomerNeed, customerSnapshot, saveCustomerAccount } from './customers.mjs';
 import { applyRequestResponseAlerts, requestResponseAlerts, saveTeamResponseRule, teamResponseRule } from './request-sla.mjs';
 import { canReadDocument, changeDocumentLifecycle, changeProjectDocumentLink, createDocument, documentAccess, documentDiscussion, documentHistory, documentSnapshot, documentSubtree, favoriteDocument, moveDocument, newDocumentMentionable, purgeDeletedDocuments, readDocument, restoreDocumentVersion, saveDocument, searchDocuments, visibleProjectDocumentLinks, visitDocument } from './documents.mjs';
 
@@ -88,6 +90,8 @@ const assets = {
   '/markdown-config.js': ['markdown-config.js', 'text/javascript; charset=utf-8'],
   '/editor.js': ['editor.js', 'text/javascript; charset=utf-8'],
   '/intake.js': ['intake.js', 'text/javascript; charset=utf-8'],
+  '/customer-fields.js': ['customer-fields.js', 'text/javascript; charset=utf-8'],
+  '/customers.js': ['customers.js', 'text/javascript; charset=utf-8'],
   '/customer-requests.js': ['customer-requests.js', 'text/javascript; charset=utf-8'],
   '/intake-config.js': ['intake-config.js', 'text/javascript; charset=utf-8'],
   '/documents.js': ['documents.js', 'text/javascript; charset=utf-8'],
@@ -334,6 +338,7 @@ function mergeIssues(actor, sourceId, input) {
       const activityId = recordActivity(target.id, actor.id, body, 'comment');
       saveCommentAttachments(actor, activityId, body);
     }
+    run('UPDATE customer_needs SET issue_id = ? WHERE issue_id = ?', target.id, source.id);
     changeDuplicate(actor, source, { duplicate_of_id: target.id });
     recordActivity(target.id, actor.id, `merged ${source.identifier} into this issue`);
     run('UPDATE issues SET updated_at = ? WHERE id = ?', nextIssueTimestamp(target), target.id);
@@ -1057,7 +1062,7 @@ function issueViewConfig(actor, { scope, layout, tab, filters, display, attached
   if (scope === 'mine') tabs.push('activity');
   assert(canSeeViewScope(actor, scope) && ['list', 'board'].includes(layout) && tabs.includes(tab), 'Invalid view settings.');
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
-  const allowed = ['query', 'querySyntax', 'status', 'priority', 'assignee', 'label', 'project', 'projectLabel', 'projectTeam', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'sort', 'sortDirection', 'group', 'swimlane'];
+  const allowed = ['query', 'querySyntax', 'status', 'priority', 'assignee', 'label', 'project', 'projectLabel', 'projectTeam', 'milestone', 'cycle', 'due', 'dependency', 'estimate', 'template', 'customer', 'customerRequest', 'sort', 'sortDirection', 'group', 'swimlane'];
   const { rules, ...fields } = filters;
   assert(Object.entries(fields).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 160), 'Invalid filter values.');
   assert(rules === undefined || validFilterRules(rules), 'Choose valid filter conditions.');
@@ -1069,6 +1074,7 @@ function issueViewConfig(actor, { scope, layout, tab, filters, display, attached
   assert(!filters.querySyntax || filters.querySyntax === 'operators', 'Choose a valid query mode.');
   assert(!filters.dependency || ['blocked', 'blocking'].includes(filters.dependency), 'Choose a valid dependency filter.');
   assert(!filters.estimate || /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/.test(filters.estimate), 'Choose a valid estimate filter.');
+  assert(!filters.customerRequest || customerRequestFilters.some(({ id }) => id === filters.customerRequest), 'Choose a valid customer request filter.');
   assert(attached === undefined || attached === false || attached === true && scope.startsWith('projects/'), 'Attach the view to a project.');
   assert(!filters.projectTeam || scope.startsWith('projects/'), 'Choose a team for a project issue view.');
   const settings = issueDisplaySettings(display);
@@ -1253,7 +1259,7 @@ if (process.env.RELAY_MCP_RESOURCE_URL) {
 }
 
 const publicIssues = {
-  find: findIssue, create: createIssue, update: editIssue, archive: archiveIssue, remove: setIssueDeleted, comment,
+  find: findIssue, active: activeIssue, create: createIssue, update: editIssue, archive: archiveIssue, remove: setIssueDeleted, comment,
 };
 
 async function answerPublicApi(req, res, url) {
@@ -1370,6 +1376,7 @@ async function answer(req, res) {
         projectSubscriptions: all('SELECT project_id FROM project_subscriptions WHERE person_id = ?', actor.id)
           .map(follow => follow.project_id).filter(id => state.projects.some(project => project.id === id)),
         ...projectCommentSnapshot(state.projects),
+        ...customerSnapshot(actor, state.issues),
         issueDrafts: draftSummaries(actor, state.teams.map(team => team.id)),
         deletedIssues: recentlyDeletedIssues(actor, state.teams),
         deletedProjects: recentlyDeletedProjects(actor),
@@ -1554,8 +1561,10 @@ async function answer(req, res) {
     const customerAccount = path.match(/^\/api\/customer-accounts\/([a-z0-9-]+)(?:\/([0-9a-f-]{36}))?$/);
     if (customerAccount && (method === 'POST' && !customerAccount[2] || method === 'PATCH' && customerAccount[2])) {
       const [, team, id] = customerAccount;
-      const result = saveCustomerAccount(actor, team, id, input);
-      publish({ teams: [team] });
+      const shared = team === 'workspace';
+      const result = saveCustomerAccount(actor, shared ? null : team, id, input);
+      if (shared) publishToWorkspaceMembers();
+      else publish({ teams: [team] });
       return json(res, id ? 200 : 201, result);
     }
     const intake = path.match(/^\/api\/intake\/([0-9a-f-]{36})$/);
@@ -2093,6 +2102,18 @@ async function answer(req, res) {
       if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
         const result = changeIssueResource(actor, issueId, input, id, method === 'DELETE');
         publish({ teams: [result.teamId] });
+        return json(res, id ? 200 : 201, { id: result.id });
+      }
+    }
+    const customerNeed = path.match(/^\/api\/issues\/([a-z0-9-]+)\/customer-requests(?:\/([0-9a-f-]{36}))?$/i);
+    if (customerNeed) {
+      const [, issueId, id] = customerNeed;
+      if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
+        const result = transaction(() => {
+          const issue = activeIssue(actor, issueId);
+          return { id: changeCustomerNeed(actor, issue, input, id, method === 'DELETE'), team: issue.team_id };
+        });
+        publish({ teams: [result.team] });
         return json(res, id ? 200 : 201, { id: result.id });
       }
     }

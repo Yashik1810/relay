@@ -7,6 +7,7 @@ export const notificationEvents = [
   { id: 'saved_view_changes', name: 'Changes to followed views', kinds: ['saved_view_change'] },
   { id: 'assignments', name: 'Assignments', kinds: ['assigned'] },
   { id: 'comments', name: 'Comments on followed issues', kinds: ['comment'] },
+  { id: 'customer_requests', name: 'Customer requests on followed issues', kinds: ['customer_request'] },
   { id: 'issue_mentions', name: 'Issue mentions', kinds: ['mention'] },
   { id: 'thread_replies', name: 'Thread replies', kinds: ['reply', 'document_reply', 'project_comment_reply'] },
   { id: 'issue_status', name: 'Issue completion and cancellation', kinds: ['completed', 'canceled'] },

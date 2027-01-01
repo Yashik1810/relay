@@ -4199,6 +4199,63 @@ test('customer requests preserve separate submissions while following authorized
   assert.equal((await request(owner, other.receipt)).customer_id, company.id);
 });
 
+test('workspace customers carry details and requests that stay hidden from guests', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const [owner, member, guest] = [client(address), client(address), client(address)];
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Customer details', password });
+  const ids = {};
+  for (const [name, role, actor] of [['member', 'member', member], ['guest', 'guest', guest]]) {
+    const { token } = await owner.request('/api/settings/invitations', 'POST', { email: `${name}@example.test`, role, team_ids: role === 'guest' ? ['studio'] : [] }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token, name, password });
+    ids[name] = (await actor.request('/api/workspace')).viewer;
+  }
+  const accounts = '/api/customer-accounts/workspace';
+  const acme = await member.request(accounts, 'POST', { name: 'Acme', status: 'active', tier: 'Gold', revenue: 5000, size: 20, owner_id: ids.member, website: 'https://acme.example' }, 201);
+  const beta = await owner.request(accounts, 'POST', { name: 'Beta', status: 'prospect' }, 201);
+  await owner.request(accounts, 'POST', { name: 'ACME' }, 409);
+  await guest.request(accounts, 'POST', { name: 'Guest customer' }, 403);
+  for (const wrong of [{ status: 'gone' }, { revenue: -1 }, { size: 1.5 }, { owner_id: ids.guest }]) await owner.request(accounts, 'POST', { name: 'Wrong', ...wrong }, 400);
+  await owner.request('/api/customer-accounts/platform', 'POST', { name: 'Acme' }, 201);
+  await owner.request(`${accounts}/${acme.id}`, 'PATCH', { version: 1, tier: 'Silver' });
+  const saved = (await member.request('/api/workspace')).customers.find(customer => customer.id === acme.id);
+  assert.deepEqual([saved.tier, saved.revenue, saved.size, saved.owner_id, saved.version], ['Silver', 5000, 20, ids.member, 2]);
+
+  const issue = await owner.request('/api/issues', 'POST', { team_id: 'studio', title: 'Weekly export' }, 201);
+  const target = await owner.request('/api/issues', 'POST', { team_id: 'studio', title: 'All exports' }, 201);
+  const path = `/api/issues/${issue.id}/customer-requests`;
+  const need = await member.request(path, 'POST', { customer_id: acme.id, body: 'Every Monday', important: true }, 201);
+  await member.request(path, 'POST', { customer_id: 'missing' }, 400);
+  await guest.request(path, 'POST', { customer_id: acme.id }, 403);
+  const inbox = (await owner.request('/api/workspace')).inbox;
+  assert.ok(inbox.some(notice => notice.issue_id === issue.id && notice.kind === 'customer_request'));
+  await owner.request(`${path}/${need.id}`, 'PATCH', { version: 0, body: 'Old' }, 409);
+  await owner.request(`${path}/${need.id}`, 'PATCH', { version: 1, body: 'Every Friday' });
+  const stored = (await owner.request('/api/workspace')).customerNeeds.find(item => item.id === need.id);
+  assert.deepEqual([stored.body, stored.important, stored.customer_id, stored.creator_id, stored.version], ['Every Friday', 1, acme.id, ids.member, 2]);
+  const hidden = await guest.request('/api/workspace');
+  assert.ok(hidden.issues.some(item => item.id === issue.id));
+  assert.deepEqual([hidden.customers, hidden.customerNeeds], [[], []]);
+
+  await owner.request(`${accounts}/${beta.id}`, 'PATCH', { version: 1, archived: true });
+  await owner.request(path, 'POST', { customer_id: beta.id }, 400);
+
+  const share = (name, filters) => owner.request('/api/views', 'POST', { name, visibility: 'team', share_team_id: 'studio', config: { scope: 'team/studio', tab: 'all', layout: 'list', filters } }, 201);
+  const condition = (field, value) => ({ rules: { match: 'all', rules: [{ field, op: 'is', values: [value] }] } });
+  await share('Plain', {});
+  for (const filters of [{ customer: acme.id }, { customerRequest: 'important' }, { sort: 'revenue' }, condition('customerStatus', 'active'), condition('customerTier', 'Gold')]) await share('Customers', filters);
+  await owner.request('/api/views', 'POST', { name: 'Wrong', config: { scope: 'team/studio', tab: 'all', layout: 'list', filters: { customerRequest: 'sometimes' } } }, 400);
+  assert.equal((await owner.request('/api/workspace')).views.filter(view => view.name === 'Customers').length, 5);
+  const visibleNames = (await guest.request('/api/workspace')).views.map(view => view.name);
+  assert.deepEqual([visibleNames.includes('Plain'), visibleNames.includes('Customers')], [true, false]);
+
+  const merge = `/api/issues/${issue.id}/merge`;
+  const review = await owner.request(`${merge}/preview`, 'POST', { target_id: target.id });
+  await owner.request(merge, 'POST', { target_id: target.id, review });
+  assert.equal((await owner.request('/api/workspace')).customerNeeds.find(item => item.id === need.id).issue_id, target.id);
+  await owner.request(`/api/issues/${target.id}/customer-requests/${need.id}`, 'DELETE', { version: 2 });
+  assert.deepEqual((await owner.request('/api/workspace')).customerNeeds, []);
+});
+
 test('shared-link follow-up is private, independent of the form, and supports retry-safe conversations', { timeout: 25_000 }, async t => {
   let filename;
   const address = await startServer(t, file => { filename = file; });

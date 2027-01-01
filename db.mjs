@@ -1272,3 +1272,43 @@ if (!readOnly) transaction(() => {
     ALTER TABLE document_comments ADD COLUMN resolution_id TEXT REFERENCES document_comments(id);
     ALTER TABLE document_comments ADD COLUMN deleted_at TEXT;`);
 });
+
+// Customers can belong to the whole workspace, and a new kind of notice covers their requests. Both need a changed column rule,
+// so their tables are copied. Foreign keys are off meanwhile so that dropping the old table doesn't clear the links to it.
+function copyTable(name, change) {
+  const { sql } = one("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", name);
+  const changed = change(sql);
+  if (changed === sql) return;
+  const extras = all("SELECT sql FROM sqlite_schema WHERE type IN ('index', 'trigger') AND tbl_name = ? AND sql IS NOT NULL", name);
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    transaction(() => {
+      db.exec(changed.replace(name, `${name}_next`));
+      db.exec(`INSERT INTO ${name}_next SELECT * FROM ${name}; DROP TABLE ${name}; ALTER TABLE ${name}_next RENAME TO ${name};`);
+      for (const extra of extras) db.exec(extra.sql);
+    });
+  } finally { db.exec('PRAGMA foreign_keys = ON'); }
+}
+
+if (!readOnly) {
+  copyTable('customer_accounts', sql => sql.replace('team_id TEXT NOT NULL', 'team_id TEXT'));
+  copyTable('inbox_notifications', sql => sql.includes("'customer_request'") ? sql : sql.replace("'auto_archived')", "'auto_archived', 'customer_request')"));
+  transaction(() => {
+    if (!all('PRAGMA table_info(customer_accounts)').some(column => column.name === 'status')) db.exec(`
+      ALTER TABLE customer_accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('prospect', 'active', 'churned', 'lost'));
+      ALTER TABLE customer_accounts ADD COLUMN tier TEXT;
+      ALTER TABLE customer_accounts ADD COLUMN revenue INTEGER;
+      ALTER TABLE customer_accounts ADD COLUMN size INTEGER;
+      ALTER TABLE customer_accounts ADD COLUMN owner_id TEXT REFERENCES people(id) ON DELETE SET NULL;`);
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS customer_workspace_names ON customer_accounts(name COLLATE NOCASE) WHERE team_id IS NULL;
+      CREATE TABLE IF NOT EXISTS customer_needs (
+        id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES customer_accounts(id) ON DELETE CASCADE,
+        issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        body TEXT NOT NULL, important INTEGER NOT NULL DEFAULT 0 CHECK(important IN (0, 1)), creator_id TEXT REFERENCES people(id),
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE INDEX IF NOT EXISTS customer_needs_by_issue ON customer_needs(issue_id);
+      CREATE INDEX IF NOT EXISTS customer_needs_by_customer ON customer_needs(customer_id);`);
+  });
+}

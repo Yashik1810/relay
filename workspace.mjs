@@ -6,6 +6,7 @@ import { recordWorkspaceAudit } from './workspace-audit.mjs';
 import { canSeeInitiative, initiativeSnapshot } from './initiatives.mjs';
 import { currentUserFilter, projectLabelGroupId, projectViewScope } from './public/planning-views.js';
 import { issueDisplaySettings } from './public/issue-display.js';
+import { customerFilterFields, customerSorts } from './public/customer-fields.js';
 import { filterFieldValues } from './public/issue-filters.js';
 import { homeDocumentScope } from './documents.mjs';
 
@@ -35,6 +36,11 @@ export function canManageTeam(actor, teamId) {
 export function teamReviewer(actor, teamId) {
   return canSeeTeam(actor, teamId) && (actor.role === 'owner' || Boolean(one(
     'SELECT person_id FROM team_members WHERE team_id = ? AND person_id = ?', teamId, actor.id)));
+}
+
+// Workspace customers are for members. A team's customers are for the people who review its requests.
+export function canSeeCustomer(actor, customer) {
+  return Boolean(customer && (customer.team_id ? teamReviewer(actor, customer.team_id) : actor.role !== 'guest'));
 }
 
 export function teamParentIds() {
@@ -380,6 +386,8 @@ export function canSeeViewScope(actor, scope) {
 }
 
 export function canSeeView(actor, config) {
+  if (actor.role === 'guest' && (customerSorts.includes(config.filters.sort) || customerFilterFields.some(field => filterFieldValues(config.filters, field).length))) return false;
+  if (!filterFieldValues(config.filters, 'customer').every(id => canSeeCustomer(actor, one('SELECT team_id FROM customer_accounts WHERE id = ?', id)))) return false;
   const projects = projectViewScope(config.scope);
   for (const projectLabel of filterFieldValues(config.filters, projects ? 'label' : 'projectLabel')) {
     if (projects && projectLabel === 'none') continue;

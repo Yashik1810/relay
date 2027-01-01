@@ -1,6 +1,7 @@
 export const issueDisplayProperties = {
   labels: 'Labels',
   estimate: 'Estimate',
+  customers: 'Customers',
   project: 'Project',
   assignee: 'Assignee',
   due: 'Due date',
@@ -20,6 +21,8 @@ export const issueSortFields = [
   { id: 'title', name: 'Title' },
   { id: 'due', name: 'Due date' },
   { id: 'links', name: 'Linked issues' },
+  { id: 'customers', name: 'Customer count' },
+  { id: 'revenue', name: 'Customer revenue' },
 ];
 const laneGroups = ['status', 'assignee', 'priority', 'team', 'milestone', 'project', 'cycle'];
 
