@@ -128,6 +128,40 @@ export function notifyDocumentThread(actor, documentId, root, commentId, text) {
   }
 }
 
+// One notice per person: a mention comes before a reply in their thread, which comes before a comment on a project they follow.
+export function notifyProjectComment(actor, projectId, { commentId, body, previous, root }) {
+  const id = `project-comment-${commentId}`;
+  const mentioned = mentionedPeople(body);
+  const before = mentionedPeople(previous || '');
+  for (const person of before) {
+    if (mentioned.has(person)) continue;
+    run("DELETE FROM project_comment_notifications WHERE id = ? AND person_id = ? AND kind = 'project_comment_mention'", id, person);
+    run("DELETE FROM pending_inbox_notices WHERE notice_key = ? AND person_id = ? AND kind = 'project_comment_mention'", id, person);
+  }
+  const considered = new Set([actor.id, ...before]);
+  const send = (people, kind) => {
+    for (const person of people) {
+      if (considered.has(person)) continue;
+      considered.add(person);
+      const member = one('SELECT person_id AS id, role FROM active_workspace_members WHERE person_id = ?', person);
+      if (member && canSeeProject(member, projectId)) deliverInboxNotice(person, { id, project_comment_id: commentId, kind });
+    }
+  };
+  send(mentioned, 'project_comment_mention');
+  if (previous !== undefined) return;
+  if (root) send(all('SELECT DISTINCT author_id FROM project_comments WHERE (id = ? OR reply_to_id = ?) AND deleted_at IS NULL', root.id, root.id)
+    .map(comment => comment.author_id), 'project_comment_reply');
+  send(all('SELECT person_id FROM project_subscriptions WHERE project_id = ?', projectId).map(follow => follow.person_id), 'project_comment');
+}
+
+export function projectCommentNotifications(actor, id = null) {
+  return all(`SELECT notice.*, comment.project_id, comment.author_id AS actor_id,
+    person.name AS actor_name, person.initials AS actor_initials, person.color AS actor_color FROM project_comment_notifications AS notice
+    JOIN project_comments AS comment ON comment.id = notice.project_comment_id JOIN people AS person ON person.id = comment.author_id
+    WHERE notice.person_id = ? AND (? IS NULL OR notice.id = ?) ORDER BY notice.updated_at DESC, notice.rowid DESC`, actor.id, id, id)
+    .filter(notice => canSeeProject(actor, notice.project_id)).map(({ person_id, ...notice }) => notice);
+}
+
 function pendingNoticeAccessible(actor, notice, time) {
   if (notice.view_id) return canDeliverSavedViewNotice(actor, notice.view_id);
   if (notice.initiative_update_key) return canDeliverInitiativeUpdate(actor, notice.initiative_update_key);
@@ -140,6 +174,7 @@ function pendingNoticeAccessible(actor, notice, time) {
       ON follow.project_id = update_entry.project_id AND follow.person_id = ? WHERE update_entry.id = ?`, actor.id, notice.project_update_id);
     return Boolean(update && canSeeProject(actor, update.project_id));
   }
+  if (notice.project_comment_id) return canSeeProject(actor, one('SELECT project_id FROM project_comments WHERE id = ?', notice.project_comment_id)?.project_id ?? '');
   if (notice.document_id) return canReadDocument(actor, notice.document_id);
   const issue = one('SELECT team_id, assignee_id, description FROM issues WHERE id = ? AND deleted_at IS NULL', notice.issue_id);
   if (!issue || !canSeeTeam(actor, issue.team_id)) return false;
@@ -159,6 +194,7 @@ export function changeProjectSubscription(actor, projectId, subscribed) {
     else {
       run('DELETE FROM project_subscriptions WHERE project_id = ? AND person_id = ?', projectId, actor.id);
       run('DELETE FROM pending_inbox_notices WHERE person_id = ? AND project_update_id IN (SELECT id FROM project_updates WHERE project_id = ?)', actor.id, projectId);
+      run("DELETE FROM pending_inbox_notices WHERE person_id = ? AND kind = 'project_comment' AND project_comment_id IN (SELECT id FROM project_comments WHERE project_id = ?)", actor.id, projectId);
     }
     return { subscribed };
   });
@@ -259,6 +295,12 @@ export function updateNotifications(actor, input) {
         persist('project_update_reminders', 'id', notice, id);
         continue;
       }
+      if (id.startsWith('project-comment-')) {
+        const [notice] = projectCommentNotifications(actor, id);
+        assert(notice, 'Notification not found.', 404);
+        persist('project_comment_notifications', 'id', notice, id);
+        continue;
+      }
       if (id.startsWith('project-update-')) {
         const [notice] = projectNotifications(actor, id);
         assert(notice, 'Notification not found.', 404);
@@ -306,6 +348,7 @@ export function markInboxRead(actor) {
       ['saved_view_notifications', savedViewNotifications(actor)],
       ['initiative_update_notifications', initiativeNotifications(actor)],
       ['project_update_notifications', projectNotifications(actor)],
+      ['project_comment_notifications', projectCommentNotifications(actor)],
       ['project_update_reminders', projectReminderNotifications(actor)],
     ]) {
       for (const notice of notices) {

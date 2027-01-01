@@ -1,7 +1,8 @@
 import { all, one } from './db.mjs';
-import { commentRecord, issueRecord, personRecord, projectRecord, projectVisible } from './api-records.mjs';
+import { commentRecord, issueRecord, personRecord, projectCommentRecord, projectRecord, projectVisible } from './api-records.mjs';
 import { assert } from './validation.mjs';
-import { visibleTeams } from './workspace.mjs';
+import { projectDiscussion } from './project-comments.mjs';
+import { projectTeamIds, visibleTeams } from './workspace.mjs';
 
 const editable = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'milestone_id', 'cycle_id', 'parent_id', 'due_date', 'estimate', 'label_ids'];
 const statusTypes = ['triage', 'backlog', 'unstarted', 'started', 'completed', 'canceled'];
@@ -103,6 +104,15 @@ export function handlePublicApi({ actor, access }, method, path, search, input, 
     case 'GET projects/:id': {
       assert(projectVisible(id, canSee), 'Project not found.', 404);
       return { body: { data: projectRecord(one('SELECT * FROM projects WHERE id = ?', id), canSee) } };
+    }
+    case 'GET projects/:id/comments': {
+      assert(projectVisible(id, canSee), 'Project not found.', 404);
+      return { body: everything(all('SELECT * FROM project_comments WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at, rowid', id).map(projectCommentRecord)) };
+    }
+    case 'POST projects/:id/comments': {
+      only(input, ['body', 'reply_to_id']);
+      const comment = projectDiscussion.change(actor, id, null, input);
+      return { status: 201, body: { data: projectCommentRecord(one('SELECT * FROM project_comments WHERE id = ?', comment.id)) }, teams: projectTeamIds(id) };
     }
     case 'GET issues': return { body: listIssues(actor, teams, search, canSee) };
     case 'GET issues/:id': return { ...issueResult(issues.find(actor, id)), teams: [] };

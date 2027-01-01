@@ -1020,6 +1020,34 @@ if (!readOnly) transaction(() => {
     db.exec('ALTER TABLE pending_inbox_notices ADD COLUMN project_reminder_id TEXT REFERENCES project_update_reminders(id) ON DELETE CASCADE');
   }
   db.exec('CREATE INDEX IF NOT EXISTS pending_inbox_project_reminders ON pending_inbox_notices(project_reminder_id)');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS project_comments (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      author_id TEXT NOT NULL REFERENCES workspace_members(person_id), body TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+      reply_to_id TEXT REFERENCES project_comments(id), quote TEXT, quote_before TEXT,
+      resolved_at TEXT, resolved_by_id TEXT REFERENCES people(id), resolution_id TEXT REFERENCES project_comments(id), deleted_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS project_comment_sources ON project_comments(project_id, created_at);
+    CREATE INDEX IF NOT EXISTS project_comment_replies ON project_comments(reply_to_id);
+    CREATE TABLE IF NOT EXISTS project_comment_reactions (
+      comment_id TEXT NOT NULL REFERENCES project_comments(id) ON DELETE CASCADE,
+      person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      emoji TEXT NOT NULL, PRIMARY KEY(comment_id, person_id, emoji)
+    );
+    CREATE TABLE IF NOT EXISTS project_comment_notifications (
+      id TEXT NOT NULL, person_id TEXT NOT NULL REFERENCES workspace_members(person_id) ON DELETE CASCADE,
+      project_comment_id TEXT NOT NULL REFERENCES project_comments(id) ON DELETE CASCADE, kind TEXT NOT NULL,
+      updated_at INTEGER NOT NULL, read_at INTEGER, snoozed_until INTEGER, digest_at INTEGER, dismissed_at INTEGER,
+      PRIMARY KEY(id, person_id)
+    );
+    CREATE INDEX IF NOT EXISTS project_comment_inbox_by_person ON project_comment_notifications(person_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS project_comment_inbox_by_comment ON project_comment_notifications(project_comment_id);
+  `);
+  if (!all('PRAGMA table_info(pending_inbox_notices)').some(field => field.name === 'project_comment_id')) {
+    db.exec('ALTER TABLE pending_inbox_notices ADD COLUMN project_comment_id TEXT REFERENCES project_comments(id) ON DELETE CASCADE');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS pending_inbox_project_comments ON pending_inbox_notices(project_comment_id)');
   if (!all('PRAGMA table_info(initiative_activity)').some(field => field.name === 'update_key')) {
     db.exec(`ALTER TABLE initiative_activity ADD COLUMN update_key TEXT;
       UPDATE initiative_activity SET update_key = lower(hex(randomblob(16))) WHERE health IS NOT NULL;`);

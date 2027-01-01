@@ -524,8 +524,8 @@ button.comment-quote:enabled:hover { color: var(--ink); }
 .reopen-thread { margin-top: 8px; }
 .thread-resolution { margin-top: 6px; padding-inline-start: 22px; font-size: .8125rem; }
 .thread-resolution strong { font-weight: 500; }
-.document-replies { margin: 8px 0 0 12px; padding-inline-start: 12px; border-inline-start: 1px solid var(--divider); }
-.document-replies .document-comment:first-child { border-top: 0; }
+.page-replies { margin: 8px 0 0 12px; padding-inline-start: 12px; border-inline-start: 1px solid var(--divider); }
+.page-replies .page-comment:first-child { border-top: 0; }
 :has(> #selection-comment) :is(#description-content, #document-content) { outline: none; }
 #selection-comment { position: fixed; inset: auto; margin: 0; box-shadow: 0 4px 14px #18231829; }
 .reply-form { display: grid; gap: 5px; margin-block-start: 7px; }
@@ -1683,7 +1683,7 @@ a.project-dependency-badge:is(:hover, :focus-visible) { border-color: currentCol
 .document-row-title { display: grid; gap: 1px; min-width: 0; flex: 1; }
 .document-row-title strong { font-size: .8125rem; font-weight: 500; }
 .document-row-title :is(strong, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.document-row-title small, .document-row time, .document-comment time { color: var(--muted); font-size: 0.77rem; }
+.document-row-title small, .document-row time, .page-comment time { color: var(--muted); font-size: 0.77rem; }
 .document-symbol { display: grid; place-items: center; flex: 0 0 auto; width: 29px; height: 29px; border-radius: 7px; color: var(--muted); background: var(--subtle); }
 .document-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 12px; padding-top: 16px; }
 .document-grid .document-row { min-width: 0; border: 1px solid var(--line); border-radius: 8px; min-height: 92px; }
@@ -1701,15 +1701,15 @@ a.project-dependency-badge:is(:hover, :focus-visible) { border-color: currentCol
 .document-title h2 { margin: 0; font-size: 1.5rem; font-weight: 600; letter-spacing: -.02em; line-height: 1.25; overflow-wrap: anywhere; }
 .document-content { padding: 22px 0 26px; overflow-wrap: anywhere; }
 .document-loading { margin: 26px; color: var(--muted); }
-.document-children, .document-discussion { margin-top: 22px; }
-.document-detail :is(.document-children, .document-discussion, .document-comment) > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
-.document-detail h3 { margin: 0; font-size: .875rem; font-weight: 600; }
-.document-comment header strong { font-size: .8125rem; font-weight: 600; }
-.document-comment { padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.document-discussion > header { margin-bottom: 8px; }
+.document-children, .page-discussion { margin-top: 22px; }
+:is(.document-detail .document-children, .page-discussion, .page-discussion .page-comment) > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+.document-detail h3, .page-discussion h3 { margin: 0; font-size: .875rem; font-weight: 600; }
+.page-comment header strong { font-size: .8125rem; font-weight: 600; }
+.page-comment { padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.page-discussion > header { margin-bottom: 8px; }
 .document-group > .document-row:last-child { border-bottom: 0; }
-.document-detail .document-comment > header, .document-detail .resolved-thread > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: flex-start; }
-.document-comment header .settings-actions { margin-inline-start: auto; max-width: none; }
+.page-discussion .page-comment > header, .page-discussion .resolved-thread > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: flex-start; }
+.page-comment header .settings-actions { margin-inline-start: auto; max-width: none; }
 .document-share-list small { display: block; color: var(--muted); }
 .initiative-page > .document-group { margin: 0 clamp(14px, 4vw, 42px) 24px; }
 #document-version-preview { max-height: 275px; overflow: auto; padding: 12px; margin-top: 12px; border: 1px solid var(--line); border-radius: 6px; }

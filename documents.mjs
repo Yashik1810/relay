@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { all, now, one, run, transaction } from './db.mjs';
-import { assert, reactionEmoji, string } from './validation.mjs';
-import { clearResolution, commentQuote, reopenThread, resolveThread } from './comment-threads.mjs';
+import { assert, string } from './validation.mjs';
+import { pageDiscussion } from './comment-threads.mjs';
 import { activeTeam, canEditProject, canSeeProject, canSeeTeam, nextIssueTimestamp, projectTeamIds, visibleTeams } from './workspace.mjs';
 import { canSeeInitiative } from './initiatives.mjs';
 import { issueRetention } from './issue-retention.mjs';
@@ -416,85 +416,20 @@ export function changeDocumentLifecycle(actor, id, field, input, time = Date.now
   });
 }
 
-export function changeDocumentComment(actor, id, commentId, input, remove) {
-  return transaction(() => {
+export const documentDiscussion = pageDiscussion({
+  table: 'document_comments', reactions: 'document_comment_reactions', page: 'document_id',
+  related: ['document_comment_reactions', 'document_notifications', 'pending_inbox_notices'].map(table => [table, 'comment_id']),
+  open(actor, id) {
     const { item, allowed } = accessibleDocument(actor, id);
     assert(canDiscuss(item, allowed), 'You cannot comment on this document.', 403);
-    const current = commentId ? one('SELECT * FROM document_comments WHERE id = ? AND document_id = ?', commentId, id) : null;
-    if (commentId) {
-      assert(current && !current.deleted_at, 'Comment not found.', 404);
-      assert(current.author_id === actor.id, 'Only the author can change this comment.', 403);
-      assert(current.version === input.version, 'This comment changed. Reopen it before saving again.', 409);
-    }
-    const timestamp = nextIssueTimestamp(item);
-    if (remove) removeDocumentComment(current, timestamp);
-    else {
-      const body = string(input.body, 5000, 'Comment');
-      if (current) run('UPDATE document_comments SET body = ?, updated_at = ?, version = version + 1 WHERE id = ?', body, timestamp, commentId);
-      else {
-        const root = input.reply_to_id ? documentThread(id, input.reply_to_id) : null;
-        const { quote, before } = commentQuote(input, root);
-        commentId = randomUUID();
-        run(`INSERT INTO document_comments(id, document_id, author_id, body, created_at, updated_at, reply_to_id, quote, quote_before)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, commentId, id, actor.id, body, timestamp, timestamp, root?.id ?? null, quote, before);
-        if (root) {
-          reopenThread('document_comments', root);
-          notifyDocumentThread(actor, id, root, commentId, body);
-        }
-      }
-      notifyDocumentMentions(actor, id, body, current?.body || '', commentId);
-    }
-    run('UPDATE documents SET updated_at = ? WHERE id = ?', timestamp, id);
-    return { id: commentId };
-  });
-}
-
-function documentThread(id, rootId) {
-  const root = typeof rootId === 'string' && one('SELECT * FROM document_comments WHERE id = ? AND document_id = ?', rootId, id);
-  assert(root, 'Comment thread not found.', 404);
-  assert(!root.reply_to_id, 'Reply in the parent thread.');
-  return root;
-}
-
-// A deleted comment keeps its place while other people's replies depend on it.
-function removeDocumentComment(comment, timestamp) {
-  clearResolution('document_comments', comment.id);
-  if (one('SELECT 1 FROM document_comments WHERE reply_to_id = ?', comment.id)) {
-    run("UPDATE document_comments SET body = '', quote = NULL, quote_before = NULL, deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ?", timestamp, timestamp, comment.id);
-    for (const table of ['document_comment_reactions', 'document_notifications', 'pending_inbox_notices']) run(`DELETE FROM ${table} WHERE comment_id = ?`, comment.id);
-    return;
-  }
-  run('DELETE FROM document_comments WHERE id = ?', comment.id);
-  run(`DELETE FROM document_comments WHERE id = ? AND deleted_at IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM document_comments AS reply WHERE reply.reply_to_id = document_comments.id)`, comment.reply_to_id);
-}
-
-export function changeDocumentResolution(actor, id, commentId, input) {
-  return transaction(() => {
-    const { item, allowed } = accessibleDocument(actor, id);
-    assert(canDiscuss(item, allowed), 'You cannot comment on this document.', 403);
-    const comment = one('SELECT * FROM document_comments WHERE id = ? AND document_id = ?', commentId, id);
-    assert(comment, 'Comment not found.', 404);
-    const root = documentThread(id, comment.reply_to_id ?? comment.id);
-    const timestamp = nextIssueTimestamp(item);
-    const updated = resolveThread('document_comments', actor, root, comment.reply_to_id && comment, input.resolved, timestamp);
-    if (updated) run('UPDATE documents SET updated_at = ? WHERE id = ?', timestamp, id);
-    return { updated };
-  });
-}
-
-export function changeDocumentReaction(actor, id, commentId, input) {
-  const emoji = reactionEmoji(input);
-  return transaction(() => {
-    const { item, allowed } = accessibleDocument(actor, id);
-    assert(canDiscuss(item, allowed), 'You cannot react on this document.', 403);
-    assert(one('SELECT id FROM document_comments WHERE id = ? AND document_id = ? AND deleted_at IS NULL', commentId, id), 'Comment not found.', 404);
-    const result = input.active ? run('INSERT OR IGNORE INTO document_comment_reactions VALUES (?, ?, ?)', commentId, actor.id, emoji)
-      : run('DELETE FROM document_comment_reactions WHERE comment_id = ? AND person_id = ? AND emoji = ?', commentId, actor.id, emoji);
-    if (result.changes) run('UPDATE documents SET updated_at = ? WHERE id = ?', nextIssueTimestamp(item), id);
-    return { updated: Boolean(result.changes) };
-  });
-}
+    return item;
+  },
+  notify(actor, id, { commentId, body, previous = '', root }) {
+    if (root) notifyDocumentThread(actor, id, root, commentId, body);
+    notifyDocumentMentions(actor, id, body, previous, commentId);
+  },
+  changed: (id, timestamp) => run('UPDATE documents SET updated_at = ? WHERE id = ?', timestamp, id),
+});
 
 function purgeDocumentTree(id) {
   const files = all(`WITH RECURSIVE descendants(id) AS (

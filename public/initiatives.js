@@ -3,6 +3,7 @@ import { priorityIcon, priorityNames } from './priority.js';
 import { renderMarkdown } from './markdown.js';
 import { currentUserFilter, initiativeDirectoryColumns as directoryColumns, initiativeDirectoryTabs as directoryTabs, planningViewMenu, projectColorOptions, projectDependencyFilters, projectIconOptions, resolvePersonFilter, roadmapScales, roadmapScheduleModes } from './planning-views.js';
 import { icon } from './icons.js';
+import { matchesFilterRules, matchesTargetDate, targetDateFilters } from './issue-filters.js';
 
 export const initiativeStatuses = ['Proposed', 'Planned', 'Active', 'Completed', 'Canceled'];
 const health = { on_track: ['↗', 'On track'], at_risk: ['◒', 'At risk'], off_track: ['!', 'Off track'] };
@@ -70,14 +71,14 @@ export function projectStatusIcon(data, id) {
   return `<span class="roadmap-state project-status-color ${escape(status?.color || 'gray')}" role="img" aria-label="${escape(name)}" title="${escape(status?.description || name)}">${glyph}</span>`;
 }
 
-function directoryControls(settings, definitions, active, hasRows, preview, savedView) {
+function directoryControls(settings, definitions, active, filtered, hasRows, preview, savedView) {
   const options = (choices, selected) => choices.map(([id, name]) => `<option value="${escape(id)}" ${String(id) === selected ? 'selected' : ''}>${escape(name)}</option>`).join('');
   const columns = Object.entries(directoryColumns);
   return `<div class="tracker-bar initiative-directory-bar"><div class="tabs initiative-tabs" aria-label="Initiative status">${directoryTabs.map(label => `<button type="button" class="tab ${settings.tab === label ? 'current' : ''}" data-action="filter-initiatives" data-value="${label}" aria-pressed="${settings.tab === label}">${label}</button>`).join('')}</div>
     <div class="tracker-actions">
-      <button type="button" class="view-control" popovertarget="initiative-filters" aria-label="Filter initiatives" title="Filter initiatives"><span class="filter-glyph" aria-hidden="true"></span>${active.size ? `<span class="count-badge" aria-label="${active.size} active filters">${active.size}</span>` : ''}</button>
-      <section class="toolbar-popover" id="initiative-filters" popover aria-label="Initiative filters"><div class="popover-header"><strong>Filters</strong><button type="button" class="text-button" data-action="clear-initiative-filters" ${active.size ? '' : 'disabled'}>Clear all</button></div><div class="filter-fields">
-      ${definitions.map(([key, label, choices]) => `<label><span>${label}</span><select id="initiative-filter-${key}" data-initiative-filter="${key}" class="filter-select">${options([['', 'Any'], ...choices], active.get(key) || '')}</select></label>`).join('')}</div></section>
+      <button type="button" class="view-control" popovertarget="initiative-filters" aria-label="Filter initiatives" title="Filter initiatives"><span class="filter-glyph" aria-hidden="true"></span>${filtered ? `<span class="count-badge" aria-label="${filtered} active filters">${filtered}</span>` : ''}</button>
+      <section class="toolbar-popover" id="initiative-filters" popover aria-label="Initiative filters"><div class="popover-header"><strong>Filters</strong><button type="button" class="text-button" data-action="clear-initiative-filters" ${filtered ? '' : 'disabled'}>Clear all</button></div><div class="filter-fields">
+      ${definitions.map(([key, label, choices]) => `<label><span>${label}</span><select id="initiative-filter-${key}" data-initiative-filter="${key}" class="filter-select">${options([['', 'Any'], ...choices], active.get(key) || '')}</select></label>`).join('')}</div><button type="button" class="button compact advanced-filter" data-action="edit-filter-rules">Advanced filter…</button></section>
       <button type="button" class="view-control" popovertarget="initiative-display" aria-label="Initiative display" title="Initiative display"><span class="display-glyph" aria-hidden="true"></span></button>
       <section class="toolbar-popover" id="initiative-display" popover aria-label="Initiative display options"><div class="popover-header"><strong>Display</strong></div><div class="filter-fields">
       <label><span>Sort by</span><select id="initiative-order" class="filter-select">${options([['recent', 'Recently updated'], ...columns], settings.order)}</select></label>
@@ -91,18 +92,14 @@ function directoryControls(settings, definitions, active, hasRows, preview, save
     </div></div>`;
 }
 
-export function initiativeDirectory(data, settings, filters, avatar, collapsed, previewId, savedView) {
-  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-  const initiatives = new Map(data.initiatives.map(item => [item.id, item]));
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+const latestHealth = data => new Map([...Map.groupBy(data.initiativeActivity.filter(update => update.health), update => update.initiative_id)]
+  .map(([id, updates]) => [id, updates[0].health]));
+
+function filterDefinitions(data, filters) {
   const people = new Map(data.people.map(person => [person.id, person]));
-  const projects = new Map(data.projects.map(project => [project.id, project]));
-  const parentLinks = Map.groupBy(data.initiativeHierarchy, edge => edge.child_id);
-  const projectLinks = Map.groupBy(data.initiativeProjectRollups, link => link.initiative_id);
-  const updates = Map.groupBy(data.initiativeActivity.filter(update => update.health), update => update.initiative_id);
-  const favorites = new Set(data.favorites.filter(item => item.kind === 'initiative').map(item => item.resource_id));
   const owners = new Set(data.initiatives.map(item => item.owner_id));
   const usedLabels = new Set(data.initiatives.flatMap(item => item.label_ids || []));
-  const labels = data.labels.filter(label => usedLabels.has(label.id));
   const labelChoices = data.labels.filter(label => usedLabels.has(label.id) || label.id === filters.label).map(label => [label.id, label.name + (label.team_id ? ` (${byId(data.teams, label.team_id)?.name || 'Team'})` : ' (Workspace)')
     + (label.archived_at ? ' · Archived' : '')]);
   const definitions = [
@@ -114,20 +111,48 @@ export function initiativeDirectory(data, settings, filters, avatar, collapsed, 
     ['favorite', 'Favorites', [['yes', 'Favorites only']]],
     ['label', 'Label', [['none', 'No labels'], ...labelChoices]],
   ];
-  const active = new Map(definitions.filter(([key, , choices]) => choices.some(([id]) => String(id) === filters[key]))
-    .map(([key]) => [key, filters[key]]));
-  const inTab = data.initiatives.filter(item => settings.tab === 'Archived' ? item.archived_at
-    : !item.archived_at && (settings.tab === 'All initiatives' || item.status === settings.tab));
-  const rows = inTab.filter(item => {
-    const values = { team: item.team_id || 'workspace', owner: item.owner_id || 'none', priority: String(item.priority),
-      health: updates.get(item.id)?.[0].health || 'none', favorite: favorites.has(item.id) ? 'yes' : '' };
-    const assigned = item.label_ids || [];
-    return [...active].every(([key, value]) => {
-      if (key === 'owner') return values.owner === resolvePersonFilter(value, data.viewer);
-      if (key !== 'label') return values[key] === value;
-      return value === 'none' ? !assigned.length : assigned.includes(value);
-    });
-  }).map(item => {
+  return definitions;
+}
+
+// Nested conditions offer the quick filters plus status and target date.
+export function initiativeRuleFields(data) {
+  const fields = filterDefinitions(data, {}).map(([key, label, choices]) => [key, [label, choices.map(([id, name]) => ({ id: String(id), name }))]]);
+  return { status: ['Status', initiativeStatuses.map(name => ({ id: name, name }))], ...Object.fromEntries(fields), target: ['Target date', targetDateFilters] };
+}
+
+export function matchingInitiatives(data, tab, filters, rules = filters.rules) {
+  const healthById = latestHealth(data);
+  const favorites = new Set(data.favorites.filter(item => item.kind === 'initiative').map(item => item.resource_id));
+  const day = isoDay(todayDay());
+  const tests = {
+    status: (item, value) => item.status === value,
+    team: (item, value) => (item.team_id || 'workspace') === value,
+    owner: (item, value) => (item.owner_id || 'none') === resolvePersonFilter(value, data.viewer),
+    priority: (item, value) => String(item.priority) === value,
+    health: (item, value) => (healthById.get(item.id) || 'none') === value,
+    favorite: item => favorites.has(item.id),
+    label: (item, value) => value === 'none' ? !item.label_ids?.length : Boolean(item.label_ids?.includes(value)),
+    target: (item, value) => matchesTargetDate(item.target_date, value, day, !['Completed', 'Canceled'].includes(item.status)),
+  };
+  const active = new Map(filterDefinitions(data, filters).filter(([key, , choices]) => choices.some(([id]) => String(id) === filters[key])).map(([key]) => [key, filters[key]]));
+  const inTab = data.initiatives.filter(item => tab === 'Archived' ? item.archived_at : !item.archived_at && (tab === 'All initiatives' || item.status === tab));
+  return { active, inTab, items: inTab.filter(item => [...active].every(([key, value]) => tests[key](item, value))
+    && (!rules || matchesFilterRules(rules, (field, value) => tests[field](item, value)))) };
+}
+
+export function initiativeDirectory(data, settings, filters, avatar, collapsed, previewId, savedView, rulesChip) {
+  const initiatives = new Map(data.initiatives.map(item => [item.id, item]));
+  const people = new Map(data.people.map(person => [person.id, person]));
+  const projects = new Map(data.projects.map(project => [project.id, project]));
+  const parentLinks = Map.groupBy(data.initiativeHierarchy, edge => edge.child_id);
+  const projectLinks = Map.groupBy(data.initiativeProjectRollups, link => link.initiative_id);
+  const updates = Map.groupBy(data.initiativeActivity.filter(update => update.health), update => update.initiative_id);
+  const usedLabels = new Set(data.initiatives.flatMap(item => item.label_ids || []));
+  const labels = data.labels.filter(label => usedLabels.has(label.id));
+  const definitions = filterDefinitions(data, filters);
+  const { active, inTab, items } = matchingInitiatives(data, settings.tab, filters);
+  const filtered = active.size + Number(Boolean(filters.rules));
+  const rows = items.map(item => {
     const linked = (projectLinks.get(item.id) || []).map(link => projects.get(link.project_id)).filter(Boolean);
     const parents = (parentLinks.get(item.id) || []).map(edge => initiatives.get(edge.parent_id)).filter(Boolean).sort(byName);
     return { item, parents, labels: labels.filter(label => item.label_ids?.includes(label.id)), owner: people.get(item.owner_id), health: updates.get(item.id)?.[0].health,
@@ -185,8 +210,8 @@ export function initiativeDirectory(data, settings, filters, avatar, collapsed, 
     };
     return `<tr data-initiative-row="${id}">${columns.map(([key]) => `<td>${cells[key]}</td>`).join('')}</tr>`;
   };
-  const controls = directoryControls(settings, definitions, active, shown.length > 0, preview, savedView);
-  if (!shown.length) return `${controls}<div id="initiative-directory-preview" hidden></div><div class="initiative-directory initiative-empty"><p>${active.size && inTab.length ? 'No initiatives match these filters.' : 'No initiatives in this view.'}</p>${active.size ? '<button type="button" class="text-button" data-action="clear-initiative-filters">Clear filters</button>' : ''}</div>`;
+  const controls = directoryControls(settings, definitions, active, filtered, shown.length > 0, preview, savedView) + rulesChip;
+  if (!shown.length) return `${controls}<div id="initiative-directory-preview" hidden></div><div class="initiative-directory initiative-empty"><p>${filtered && inTab.length ? 'No initiatives match these filters.' : 'No initiatives in this view.'}</p>${filtered ? '<button type="button" class="text-button" data-action="clear-initiative-filters">Clear filters</button>' : ''}</div>`;
   const details = preview ? directoryPreview(data, preview, shown[index - 1], shown[index + 1], updates.get(previewId)?.[0], avatar)
     : '<div id="initiative-directory-preview" hidden></div>';
   return `${controls}<div class="initiative-directory-layout">${details}<div class="initiative-directory" tabindex="0" role="region" aria-label="Initiative list"><table class="initiative-table" aria-label="Initiatives"><thead><tr>

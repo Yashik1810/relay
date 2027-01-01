@@ -49,7 +49,11 @@ before(async () => {
   const log = console.log;
   const listening = new Promise(resolve => { console.log = message => resolve(String(message).match(/http:\S+/)[0]); });
   globalThis.fetch = receiver;
+  // The server's own timers would deliver webhooks between a test's steps.
+  const { setInterval } = globalThis;
+  globalThis.setInterval = () => ({ unref() {} });
   server = await import('../server.mjs');
+  globalThis.setInterval = setInterval;
   ({ db } = await import('../db.mjs'));
   address = await listening;
   console.log = log;
@@ -114,6 +118,16 @@ test('issues can be created, changed, commented on, archived and deleted', async
   await read(`/issues/${issue.id}`, 'GET', undefined, 404);
   await read('/nothing', 'GET', undefined, 404);
   await read('/issues/PRD-11/comments/extra', 'GET', undefined, 404);
+});
+
+test('project comments can be read and added', async () => {
+  const project = (await read('/projects')).data[0];
+  const { data: comment } = await write(`/projects/${project.id}/comments`, 'POST', { body: 'On track?' }, 201);
+  const { data: reply } = await write(`/projects/${project.id}/comments`, 'POST', { body: 'Yes', reply_to_id: comment.id }, 201);
+  assert.deepEqual([comment.project, reply.reply_to_id, comment.edited_at], [{ id: project.id, name: project.name }, comment.id, null]);
+  assert.deepEqual((await read(`/projects/${project.id}/comments`)).data.map(item => item.body), ['On track?', 'Yes']);
+  await write(`/projects/${project.id}/comments`, 'POST', { body: 'Hi', quote: 'x' }, 400);
+  await write('/projects/missing/comments', 'POST', { body: 'Hi' }, 404);
 });
 
 test('lists are paged and filtered without gaps or repeats', async () => {

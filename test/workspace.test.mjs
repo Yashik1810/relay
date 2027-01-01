@@ -6079,6 +6079,70 @@ test('automations respect team ownership, run once per event, avoid loops, and r
   assert.equal((await read()).automations.some(item => item.id === overdue), false);
 });
 
+test('saved project and initiative views keep nested filters and protect the resources inside them', async t => {
+  const address = await startServer(t);
+  const owner = client(address);
+  const member = client(address);
+  const guest = client(address);
+  const password = 'A local test passphrase';
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Planning filters', password });
+  for (const [actor, name, role] of [[member, 'member', 'member'], [guest, 'guest', 'guest']]) {
+    const invite = await owner.request('/api/settings/invitations', 'POST', { email: `${name}@example.test`, role, team_ids: ['studio'] }, 201);
+    await actor.request('/api/invitations/accept', 'POST', { token: invite.token, name, password });
+  }
+  const is = (field, ...values) => ({ field, op: 'is', values });
+  const any = (...rules) => ({ match: 'any', rules });
+  const all = (...rules) => ({ match: 'all', rules });
+  const save = (scope, rules, status = 201, more = { visibility: 'workspace' }) => owner.request('/api/views', 'POST', { name: 'Nested', config: { scope, display: {}, filters: { priority: '1', rules } }, ...more }, status);
+  const studio = { visibility: 'team', share_team_id: 'studio' };
+  const find = async (actor, id) => (await actor.request('/api/workspace')).views.find(view => view.id === id);
+
+  // Project views.
+  const statuses = '/api/settings/project-statuses';
+  const { id: status } = await owner.request(statuses, 'POST', { name: 'In delivery', category: 'started', color: 'purple' }, 201);
+  const { id: later } = await owner.request(statuses, 'POST', { name: 'Shipping', category: 'started', color: 'green' }, 201);
+  const rules = all(is('status', status, 'Planned'), any(is('lead', 'me', 'none'), { field: 'label', op: 'not', values: ['none'] }, is('initiative', 'none'), is('target', 'overdue')));
+  const saved = await save('projects', rules, 201, studio);
+  assert.deepEqual((await find(member, saved.id)).config.filters, { priority: '1', rules });
+  assert.ok(await find(guest, saved.id));
+  for (const invalid of [null, [], all(), all(is('assignee', 'me')), all(is('status', 'missing')), all(is('health', 'great')), all(is('target', 'week'))]) await save('projects', invalid, 400);
+
+  const platform = await save('projects', any(all(is('team', 'platform'))), 201, studio);
+  assert.ok(await find(member, platform.id));
+  assert.equal(await find(guest, platform.id), undefined);
+  const { id: initiative } = await owner.request('/api/initiatives', 'POST', { name: 'Platform goals', status: 'Active', team_id: 'platform' }, 201);
+  const linked = await save('projects', any(is('initiative', initiative)));
+  const goals = await save('initiatives', all(is('status', 'Active', 'Planned'), any(is('team', 'platform'), is('owner', 'me'))));
+  assert.ok(await find(member, linked.id));
+  assert.ok(await find(member, goals.id));
+  await owner.request('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  for (const view of [platform, linked, goals]) assert.equal(await find(member, view.id), undefined);
+  assert.ok(await find(member, saved.id));
+
+  // People outside a guest's teams stay hidden.
+  const { people } = await owner.request('/api/workspace');
+  const outside = await owner.request('/api/settings/invitations', 'POST', { email: 'outside@example.test', role: 'member', team_ids: [] }, 201);
+  await client(address).request('/api/invitations/accept', 'POST', { token: outside.token, name: 'Outside', password });
+  const hidden = (await owner.request('/api/workspace')).people.find(person => !people.some(known => known.id === person.id));
+  await owner.request('/api/settings/teams/studio', 'PATCH', { visibility: 'private', member_ids: people.filter(person => ['member', 'guest'].includes(person.name)).map(person => person.id) });
+  const personal = await save('projects', all(is('member', hidden.id)), 201, studio);
+  assert.ok(await find(member, personal.id));
+  assert.equal(await find(guest, personal.id), undefined);
+
+  // Initiative views.
+  for (const invalid of [all(is('member', 'me')), all(is('status', 'Todo')), all(is('favorite', 'no'))]) await save('initiatives', invalid, 400);
+
+  // Replacing a project status updates nested conditions.
+  const replacement = `${statuses}/${status}/replacement`;
+  const input = { replacement_id: later, version: 1 };
+  const impact = await owner.request(replacement, 'POST', input);
+  assert.equal(impact.views, 1);
+  await owner.request(replacement, 'PATCH', { ...input, revision: impact.revision });
+  const updated = await find(owner, saved.id);
+  assert.deepEqual(updated.config.filters.rules.rules[0].values, [later, 'Planned']);
+  assert.equal(updated.version, saved.version + 1);
+});
+
 test('saved issue views keep nested filters and protect the resources inside them', async t => {
   const address = await startServer(t);
   const owner = client(address);

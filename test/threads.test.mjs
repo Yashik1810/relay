@@ -113,3 +113,72 @@ test('document comments have replies, resolutions and Inbox notices', async () =
   const secret = (await owner(`/api/documents/${hidden}/comments`, 'POST', { body: 'Hm' })).id;
   await member(`/api/documents/${hidden}/comments/${secret}/resolution`, 'PATCH', { resolved: true }, 404);
 });
+
+test('project comments have quotes, replies, resolutions and Inbox notices', async () => {
+  const project = (await owner('/api/projects', 'POST', { name: 'Export', description: 'Ship the export on Friday.', team_ids: ['studio'] })).id;
+  const path = `/api/projects/${project}`;
+  const post = async (person, body) => (await person(`${path}/comments`, 'POST', body)).id;
+  const find = async id => (await member('/api/workspace')).projectComments.find(comment => comment.id === id);
+  const notices = async person => (await person('/api/workspace')).inbox.filter(notice => notice.project_comment_id).map(notice => [notice.kind, notice.project_comment_id]);
+  const version = async () => (await owner('/api/workspace')).projects.find(item => item.id === project).version;
+  const before = await version();
+
+  const root = await post(owner, { body: 'Which export?', quote: 'the export', quote_before: 'Ship ' });
+  assert.deepEqual([(await find(root)).quote, (await find(root)).author], ['the export', 'Owner']);
+  assert.deepEqual(await notices(member), [], 'only followers hear about a comment');
+  const reply = await post(member, { body: 'The CSV one.', reply_to_id: root });
+  assert.deepEqual(await notices(owner), [['project_comment_reply', reply]]);
+  await member(`${path}/comments`, 'POST', { body: 'Nested', reply_to_id: reply }, 400);
+  await member(`${path}/comments`, 'POST', { body: ' ' }, 400);
+  await member('/api/projects/reliability/comments', 'POST', { body: 'Lost', reply_to_id: root }, 404);
+  await member(`${path}/comments/${root}`, 'PATCH', { version: 1, body: 'Mine now' }, 403);
+  assert.equal(await version(), before, 'commenting does not interrupt someone editing the project');
+
+  // A follower who is also mentioned gets one notice, and losing the mention on an edit removes it.
+  await member(`${path}/subscription`, 'PATCH', { subscribed: true });
+  const followed = await post(owner, { body: 'Any news?' });
+  const mention = await post(owner, { body: `[@Member](#person/${memberId}) ready?` });
+  assert.deepEqual((await notices(member)).sort(), [['project_comment', followed], ['project_comment_mention', mention]].sort());
+  await owner(`${path}/comments/${mention}`, 'PATCH', { version: 1, body: 'Ready?' });
+  assert.deepEqual(await notices(member), [['project_comment', followed]]);
+  const notice = (await member('/api/workspace')).inbox.find(item => item.project_comment_id === followed);
+  await member(`/api/inbox/${notice.id}`, 'PATCH', { read: true });
+  assert.ok((await member('/api/workspace')).inbox.find(item => item.id === notice.id).read_at);
+  await owner(`/api/inbox/${notice.id}`, 'PATCH', { read: true }, 404);
+
+  await owner(`${path}/comments/${reply}/resolution`, 'PATCH', { resolved: true });
+  assert.deepEqual([(await find(root)).resolved_by_id, (await find(root)).resolution_id], [ownerId, reply]);
+  await member(`${path}/comments/${root}/reaction`, 'PATCH', { emoji: '🎉', active: true });
+  assert.deepEqual((await owner('/api/workspace')).projectCommentReactions.map(reaction => [reaction.comment_id, reaction.emoji, reaction.name]), [[root, '🎉', 'Member']]);
+  await owner(`${path}/comments/${root}`, 'DELETE', { version: 1 });
+  assert.deepEqual([(await find(root)).body, (await find(root)).quote], ['', null]);
+  await member(`${path}/comments/${reply}`, 'DELETE', { version: 1 });
+  assert.equal(await find(root), undefined, 'a deleted comment goes once nothing depends on it');
+
+  const archived = (await owner('/api/workspace')).projects.find(item => item.id === project);
+  assert.equal(archived.can_comment, true);
+  await owner(`${path}/archive`, 'PATCH', { archived: true, version: archived.version });
+  await member(`${path}/comments`, 'POST', { body: 'Too late' }, 403);
+  assert.equal((await member('/api/workspace')).projects.find(item => item.id === project).can_comment, false);
+  assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0);
+});
+
+test('project comments stay inside the teams that can open the project', async () => {
+  const project = (await owner('/api/projects', 'POST', { name: 'Quiet', team_ids: ['platform'] })).id;
+  const path = `/api/projects/${project}/comments`;
+  await member(`/api/projects/${project}/subscription`, 'PATCH', { subscribed: true });
+  const first = (await owner(path, 'POST', { body: 'Open for now' })).id;
+  const seen = async () => {
+    const state = await member('/api/workspace');
+    return [state.projectComments.some(comment => comment.project_id === project), state.inbox.some(notice => notice.project_id === project)];
+  };
+  assert.deepEqual(await seen(), [true, true]);
+  await owner('/api/settings/teams/platform', 'PATCH', { visibility: 'private', member_ids: [] });
+  await owner(path, 'POST', { body: `[@Member](#person/${memberId}) hidden` });
+  assert.deepEqual(await seen(), [false, false]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM project_comment_notifications WHERE person_id = ?').get(memberId).count >= 1, true);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM project_comment_notifications WHERE person_id = ? AND kind = 'project_comment_mention' AND project_comment_id <> ?").get(memberId, first).count, 0);
+  await member(path, 'POST', { body: 'Let me in' }, 404);
+  await member(`${path}/${first}/resolution`, 'PATCH', { resolved: true }, 404);
+  await owner('/api/settings/teams/platform', 'PATCH', { visibility: 'workspace', member_ids: [] });
+});

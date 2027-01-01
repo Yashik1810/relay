@@ -4,6 +4,8 @@ import { renderMarkdown } from './markdown.js';
 
 const quoteLimit = 1_000;
 const contextLength = 40;
+const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const commentDate = value => date.format(new Date(value));
 
 // Offsets count the visible text, so formatting inside the selection doesn't matter.
 export function selectedQuote(container) {
@@ -103,4 +105,37 @@ export function resolvedThread(comment, { contents, author, resolver, time, reso
         <span class="resolved-excerpt">${escape(`${author ? `${author}: ` : ''}${excerpt(comment)}`)}</span></span></summary>
       ${contents}${writable ? `<button type="button" class="button compact reopen-thread" data-action="reopen-thread" data-id="${escape(comment.id)}">Reopen thread</button>` : ''}
     </details>${resolution ? `<div class="thread-resolution"><strong>${escape(resolution.author)}</strong><div class="activity-comment markdown-content">${renderMarkdown(resolution.body)}</div></div>` : ''}`;
+}
+
+// Comments and replies under a document or project.
+export function pageDiscussion({ comments, reactions, can_comment: canComment }, data, commentReactions, openResolved) {
+  const reacted = Map.groupBy(reactions, reaction => reaction.comment_id);
+  const replies = Map.groupBy(comments.filter(comment => comment.reply_to_id), comment => comment.reply_to_id);
+  const control = (action, label, comment, style = 'button compact') => `<button type="button" class="${style}" data-action="${action}" data-id="${escape(comment.id)}">${label}</button>`;
+  const contents = (comment, root) => {
+    if (comment.deleted_at) return '<p class="muted deleted-comment">Comment deleted</p>';
+    const actions = !canComment ? '' : [
+      !root && control('reply-page-comment', 'Reply', comment),
+      !root && !comment.resolved_at && control('resolve-thread', 'Resolve', comment),
+      root && root.resolution_id !== comment.id && control('resolve-thread', 'Resolve with this reply', comment),
+      comment.author_id === data.viewer && control('edit-page-comment', 'Edit', comment),
+      comment.author_id === data.viewer && control('delete-page-comment', 'Delete', comment, 'text-button'),
+    ].filter(Boolean).join('');
+    return `<header><strong>${escape(comment.author)}</strong> <time datetime="${escape(comment.created_at)}">${commentDate(comment.created_at)}</time>
+      ${root?.resolution_id === comment.id ? '<span class="subtle-tag">Resolution</span>' : ''}${actions ? `<div class="settings-actions">${actions}</div>` : ''}</header>
+      ${quoteBlock(comment)}<div class="markdown-content">${renderMarkdown(comment.body)}</div>
+      ${canComment || reacted.has(comment.id) ? commentReactions(comment.id, reacted.get(comment.id) || [], canComment, 'react-page-comment') : ''}`;
+  };
+  const thread = comment => {
+    const answers = replies.get(comment.id) || [];
+    const body = contents(comment) + (answers.length ? `<div class="page-replies">${answers.map(reply =>
+      `<article class="page-comment" id="page-comment-${escape(reply.id)}" tabindex="-1">${contents(reply, comment)}</article>`).join('')}</div>` : '');
+    return `<article class="page-comment" id="page-comment-${escape(comment.id)}" tabindex="-1">${comment.resolved_at ? resolvedThread(comment, {
+      contents: body, author: comment.deleted_at ? '' : comment.author, resolver: data.people.find(person => person.id === comment.resolved_by_id)?.name,
+      time: commentDate(comment.resolved_at), resolution: answers.find(reply => reply.id === comment.resolution_id), open: openResolved.has(comment.id),
+      writable: canComment, key: comment.id }) : body}</article>`;
+  };
+  return `<section class="page-discussion" aria-labelledby="page-comments-title"><header><h3 id="page-comments-title">Comments</h3>
+      ${canComment ? '<button type="button" class="button compact" data-action="add-page-comment">Add comment</button>' : ''}</header>
+      ${comments.length ? comments.filter(comment => !comment.reply_to_id).map(thread).join('') : '<p class="milestone-empty">No comments yet.</p>'}</section>`;
 }

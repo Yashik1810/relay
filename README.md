@@ -76,7 +76,8 @@ The workspace owner can manage workspace resources. Team members with a standard
 - Dismiss individual or selected Inbox notices to clear them from the active queue. Use **Undo** or **Dismissed → Restore to Inbox** to bring them back. A new update on the same issue can bring its notice back with its existing snooze.
 - Open **Notification preferences** from the sidebar or Inbox menu to choose which new events reach Inbox. Pause delivery until a local time or define daily quiet hours in a time zone. Held notifications arrive when delivery resumes if the source is still accessible and the alert still applies. Existing Inbox items retain their read and snooze state while delivery is paused.
 - Enable **Deliver a daily Inbox digest** to batch new notices at a chosen time each day. Digests wait for active pauses and quiet hours to end. Open, select, read, or snooze each notice using the usual Inbox controls.
-- Use **Follow updates** on a project to receive newly posted updates in Inbox. Each notice opens the exact update in project activity. Use **Copy link** on an update to share it with someone who has project access.
+- Discuss a project under **Comments** on its Overview, or select text in the description to comment on it. Anyone who can open the project can comment, reply, react, and resolve threads, just as on an issue. Archived projects are read-only.
+- Use **Follow updates** on a project to receive newly posted updates and comments in Inbox. Each notice opens the exact update or comment. Use **Copy link** on an update to share it with someone who has project access.
 - **Follow updates** on an initiative to receive its new updates in Inbox. Each notice links to the specific update in Activity. Update authors and initiative managers can edit or remove the update.
 - Use **Hierarchy** on an initiative overview to manage its parents and children or create a child in context. An initiative can have multiple parents in a hierarchy of up to five levels. Project totals count shared projects once, and the Projects tab can show only directly linked projects.
 - Edit the summary directly on the initiative overview. Initiative managers can add and maintain shared URLs under **Resources**, alongside the initiative’s documents.
@@ -88,7 +89,7 @@ Open **More → Releases** to group a team's issues under a version. Set a stage
 
 ## Advanced filters
 
-Open **Filters → Advanced filter** in an issue view, or press `Shift F`, to combine conditions. Each group matches all or any of its conditions, a condition can include or exclude several values, and groups nest up to three levels. An advanced filter applies together with the quick filters and is saved with the view.
+Open **Filters → Advanced filter** in a list of issues, projects, or initiatives, or press `Shift F`, to combine conditions. Each group matches all or any of its conditions, a condition can include or exclude several values, and groups nest up to three levels. An advanced filter applies together with the quick filters and is saved with the view.
 
 ## Automations
 

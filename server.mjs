@@ -9,7 +9,8 @@ import { reorderIssues } from './issue-ordering.mjs';
 import { acceptInvitation, allowAuthentication, createInvitation, endSession, needsSetup, revokeInvitation, saveProfile, saveAppearance, accountSessions, revokeAccountSessions, recordSessionRequest, changePassword, saveWorkspaceIdentity, sessionActor, setupOwner, signIn, startSession, workspace } from './auth.mjs';
 import { activeProjectInTeam, activeTeam, assignablePeople, requireActiveTeam, canAssign, canEditProject, canManageSavedView, canReadSavedView, canReadSharedViewFilters, canSeeProject, canSeeTeam, canSeeView, canSeeViewScope, canShareViewWithTeam, changeWorkspaceMemberAccess, changeWorkspaceMemberRole, eligibleProjectOwner, isTeamDefaultView, moveProjectView, moveSavedView, nextIssueTimestamp, projectLabelTeamIds, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
 import { defaultProjectStatus, initiativeDirectorySettings, projectColorOptions, projectDependencyFilters, projectDirectorySettings, projectIconOptions, projectViewFilters, projectViewScope } from './public/planning-views.js';
-import { changeProjectSubscription, documentNotifications, markInboxRead, issueSubscribers, manageIssueSubscription, notifyAssignment, notifyMentions, notifySubscribers, notifyThreadParticipants, projectNotifications, releaseInboxNotices, setSubscription, subscribeAutomatically, updateNotification, updateNotifications } from './notifications.mjs';
+import { changeProjectSubscription, documentNotifications, markInboxRead, issueSubscribers, manageIssueSubscription, notifyAssignment, notifyMentions, notifySubscribers, notifyThreadParticipants, projectCommentNotifications, projectNotifications, releaseInboxNotices, setSubscription, subscribeAutomatically, updateNotification, updateNotifications } from './notifications.mjs';
+import { projectCommentSnapshot, projectDiscussion } from './project-comments.mjs';
 import { notificationPreferences, saveNotificationPreferences } from './notification-preferences.mjs';
 import { clearReviewConnectionRequest, requestReviewConnection, reviewSetup, setReviewNavigation } from './reviews.mjs';
 import { insightsCsv, issueInsights } from './insights.mjs';
@@ -51,7 +52,7 @@ import { createDraft, draftForSubmission, draftSummaries, readDraft, removeDraft
 import { changeDuplicate } from './duplicates.mjs';
 import { attachmentId } from './public/markdown-config.js';
 import { issueDisplaySettings } from './public/issue-display.js';
-import { validFilterRules } from './public/issue-filters.js';
+import { filterFieldValues, filterSchemas, validFilterRules } from './public/issue-filters.js';
 import { downloadAttachment, projectFileSnapshot, removeCommentAttachments, removeProjectFile, saveCommentAttachments, saveDescriptionAttachments, uploadAttachment } from './attachments.mjs';
 import { issueRetention, purgeDeletedIssues, recentlyDeletedIssues } from './issue-retention.mjs';
 import { currentRecurrence, generateIssueOccurrences, pauseSourceRecurrence, previewRecurrence, recurrenceSnapshot, removeRecurrence, saveRecurrence } from './recurrences.mjs';
@@ -62,9 +63,7 @@ import { applyProjectUpdateReminders, previewProjectCadence, projectReminderNoti
 import { allowPublicIntake, intakeFormDirectory, intakeIssueSources, manageIntakeForms, readIntakeAnswers, readIntakeForm, saveIntakeForm, submitIntakeForm } from './intake.mjs';
 import { listCustomerRequests, manageFollowupLink, markCustomerConversationRead, postCustomerMessage, readCustomerRequest, readPublicFollowup, saveCustomerAccount, setCustomerRequestLinks } from './customer-requests.mjs';
 import { applyRequestResponseAlerts, requestResponseAlerts, saveTeamResponseRule, teamResponseRule } from './request-sla.mjs';
-import { canReadDocument, changeDocumentComment, changeDocumentLifecycle, changeDocumentReaction, changeDocumentResolution, changeProjectDocumentLink, createDocument, documentAccess, documentHistory,
-  documentSnapshot, documentSubtree, favoriteDocument, moveDocument, newDocumentMentionable, purgeDeletedDocuments, readDocument, restoreDocumentVersion,
-  saveDocument, searchDocuments, visibleProjectDocumentLinks, visitDocument } from './documents.mjs';
+import { canReadDocument, changeDocumentLifecycle, changeProjectDocumentLink, createDocument, documentAccess, documentDiscussion, documentHistory, documentSnapshot, documentSubtree, favoriteDocument, moveDocument, newDocumentMentionable, purgeDeletedDocuments, readDocument, restoreDocumentVersion, saveDocument, searchDocuments, visibleProjectDocumentLinks, visitDocument } from './documents.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -1083,8 +1082,10 @@ function planningViewConfig(actor, { scope, display, filters }) {
   const projects = projectViewScope(scope);
   assert(filters && typeof filters === 'object' && !Array.isArray(filters), 'Invalid filters.');
   const allowed = projects ? projectViewFilters : ['team', 'owner', 'priority', 'health', 'favorite', 'label'];
-  assert(Object.entries(filters).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 128), 'Invalid view filters.');
-  assert(!filters.status || projectStatus(filters.status), 'Choose a valid status.');
+  const { rules, ...fields } = filters;
+  assert(Object.entries(fields).every(([key, value]) => allowed.includes(key) && typeof value === 'string' && value.length <= 128), 'Invalid view filters.');
+  assert(rules === undefined || validFilterRules(rules, filterSchemas[projects ? 'project' : 'initiative']), 'Choose valid filter conditions.');
+  assert(!projects || filterFieldValues(filters, 'status').every(status => projectStatus(status)), 'Choose a valid status.');
   assert(!filters.priority || /^[0-4]$/.test(filters.priority), 'Choose a valid priority.');
   assert(!filters.health || ['none', 'on_track', 'at_risk', 'off_track'].includes(filters.health), 'Choose valid health.');
   assert(!filters.favorite || filters.favorite === 'yes', 'Choose a valid favorites filter.');
@@ -1364,10 +1365,11 @@ async function answer(req, res) {
         cycleForecastHistory: actor.role === 'guest' ? [] : cycleForecastHistory(state.cycles),
         documents, deletedDocuments, projectDocumentLinks: visibleProjectDocumentLinks(state.projects, documents), projectFiles: projectFileSnapshot(state.projects),
         favorites: organizeFavorites(actor, [...state.favorites, ...documentFavorites]), favoriteFolders: favoriteFolders(actor),
-        inbox: [...state.inbox, ...documentNotifications(actor), ...requestResponseAlerts(actor), ...projectNotifications(actor),
+        inbox: [...state.inbox, ...documentNotifications(actor), ...requestResponseAlerts(actor), ...projectNotifications(actor), ...projectCommentNotifications(actor),
           ...projectReminderNotifications(actor), ...initiativeNotifications(actor), ...savedViewNotifications(actor)].sort((a, b) => b.updated_at - a.updated_at),
         projectSubscriptions: all('SELECT project_id FROM project_subscriptions WHERE person_id = ?', actor.id)
           .map(follow => follow.project_id).filter(id => state.projects.some(project => project.id === id)),
+        ...projectCommentSnapshot(state.projects),
         issueDrafts: draftSummaries(actor, state.teams.map(team => team.id)),
         deletedIssues: recentlyDeletedIssues(actor, state.teams),
         deletedProjects: recentlyDeletedProjects(actor),
@@ -1595,7 +1597,7 @@ async function answer(req, res) {
     const documentThread = path.match(/^\/api\/documents\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})\/(reaction|resolution)$/i);
     if (documentThread && method === 'PATCH') {
       const [, id, commentId, action] = documentThread;
-      const result = (action === 'reaction' ? changeDocumentReaction : changeDocumentResolution)(actor, id, commentId, input);
+      const result = documentDiscussion[action === 'reaction' ? 'react' : 'resolve'](actor, id, commentId, input);
       if (result.updated) publish({ people: documentAudience([id]) });
       return json(res, 200, result);
     }
@@ -1619,7 +1621,7 @@ async function answer(req, res) {
         if (!detail && ['archive', 'deleted'].includes(section)) mutate = () => changeDocumentLifecycle(actor, id, section, input);
       }
       if (section === 'comments' && (!detail && method === 'POST' || detail && ['PATCH', 'DELETE'].includes(method))) {
-        mutate = () => changeDocumentComment(actor, id, detail, input, method === 'DELETE');
+        mutate = () => documentDiscussion.change(actor, id, detail, input, method === 'DELETE');
       }
       if (mutate) {
         const affected = section === 'move' ? documentSubtree(id) : [id];
@@ -1934,6 +1936,7 @@ async function answer(req, res) {
     const initiativeUpdateRoute = path.match(/^\/api\/initiatives\/([a-z0-9-]+)\/updates\/([a-z0-9-]+)$/i);
     const milestone = path.match(/^\/api\/projects\/([a-z0-9-]+)\/milestones(?:\/([a-z0-9-]+))?$/i);
     const projectUpdate = path.match(/^\/api\/projects\/([a-z0-9-]+)\/updates(?:\/([a-z0-9-]+))?$/i);
+    const projectComment = path.match(/^\/api\/projects\/([a-z0-9-]+)\/comments(?:\/([0-9a-f-]{36})(?:\/(reaction|resolution))?)?$/i);
     const projectSubscription = path.match(/^\/api\/projects\/([a-z0-9-]+)\/subscription$/i);
     const projectCadence = path.match(/^\/api\/projects\/([a-z0-9-]+)\/update-reminders(?:\/(preview))?$/i);
     const projectResource = path.match(/^\/api\/projects\/([a-z0-9-]+)\/resources(?:\/([a-z0-9-]+))?$/i);
@@ -1993,6 +1996,15 @@ async function answer(req, res) {
         const result = saveProjectUpdate(actor, projectId, input, id);
         publish({ teams: result.teams });
         return json(res, id ? 200 : 201, { id: result.id });
+      }
+    }
+    if (projectComment) {
+      const [, projectId, id, action] = projectComment;
+      if (action ? method === 'PATCH' : id ? ['PATCH', 'DELETE'].includes(method) : method === 'POST') {
+        const result = action ? projectDiscussion[action === 'reaction' ? 'react' : 'resolve'](actor, projectId, id, input)
+          : projectDiscussion.change(actor, projectId, id, input, method === 'DELETE');
+        if (result.updated !== false) publish({ teams: projectTeamIds(projectId) });
+        return json(res, id ? 200 : 201, result);
       }
     }
     if (projectResource) {

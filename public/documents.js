@@ -2,7 +2,7 @@ import { escape } from './accounts.js';
 import { icon } from './icons.js';
 import { renderMarkdown } from './markdown.js';
 import { resetEditorSource } from './editor.js';
-import { quoteBlock, resolvedThread } from './text-comments.js';
+import { pageDiscussion } from './text-comments.js';
 
 export const documentIcons = [
   { id: 'document', name: 'Page', symbol: '▤' }, { id: 'notebook', name: 'Notebook', symbol: '▧' },
@@ -104,32 +104,6 @@ export function documentDetail(item, detail, data, commentReactions, openResolve
   const children = data.documents.filter(child => child.parent_id === item.id && !child.effectively_archived);
   const canAdd = item.can_edit && item.published_at;
   const permission = item.effectively_archived ? 'Archived' : !item.published_at ? 'Draft' : item.audience === 'private' ? 'Restricted' : '';
-  const reactions = Map.groupBy(detail.reactions, reaction => reaction.comment_id);
-  const replies = Map.groupBy(detail.comments.filter(comment => comment.reply_to_id), comment => comment.reply_to_id);
-  const control = (action, label, comment, style = 'button compact') => `<button type="button" class="${style}" data-action="${action}" data-id="${escape(comment.id)}">${label}</button>`;
-  const contents = (comment, root) => {
-    if (comment.deleted_at) return '<p class="muted deleted-comment">Comment deleted</p>';
-    const actions = !detail.can_comment ? '' : [
-      !root && control('reply-document-comment', 'Reply', comment),
-      !root && !comment.resolved_at && control('resolve-thread', 'Resolve', comment),
-      root && root.resolution_id !== comment.id && control('resolve-thread', 'Resolve with this reply', comment),
-      comment.author_id === data.viewer && control('edit-document-comment', 'Edit', comment),
-      comment.author_id === data.viewer && control('delete-document-comment', 'Delete', comment, 'text-button'),
-    ].filter(Boolean).join('');
-    return `<header><strong>${escape(comment.author)}</strong> <time datetime="${escape(comment.created_at)}">${documentDate(comment.created_at)}</time>
-      ${root?.resolution_id === comment.id ? tag('Resolution') : ''}${actions ? `<div class="settings-actions">${actions}</div>` : ''}</header>
-      ${quoteBlock(comment)}<div class="markdown-content">${renderMarkdown(comment.body)}</div>
-      ${detail.can_comment || reactions.has(comment.id) ? commentReactions(comment.id, reactions.get(comment.id) || [], detail.can_comment, 'react-document-comment') : ''}`;
-  };
-  const thread = comment => {
-    const answers = replies.get(comment.id) || [];
-    const body = contents(comment) + (answers.length ? `<div class="document-replies">${answers.map(reply =>
-      `<article class="document-comment" id="document-comment-${escape(reply.id)}" tabindex="-1">${contents(reply, comment)}</article>`).join('')}</div>` : '');
-    return `<article class="document-comment" id="document-comment-${escape(comment.id)}" tabindex="-1">${comment.resolved_at ? resolvedThread(comment, {
-      contents: body, author: comment.deleted_at ? '' : comment.author, resolver: data.people.find(person => person.id === comment.resolved_by_id)?.name,
-      time: documentDate(comment.resolved_at), resolution: answers.find(reply => reply.id === comment.resolution_id), open: openResolved.has(comment.id),
-      writable: detail.can_comment, key: comment.id }) : body}</article>`;
-  };
   return `<article class="document-detail" aria-label="Document"><header class="document-header">
     <div class="document-path"><a href="${escape(documentIndexLink(item.scope_kind, item.scope_id, 'all'))}">${escape(documentScopeName(data, item) || 'Documents')}</a>
       ${parent ? `<span aria-hidden="true">›</span><a href="#documents/${escape(parent.id)}">${escape(parent.title)}</a>` : ''}</div>
@@ -139,9 +113,7 @@ export function documentDetail(item, detail, data, commentReactions, openResolve
     ${children.length || canAdd ? `<section class="document-children" aria-labelledby="document-children-title"><header><h3 id="document-children-title">Subpages</h3>
       ${canAdd ? `<button type="button" class="button compact" data-action="create-subdocument" data-id="${escape(item.id)}">New subpage</button>` : ''}</header>
       ${children.map(child => documentRow(child, data)).join('')}</section>` : ''}
-    <section class="document-discussion" aria-labelledby="document-comments-title"><header><h3 id="document-comments-title">Comments</h3>
-      ${detail.can_comment ? '<button type="button" class="button compact" data-action="comment-document">Add comment</button>' : ''}</header>
-      ${detail.comments.length ? detail.comments.filter(comment => !comment.reply_to_id).map(thread).join('') : '<p class="milestone-empty">No comments yet.</p>'}</section>
+    ${pageDiscussion(detail, data, commentReactions, openResolved)}
   </article>`;
 }
 

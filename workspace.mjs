@@ -87,6 +87,14 @@ export function canSeeProject(actor, projectId) {
   return Boolean(project && project.deleted_at == null && projectTeamIds(projectId).some(team => canSeeTeam(actor, team)));
 }
 
+export const projectRow = id => one('SELECT * FROM projects WHERE id = ?', id);
+
+export function canDiscussProject(actor, projectId) {
+  const project = projectRow(projectId);
+  return Boolean(project && project.archived_at == null && project.deleted_at == null
+    && projectTeamIds(projectId).some(team => activeTeam(team) && canSeeTeam(actor, team)));
+}
+
 export function canManageProject(actor, projectId) {
   const teams = projectTeamIds(projectId);
   return actor.role !== 'guest' && teams.some(activeTeam) && teams.every(team => canSeeTeam(actor, team));
@@ -182,7 +190,7 @@ export function snapshot(actor, documents = []) {
     const canManage = canManageProject(actor, project.id);
     const ownerEligible = eligibleProjectOwner(project.owner_id, projectTeamIds(project.id));
     const canTransfer = canManage && !project.archived_at && (actor.role === 'owner' || project.owner_id === actor.id);
-    return { ...project, can_manage: canManage, can_edit: canManage && project.archived_at == null,
+    return { ...project, can_manage: canManage, can_edit: canManage && project.archived_at == null, can_comment: canDiscussProject(actor, project.id),
       owner_id: ownerEligible || canTransfer ? project.owner_id ?? null : null,
       owner_eligible: ownerEligible, can_transfer_ownership: canTransfer,
       label_ids: (projectLabelIds.get(project.id) || []).map(link => link.label_id) };
@@ -374,6 +382,7 @@ export function canSeeViewScope(actor, scope) {
 export function canSeeView(actor, config) {
   const projects = projectViewScope(config.scope);
   for (const projectLabel of filterFieldValues(config.filters, projects ? 'label' : 'projectLabel')) {
+    if (projects && projectLabel === 'none') continue;
     const group = projectLabelGroupId(projectLabel);
     const entry = group ? one('SELECT team_id FROM project_label_groups WHERE id = ?', group)
       : one('SELECT team_id FROM project_labels WHERE id = ?', projectLabel);
@@ -388,19 +397,19 @@ export function canSeeView(actor, config) {
       const entry = one('SELECT team_id FROM project_label_groups WHERE id = ?', id);
       if (!entry || entry.team_id && !canSeeTeam(actor, entry.team_id)) return false;
     }
-    const initiative = config.filters.initiative;
-    return !initiative || canSeeInitiative(actor, one('SELECT team_id, deleted_at FROM initiatives WHERE id = ?', initiative));
+    return filterFieldValues(config.filters, 'team').every(id => canSeeTeam(actor, id))
+      && filterFieldValues(config.filters, 'initiative').every(id => id === 'none' || canSeeInitiative(actor, one('SELECT team_id, deleted_at FROM initiatives WHERE id = ?', id)));
   }
   if (!canSeeViewScope(actor, config.scope)) return false;
   const projectTeam = config.filters.projectTeam;
   if (projectTeam && (!config.scope.startsWith('projects/') || !canSeeTeam(actor, projectTeam)
     || !one('SELECT 1 FROM project_teams WHERE project_id = ? AND team_id = ?', config.scope.split('/')[1], projectTeam))) return false;
   if (config.scope !== 'initiatives') return true;
-  const { team, label } = config.filters;
-  if (team && team !== 'workspace' && !canSeeTeam(actor, team)) return false;
-  if (!label || label === 'none') return true;
-  const entry = one('SELECT team_id FROM labels WHERE id = ?', label);
-  return Boolean(entry && (!entry.team_id || canSeeTeam(actor, entry.team_id)));
+  return filterFieldValues(config.filters, 'team').every(id => id === 'workspace' || canSeeTeam(actor, id))
+    && filterFieldValues(config.filters, 'label').every(id => {
+      const entry = id !== 'none' && one('SELECT team_id FROM labels WHERE id = ?', id);
+      return id === 'none' || Boolean(entry && (!entry.team_id || canSeeTeam(actor, entry.team_id)));
+    });
 }
 
 export function canShareViewWithTeam(actor, teamId) {
@@ -414,7 +423,7 @@ function isViewTeamMember(actor, teamId) {
 export function canReadSharedViewFilters(actor, config) {
   if (config.scope === 'initiatives') return true;
   const values = field => filterFieldValues(config.filters, field).filter(value => value !== 'none');
-  const people = (projectViewScope(config.scope) ? values('lead') : [...values('assignee'), ...values('creator')])
+  const people = (projectViewScope(config.scope) ? [...values('lead'), ...values('member')] : [...values('assignee'), ...values('creator')])
     .filter(person => person !== currentUserFilter);
   if (people.length && actor.role === 'guest') {
     const visible = new Set(visibleTeams(actor).flatMap(team => assignablePeople(team)));

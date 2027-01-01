@@ -8,7 +8,7 @@ const nodeAt = (root, path) => path.reduce((node, index) => node.rules[index], r
 const option = (value, label, selected) => `<option value="${escape(value)}" ${value === selected ? 'selected' : ''}>${escape(label)}</option>`;
 
 // Builds the nested filter form inside container and calls onChange after each edit. value() returns the finished rules, or null.
-export function connectFilterEditor(container, rules, { fields, valueName, onChange }) {
+export function connectFilterEditor(container, rules, { fields, labels = issueFilterFields, valueName, onChange }) {
   const root = rules ? structuredClone(rules) : { match: 'all', rules: [newCondition()] };
   const chosen = node => node.values.map(value => valueName(node.field, value)).join(' or ') || 'Choose values';
 
@@ -16,12 +16,12 @@ export function connectFilterEditor(container, rules, { fields, valueName, onCha
     const items = (fields[node.field]?.[1] || []).map(item => ({ id: String(item.id), name: item.name }));
     const known = new Set(items.map(item => item.id));
     for (const value of node.values) if (!known.has(value)) items.unshift({ id: value, name: valueName(node.field, value) });
-    const names = Object.keys(issueFilterFields).filter(field => fields[field] || field === node.field);
-    return `<select class="filter-select" data-rule-field aria-label="Field">${names.map(field => option(field, issueFilterFields[field], node.field)).join('')}</select>
+    const names = Object.keys(labels).filter(field => fields[field] || field === node.field);
+    return `<select class="filter-select" data-rule-field aria-label="Field">${names.map(field => option(field, labels[field], node.field)).join('')}</select>
       <select class="filter-select" data-rule-op aria-label="Comparison">${option('is', 'is', node.op)}${option('not', 'is not', node.op)}</select>
       <details class="filter-values"><summary><span>${escape(chosen(node))}</span></summary><div class="filter-value-list">
         ${items.length > 8 ? '<input type="search" data-rule-search placeholder="Search values…" aria-label="Search values">' : ''}
-        <div class="filter-value-options" role="group" aria-label="${escape(issueFilterFields[node.field])} values">${items.map(item => `<label><input type="checkbox" data-rule-value value="${escape(item.id)}" ${node.values.includes(item.id) ? 'checked' : ''}><span>${escape(item.name)}</span></label>`).join('')
+        <div class="filter-value-options" role="group" aria-label="${escape(labels[node.field])} values">${items.map(item => `<label><input type="checkbox" data-rule-value value="${escape(item.id)}" ${node.values.includes(item.id) ? 'checked' : ''}><span>${escape(item.name)}</span></label>`).join('')
           || '<p class="field-hint">Nothing to choose yet.</p>'}</div></div></details>
       <button type="button" class="icon-button" data-rule-action="remove" aria-label="Remove condition" title="Remove condition">${icon('close')}</button>`;
   }

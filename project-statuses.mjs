@@ -1,3 +1,4 @@
+import { filterFieldValues, replaceFilterValue } from './public/issue-filters.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { all, now, one, run, transaction } from './db.mjs';
 import { defaultProjectStatus, projectColorOptions, projectStatusCategories, projectViewScope } from './public/planning-views.js';
@@ -65,8 +66,8 @@ export function replaceProjectStatus(actor, id, input, apply = false) {
     assert(source.version === input.version, 'This status changed. Reopen it and try again.', 409);
     const projects = all('SELECT id, version, start_date, target_date FROM projects WHERE status = ? ORDER BY id', id);
     const templates = all("SELECT id, version FROM project_templates WHERE json_extract(config, '$.status') = ? ORDER BY id", id);
-    const views = all(`SELECT id, version, json_extract(config, '$.scope') AS scope FROM views
-      WHERE json_extract(config, '$.filters.status') = ? ORDER BY id`, id).filter(view => projectViewScope(view.scope));
+    const views = all('SELECT id, version, config FROM views ORDER BY id').map(view => ({ ...view, config: JSON.parse(view.config) }))
+      .filter(({ config }) => projectViewScope(config.scope) && filterFieldValues(config.filters, 'status').includes(id));
     const revision = createHash('sha256').update(JSON.stringify([source, replacement, projects, templates, views])).digest('hex');
     const impact = { projects: projects.length, templates: templates.length, views: views.length, revision,
       name: replacement.name, categoryChanged: source.category !== replacement.category };
@@ -78,7 +79,11 @@ export function replaceProjectStatus(actor, id, input, apply = false) {
       run('UPDATE projects SET status = ?, start_date = ?, updated_at = ?, version = version + 1 WHERE id = ?', replacement.id, start, timestamp, project.id);
     }
     for (const template of templates) run("UPDATE project_templates SET config = json_set(config, '$.status', ?), version = version + 1 WHERE id = ?", replacement.id, template.id);
-    for (const view of views) run("UPDATE views SET config = json_set(config, '$.filters.status', ?), version = version + 1 WHERE id = ?", replacement.id, view.id);
+    for (const { id: viewId, config } of views) {
+      if (config.filters.status === id) config.filters.status = replacement.id;
+      if (config.filters.rules) config.filters.rules = replaceFilterValue(config.filters.rules, 'status', value => value === id, replacement.id);
+      run('UPDATE views SET config = ?, version = version + 1 WHERE id = ?', JSON.stringify(config), viewId);
+    }
     run('UPDATE project_status_catalog SET archived_at = COALESCE(archived_at, ?), version = version + 1 WHERE id = ?', timestamp, source.id);
     return { id, ...impact };
   });

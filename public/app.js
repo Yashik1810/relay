@@ -6,7 +6,7 @@ import { icon } from './icons.js';
 import { filterSettingsNavigation, settingsNavigation, workspaceSetupStatus } from './settings-navigation.js';
 import { auditFilters, auditLink, auditResults } from './audit-log.js';
 import { reviewsPage } from './reviews.js';
-import { markQuotes, quoteBlock, resolvedThread, selectedQuote, showQuotedText } from './text-comments.js';
+import { markQuotes, pageDiscussion, quoteBlock, resolvedThread, selectedQuote, showQuotedText } from './text-comments.js';
 import { apiKeyFields, developerPage, keyList, secretReady, webhookFields } from './developer.js';
 import { branchName, connectRepositoryFields, issuePullRequests } from './github.js';
 import { automationFields, automationInput, automationsPage } from './automations.js';
@@ -19,7 +19,7 @@ import { cycleCalendarDay, cycleCalendarLink, cycleCalendarView } from './cycle-
 import { connectMarkdownReferences, renderMarkdown } from './markdown.js';
 import { attachmentPath, mentionText } from './markdown-config.js';
 import { connectEditorReferences, hasPendingUploads, markdownEditor, resetEditorSource, uploadFile } from './editor.js';
-import { dayValue, dependencyConflict, disconnectRoadmap, initiativeDetail, initiativeDirectory, initiativeStatuses, initiativeUpdateLink, isoDay, linkedProjects, matchesProjectDependency, positionRoadmap, projectDependencyIndex, projectHealthIcon, projectMarker, projectRoadmap, projectStatusIcon as catalogStatusIcon, relatedInitiatives, roadmapCenterDay, roadmapControls, todayDay } from './initiatives.js';
+import { dayValue, dependencyConflict, disconnectRoadmap, initiativeDetail, initiativeDirectory, initiativeRuleFields, initiativeStatuses, initiativeUpdateLink, isoDay, linkedProjects, matchesProjectDependency, matchingInitiatives, positionRoadmap, projectDependencyIndex, projectHealthIcon, projectMarker, projectRoadmap, projectStatusIcon as catalogStatusIcon, relatedInitiatives, roadmapCenterDay, roadmapControls, todayDay } from './initiatives.js';
 import { currentUserFilter, defaultProjectStatus, initiativeDirectorySettings, planningViewMenu, projectBoardGroups, projectColorOptions, projectDependencyFilters, projectDirectorySettings, projectIconOptions, projectLabelChoiceKey, projectLabelGroupId, projectLabelGroupKey, projectListColumns, projectSorts, projectStatusCategories, projectViewFilters, projectViewScope, resolvePersonFilter, roadmapScales } from './planning-views.js';
 import { documentAutosave, documentDetail, documentDirectory, documentDirectoryRows, documentFields, documentGroup, documentIcons, documentLocation, documentScopeName } from './documents.js';
 import { intakeBuilder, intakeDirectory, intakeFormLink, intakeSettingsLink, intakeTeamLink, manageIntakePage, readIntakeBuilder, rebuildIntakeFields, requestPage, syncResponseFields, updateIntakeBuilderPreview } from './intake.js';
@@ -29,7 +29,7 @@ import { matchesTerms, matchesSearchOperator, matchesWorkspaceSearch, searchTerm
 import { defaultHomeLayout, homeSections } from './home-layout.js';
 import { boardOnlyProperties, issueDisplayProperties, issueDisplaySettings, issueSortFields, orderIssueLanes } from './issue-display.js';
 import { connectIssueTouchDrag } from './issue-touch-drag.js';
-import { describeFilterRules, filterConditions, issueFilterFields, matchesFilterRules } from './issue-filters.js';
+import { describeFilterRules, filterConditions, initiativeFilterFields, issueFilterFields, matchesFilterRules, matchesTargetDate, projectFilterFields, targetDateFilters } from './issue-filters.js';
 import { connectFilterEditor } from './filter-editor.js';
 
 const main = document.querySelector('#main');
@@ -78,7 +78,7 @@ let data;
 const documentDisplay = { query: '', sort: 'updated', layout: 'table', favorites: false };
 let documentLoad;
 let lastDocumentVisit;
-let lastDocumentFocus;
+let lastPageFocus;
 let inboxDocumentLoad;
 let documentSearchTimer;
 let searchFocusOrigin;
@@ -349,7 +349,7 @@ function updateRoute() {
     projectViewDraft = undefined;
     initiativePreviewId = initiativePreviewOrigin = undefined;
     lastDocumentVisit = undefined;
-    lastDocumentFocus = undefined;
+    lastPageFocus = undefined;
     if (!route.page.startsWith('settings/intake/')) intakeManagement = undefined;
     customerPage = undefined;
     customerMessage = undefined;
@@ -632,14 +632,18 @@ function renderDocument(container, item) {
   container.innerHTML = documentLoad.detail ? documentDetail(item, documentLoad.detail, data, commentReactions, openResolved)
     : documentLoad.error ? empty('Document unavailable', documentLoad.error) : '<p class="document-loading" role="status">Loading document…</p>';
   if (documentLoad.detail) markQuotes(container.querySelector('#document-content'), documentLoad.detail.comments, container);
+  focusLinkedComment(container);
+}
+
+function focusLinkedComment(container) {
   const focus = currentRoute().focus;
-  if (focus && lastDocumentFocus !== focus) {
+  if (focus && lastPageFocus !== focus) {
     const target = document.getElementById(focus);
-    if (target && container.contains(target) && target.matches('.document-comment, .document-content')) {
-      lastDocumentFocus = focus;
+    if (target && container.contains(target) && target.matches('.page-comment, .document-content')) {
+      lastPageFocus = focus;
       focusDiscussionTarget(target);
     }
-  } else if (!focus) lastDocumentFocus = undefined;
+  } else if (!focus) lastPageFocus = undefined;
 }
 
 function context() {
@@ -964,7 +968,7 @@ function render() {
   const focusedCycleAdd = document.activeElement?.matches('[data-action="add-issues-to-cycle"]');
   const reviewDemoOpen = main.querySelector('.reviews-demo')?.open;
   const focusedReview = document.activeElement?.closest('.reviews-page') && document.activeElement;
-  const focusedComment = document.activeElement?.closest('.document-comment')?.id;
+  const focusedComment = document.activeElement?.closest('.page-comment')?.id;
   const focusedProjectCheck = document.activeElement?.dataset.projectCheck;
   const focusedProjectGroup = focusedProjectCheck && document.activeElement.closest('tbody')?.dataset.projectGroup;
   const focusedMilestone = document.activeElement?.closest('.milestone-row .settings-actions')?.closest('.milestone-row')?.dataset.milestoneId;
@@ -1148,8 +1152,7 @@ function render() {
       `<button type="button" class="button primary" data-action="recover-document" data-id="${escape(id)}">Recover document</button>`);
     else if (item) {
       renderDocument(pageContent, item);
-      const comment = focusedComment && document.activeElement === document.body && document.getElementById(focusedComment);
-      if (comment) (comment.querySelector('.resolved-thread > summary') || comment).focus({ preventScroll: true });
+      restoreCommentFocus(focusedComment);
     }
     else pageContent.innerHTML = empty('Document unavailable', 'The document may have moved or your access may have changed.');
   } else if (deletedPlanning) {
@@ -1200,13 +1203,14 @@ function render() {
     if (viewport) positionRoadmap(viewport, previousRoadmap);
   } else if (project) {
     renderProject(pageContent, project, section, view);
+    restoreCommentFocus(focusedComment);
   } else if (page === 'initiatives' && data.role !== 'guest' && (!id || item)) {
     pageContent.classList.add('initiative-page');
     if (item && roadmap.id !== id) roadmap = { ...roadmap, id, pivot: todayDay(), status: '', dependency: '', linkScope: 'all' };
     pageContent.innerHTML = item ? initiativeDetail(data, item, ['projects', 'activity'].includes(section) ? section : 'overview', roadmap, avatar,
       projects => timelineProjectGroups(projects.map(project => ({ project, health: updatesFor(project.id)[0]?.health })), roadmap),
       projectGroupOptions())
-      : initiativeDirectory(data, initiativeDisplay(), currentInitiativeFilters(), avatar, collapsedInitiatives(), initiativePreviewId, view);
+      : initiativeDirectory(data, initiativeDisplay(), currentInitiativeFilters(), avatar, collapsedInitiatives(), initiativePreviewId, view, planningRulesChip());
     const directory = pageContent.querySelector('.initiative-directory[tabindex]');
     if (directory && initiativeScroll !== undefined) directory.scrollLeft = initiativeScroll;
     if (!item) {
@@ -2121,11 +2125,12 @@ function displayInbox(results) {
   const initiative = route.notice && notification?.initiative_id && inboxResource(notification);
   const update = project ? get('projectUpdates', notification.project_update_id)
     : initiative && data.initiativeActivity.find(entry => entry.update_key === notification.initiative_update_key);
+  const comment = project && get('projectComments', notification.project_comment_id);
   const reminder = project && notification.project_reminder_id;
   const view = route.notice && notification?.view_id && inboxResource(notification);
-  const previewRecord = route.notice && (issue || documentItem || update || reminder || view) ? { id: notification.id } : issue;
+  const previewRecord = route.notice && (issue || documentItem || update || comment || reminder || view) ? { id: notification.id } : issue;
   displayQueuePreview(detail, previewRecord, view ? inboxSavedViewPreview(view, notification)
-    : reminder ? inboxProjectReminderPreview(project, notification) : update ? inboxPlanningUpdatePreview(project || initiative, update, notification)
+    : reminder ? inboxProjectReminderPreview(project, notification) : update || comment ? inboxPlanningUpdatePreview(project || initiative, update || comment, notification)
     : documentItem ? inboxDocumentPreview(documentItem, notification) : issue ? inboxPreview(issue, notification) : requested
     ? '<div class="queue-detail-empty"><h2 id="inbox-issue-title" tabindex="-1">Notification unavailable</h2><button type="button" class="button compact" data-action="close-inbox-preview">Back to inbox</button></div>'
     : `<div class="queue-detail-empty"><span class="inbox-empty-icon" aria-hidden="true">${icon('inbox')}</span><strong>${unread.length ? `${unread.length} unread ${unread.length === 1 ? 'notification' : 'notifications'}` : 'You’re caught up'}</strong>${items.length ? '<p>Select a notification to see its details.</p>' : ''}</div>`, requested);
@@ -2162,14 +2167,15 @@ function inboxProjectReminderPreview(project, notice) {
 }
 
 function inboxPlanningUpdatePreview(item, update, notification) {
-  const actor = get('people', update.author_id);
-  const link = notification.initiative_id ? initiativeUpdateLink(update) : projectUpdateLink(update);
+  const actor = get('people', update.author_id) || inboxDocumentActor(notification);
+  const comment = notification.project_comment_id;
+  const link = comment ? `#projects/${update.project_id}?focus=page-comment-${update.id}` : notification.initiative_id ? initiativeUpdateLink(update) : projectUpdateLink(update);
   return `<header class="queue-detail-header"><button class="icon-button" type="button" data-action="close-inbox-preview" aria-label="Back to inbox">${icon('back')}</button>
-    <a class="button compact" href="${link}">Open update ${icon('external')}</a></header>
+    <a class="button compact" href="${link}">${comment ? 'Open comment' : 'Open update'} ${icon('external')}</a></header>
     <div class="queue-detail-body"><div class="inbox-detail-event">${avatar(actor)} <span>${escape(inboxActivity(notification, actor))}
       · <time datetime="${update.created_at}">${escape(timestamp(update.created_at))}</time></span></div>
       <h2 id="inbox-issue-title" tabindex="-1">${escape(item.name)}</h2>
-      <div class="preview-meta">${healthBadge(update.health)}</div>
+      ${comment ? update.quote ? `<blockquote class="comment-quote">${escape(update.quote)}</blockquote>` : '' : `<div class="preview-meta">${healthBadge(update.health)}</div>`}
       <div class="preview-description markdown-content">${renderMarkdown(update.body)}</div>
       <div class="inbox-detail-actions">${notificationActions(notification)}</div></div>`;
 }
@@ -2190,7 +2196,7 @@ function inboxDocumentPreview(item, notification) {
   const time = notification.updated_at;
   const { detail, error } = inboxDocumentLoad;
   const comment = detail?.comments.find(comment => comment.id === notification.comment_id);
-  const target = notification.comment_id ? `document-comment-${notification.comment_id}` : 'document-content';
+  const target = notification.comment_id ? `page-comment-${notification.comment_id}` : 'document-content';
   const openLabel = notification.comment_id ? 'Open comment' : 'Open document';
   const preview = notification.comment_id ? comment?.body : detail?.body;
   return `<header class="queue-detail-header"><button class="icon-button" type="button" data-action="close-inbox-preview" aria-label="Back to inbox" title="Back to inbox">${icon('back')}</button>
@@ -2485,7 +2491,7 @@ async function refreshLive() {
       toast('The cycle changed. Reopen it to review available issues.');
     }
     if (lostDocument) {
-      if (editing?.kind.startsWith('document-') && (!writePending || editing.autosave)) {
+      if ((editing?.kind.startsWith('document-') || editing?.kind === 'page-comment') && (!writePending || editing.autosave)) {
         editing.autosave?.dispose();
         formDialog.close();
         formDialog.replaceChildren();
@@ -2525,6 +2531,9 @@ async function refreshLive() {
     if (projectViewDraft && nextView && projectViewDraft.id === nextView.id && projectViewScope(nextView.config.scope)
         && (projectViewDraft.status || '') === (currentView.config.filters.status || '')) {
       projectViewDraft.status = nextView.config.filters.status || '';
+    }
+    if (projectViewDraft && nextView && projectViewDraft.id === nextView.id && JSON.stringify(projectViewDraft.rules) === JSON.stringify(currentView.config.filters.rules)) {
+      projectViewDraft.rules = nextView.config.filters.rules;
     }
     const savedStatus = savedView()?.config.filters.status;
     if (nextLanding && JSON.stringify(previousLanding.config) !== JSON.stringify(nextLanding.config)
@@ -2574,7 +2583,7 @@ async function initialize() {
   initiativeViewDraft = undefined;
   initiativePreviewId = initiativePreviewOrigin = undefined;
   documentLoad = lastDocumentVisit = undefined;
-  inboxDocumentLoad = lastDocumentFocus = undefined;
+  inboxDocumentLoad = lastPageFocus = undefined;
   intakeRequest = intakeManagement = undefined;
   customerPage = undefined;
   publicFollowup = customerMessage = undefined;
@@ -2689,8 +2698,7 @@ function cycleState(cycle) {
   return day <= cycle.end_date ? 'Current' : 'Past';
 }
 
-function projectDirectory(collection) {
-  const state = projectDisplay(collection);
+function projectRows(collection) {
   const teamProjects = collection.team && new Set(data.projectTeams.filter(link => link.team_id === collection.team.id).map(link => link.project_id));
   const initiatives = new Map(data.initiatives.filter(item => !item.archived_at).map(item => [item.id, item]));
   const projectInitiatives = Map.groupBy(data.initiativeProjects.filter(link => initiatives.has(link.initiative_id)), link => link.project_id);
@@ -2699,7 +2707,7 @@ function projectDirectory(collection) {
   const memberLinks = Map.groupBy(data.projectMembers, link => link.project_id);
   const recentUpdates = Map.groupBy(data.projectUpdates, update => update.project_id);
   const dependencies = projectDependencyIndex(data);
-  const rows = data.projects.filter(project => !project.archived_at && (!teamProjects || teamProjects.has(project.id))).map(project => {
+  return data.projects.filter(project => !project.archived_at && (!teamProjects || teamProjects.has(project.id))).map(project => {
     const issueList = visibleIssues.get(project.id) || [];
     const byMilestone = Map.groupBy(issueList, issue => issue.milestone_id);
     const milestone = milestones.get(project.id)?.find(item => {
@@ -2717,15 +2725,59 @@ function projectDirectory(collection) {
       assignees: [...new Set(issueList.map(issue => issue.assignee_id).filter(Boolean))].map(id => get('people', id)).filter(Boolean),
     };
   });
-  const lead = resolvePersonFilter(state.lead, data.viewer);
+}
+
+function matchingProjects(rows, state, rules = state.rules) {
+  const teams = Map.groupBy(data.projectTeams, link => link.project_id);
+  const day = today();
+  const person = value => resolvePersonFilter(value, data.viewer);
+  const tests = {
+    status: ({ project }, value) => project.status === value,
+    health: (row, value) => (row.health || 'none') === value,
+    priority: ({ project }, value) => project.priority === Number(value),
+    label: ({ project }, value) => value === 'none' ? !project.label_ids.length : matchesProjectLabel(project, value),
+    dependency: (row, value) => matchesProjectDependency(row.dependencies, value),
+    initiative: (row, value) => value === 'none' ? !row.initiatives.length : row.initiatives.some(item => item.id === value),
+    lead: ({ project }, value) => (project.lead_id || 'none') === person(value),
+    member: (row, value) => value === 'none' ? !row.members.length : row.members.some(member => member.id === person(value)),
+    team: ({ project }, value) => Boolean(teams.get(project.id)?.some(link => link.team_id === value)),
+    target: ({ project }, value) => matchesTargetDate(project.target_date, value, day, get('projectStatuses', project.status)?.category !== 'completed'),
+  };
+  const quick = projectViewFilters.filter(key => state[key]);
+  return rows.filter(row => quick.every(key => tests[key](row, state[key])) && (!rules || matchesFilterRules(rules, (field, value) => tests[field](row, value))));
+}
+
+function projectFilterChoices(rows, state) {
+  const initiatives = new Map(data.initiatives.filter(item => !item.archived_at).map(item => [item.id, item]));
   const leadIds = new Set(rows.map(row => row.project.lead_id));
-  const filtered = rows.filter(row => (!state.status || row.project.status === state.status)
-    && (!state.health || (row.health || 'none') === state.health)
-    && (!state.priority || row.project.priority === Number(state.priority))
-    && (!state.label || matchesProjectLabel(row.project, state.label))
-    && matchesProjectDependency(row.dependencies, state.dependency)
-    && (!state.initiative || row.initiatives.some(item => item.id === state.initiative))
-    && (!lead || (row.project.lead_id || 'none') === lead));
+  return [
+    ['status', 'Status', projectStatusOptions(undefined, true)],
+    ['health', 'Health', [...Object.entries(projectHealth).map(([id, { label }]) => ({ id, name: label })), { id: 'none', name: 'No updates' }]],
+    ['priority', 'Priority', priorityNames.map((name, id) => ({ id, name }))],
+    ['dependency', 'Dependencies', projectDependencyFilters],
+    ...(data.projectLabels.length || data.projectLabelGroups.length ? [['label', 'Project label', projectLabelFilterOptions()]] : []),
+    ['lead', 'Lead', [{ id: currentUserFilter, name: 'Me' }, { id: 'none', name: 'Unassigned' },
+      ...data.people.filter(person => leadIds.has(person.id) || person.id === state.lead),
+      ...(state.lead && ![currentUserFilter, 'none'].includes(state.lead) && !get('people', state.lead) ? [{ id: state.lead, name: 'Unavailable lead' }] : [])]],
+    ...(initiatives.size || state.initiative ? [['initiative', 'Initiative', [...initiatives.values(),
+      ...(state.initiative && !initiatives.has(state.initiative) ? [{ id: state.initiative, name: 'Unavailable initiative' }] : [])]]] : []),
+  ];
+}
+
+// Nested conditions offer the quick filters plus members, teams, and target dates.
+function projectRuleFields(rows) {
+  const fields = Object.fromEntries(projectFilterChoices(rows, {}).map(([key, label, items]) => [key, [label, items]]));
+  const people = none => [{ id: currentUserFilter, name: 'Me' }, { id: 'none', name: none }, ...data.people];
+  return { ...fields, lead: ['Lead', people('Unassigned')], member: ['Member', people('No members')], team: ['Team', data.teams], target: ['Target date', targetDateFilters],
+    ...(fields.label ? { label: ['Project label', [{ id: 'none', name: 'No label' }, ...fields.label[1]]] } : {}),
+    ...(fields.initiative ? { initiative: ['Initiative', [{ id: 'none', name: 'No initiative' }, ...fields.initiative[1]]] } : {}) };
+}
+
+function projectDirectory(collection) {
+  const state = projectDisplay(collection);
+  const rows = projectRows(collection);
+  const lead = resolvePersonFilter(state.lead, data.viewer);
+  const filtered = matchingProjects(rows, state);
   const order = {
     name: row => row.project.name, priority: row => row.project.priority || priorityNames.length,
     lead: row => row.lead?.name || '', target: row => row.project.target_date || '',
@@ -2739,19 +2791,8 @@ function projectDirectory(collection) {
     return (state.descending ? -compared : compared) || a.project.name.localeCompare(b.project.name);
   });
 
-  const filterChoices = [
-    ['status', 'Status', projectStatusOptions(undefined, true)],
-    ['health', 'Health', [...Object.entries(projectHealth).map(([id, { label }]) => ({ id, name: label })), { id: 'none', name: 'No updates' }]],
-    ['priority', 'Priority', priorityNames.map((name, id) => ({ id, name }))],
-    ['dependency', 'Dependencies', projectDependencyFilters],
-    ...(data.projectLabels.length || data.projectLabelGroups.length ? [['label', 'Project label', projectLabelFilterOptions()]] : []),
-    ['lead', 'Lead', [{ id: currentUserFilter, name: 'Me' }, { id: 'none', name: 'Unassigned' },
-      ...data.people.filter(person => leadIds.has(person.id) || person.id === state.lead),
-      ...(state.lead && ![currentUserFilter, 'none'].includes(state.lead) && !get('people', state.lead) ? [{ id: state.lead, name: 'Unavailable lead' }] : [])]],
-    ...(initiatives.size || state.initiative ? [['initiative', 'Initiative', [...initiatives.values(),
-      ...(state.initiative && !initiatives.has(state.initiative) ? [{ id: state.initiative, name: 'Unavailable initiative' }] : [])]]] : []),
-  ];
-  const activeFilters = filterChoices.filter(([key]) => state[key]).length;
+  const filterChoices = projectFilterChoices(rows, state);
+  const activeFilters = filterChoices.filter(([key]) => state[key]).length + Number(Boolean(state.rules));
   const filteredProjects = filtered.map(row => row.project);
   const results = filtered.length
     ? collection.timeline ? projectRoadmap(data, filteredProjects, state, avatar, { teamId: collection.team?.id, groups: timelineProjectGroups(filtered, state, lead) })
@@ -2767,7 +2808,7 @@ function projectDirectory(collection) {
     </nav><div class="tracker-actions">
     <button type="button" class="view-control" popovertarget="project-filters" aria-label="Filter projects" title="Filter projects"><span class="filter-glyph" aria-hidden="true"></span>${activeFilters ? `<span class="count-badge">${activeFilters}</span>` : ''}</button>
     <section class="toolbar-popover" id="project-filters" popover aria-label="Project filters"><div class="popover-header"><strong>Filters</strong><button type="button" class="text-button" data-action="clear-project-filters">Clear all</button></div><div class="filter-fields">
-    ${filterChoices.map(([key, label, choices]) => `<label><span>${label}</span><select class="filter-select" data-project-filter="${key}">${placeholder('Any', choices, state[key])}</select></label>`).join('')}</div></section>
+    ${filterChoices.map(([key, label, choices]) => `<label><span>${label}</span><select class="filter-select" data-project-filter="${key}">${placeholder('Any', choices, state[key])}</select></label>`).join('')}</div><button type="button" class="button compact advanced-filter" data-action="edit-filter-rules">Advanced filter…</button></section>
     <button type="button" class="view-control" popovertarget="project-display" aria-label="Project display" title="Project display"><span class="display-glyph" aria-hidden="true"></span></button>
     <section class="toolbar-popover" id="project-display" popover aria-label="Project display options"><div class="popover-header"><strong>Display</strong></div><div class="filter-fields">
     ${!collection.timeline || collection.view ? `<label><span>Layout</span><select id="project-list-layout" class="filter-select">${options([{ id: 'list', name: 'List' }, { id: 'cards', name: 'Cards' }, { id: 'board', name: 'Board' }, ...(collection.view ? [{ id: 'timeline', name: 'Timeline' }] : [])], state.layout)}</select></label>` : ''}
@@ -2777,7 +2818,7 @@ function projectDirectory(collection) {
     <label><span>Sort by</span><select id="project-order" class="filter-select">${options(projectSorts, state.sort)}</select></label>
     <label><span>Descending</span><input type="checkbox" id="project-descending" ${state.descending ? 'checked' : ''}></label></div></section>
     ${planningViewMenu('project', collection.view)}
-    </div></div>
+    </div></div>${planningRulesChip()}
     ${collection.timeline ? `<div class="roadmap-toolbar project-timeline-toolbar">${roadmapControls(state, projectGroupOptions())}</div>` : ''}${results}`;
 }
 
@@ -3060,6 +3101,23 @@ function projectTabs(projectId) {
     .sort((a, b) => a.project_position - b.project_position);
 }
 
+function projectDiscussion(project) {
+  const comments = data.projectComments.filter(comment => comment.project_id === project.id);
+  const ids = new Set(comments.map(comment => comment.id));
+  return { comments, reactions: data.projectCommentReactions.filter(reaction => ids.has(reaction.comment_id)), can_comment: project.can_comment };
+}
+
+// The open document or project, with the comments under it.
+function discussedPage() {
+  const { page, item } = context();
+  if (!item) return null;
+  if (page === 'documents') return documentLoad?.id === item.id && documentLoad.detail ? { page, item, ...documentLoad.detail } : null;
+  if (page !== 'projects') return null;
+  const teams = data.projectTeams.filter(link => link.project_id === item.id).map(link => link.team_id);
+  const members = new Set(teams.flatMap(team => data.mentionable[team] || []));
+  return { page, item, ...projectDiscussion(item), mentionable: data.people.filter(person => person.id !== data.viewer && members.has(person.id)) };
+}
+
 function renderProject(container, project, section, view) {
   const page = view || section === 'views' ? 'views' : ['issues', 'activity'].includes(section) ? section : 'overview';
   const route = `#projects/${project.id}`;
@@ -3096,10 +3154,14 @@ function renderProject(container, project, section, view) {
       <section class="project-description"><header><h3>Description</h3>
       ${project.can_edit ? `<button class="text-button" type="button" data-action="edit-project-property" data-field="description">${project.description ? 'Edit description' : 'Add description'}</button>` : ''}</header>
       <div id="project-description-content" class="markdown-content ${project.description ? '' : 'muted'}">${renderMarkdown(project.description || 'No description yet.')}</div></section>
-      ${projectUpdates(project)}${resourceLinks('project', project)}${documentGroup(data, 'project', project.id, project.can_edit)}${projectMilestones(project, issues)}${projectDependencies(project, dependencies)}`
+      ${projectUpdates(project)}${resourceLinks('project', project)}${documentGroup(data, 'project', project.id, project.can_edit)}${projectMilestones(project, issues)}${projectDependencies(project, dependencies)}${pageDiscussion(projectDiscussion(project), data, commentReactions, openResolved)}`
     : page === 'activity' ? projectUpdates(project, true) + projectIssueActivity(project) : page === 'views' && !view ? empty('Project view unavailable', 'This tab may have been removed or your access may have changed.') : ''}</div>
     ${properties}
   </div>`;
+  if (page === 'overview') {
+    markQuotes(container.querySelector('#project-description-content'), projectDiscussion(project).comments, container);
+    focusLinkedComment(container);
+  }
   if (page === 'issues' || view) renderIssuePage(container.querySelector('.project-detail-body'), view?.name || project.name, view, true);
 }
 
@@ -3984,12 +4046,19 @@ function renderFilterChips() {
     return `<button class="filter-chip" data-action="remove-filter" data-key="${key}" aria-label="Remove ${escape(name.toLowerCase())} filter"><span>${name}</span> ${escape(value)} <span aria-hidden="true">×</span></button>`;
   }).join('');
   if (filters.query) chips.insertAdjacentHTML('beforeend', `<button class="filter-chip" data-action="remove-filter" data-key="query" aria-label="Remove search filter" title="${escape(filters.query)}"><span>${filters.querySyntax === 'operators' ? 'Operators' : 'Search'}</span> <span class="filter-query-value">${escape(filters.query)}</span> <span aria-hidden="true">×</span></button>`);
-  if (filters.rules) {
-    const text = describeFilterRules(filters.rules, filterValueNames());
-    chips.insertAdjacentHTML('beforeend', `<span class="filter-chip filter-rules-chip"><button type="button" data-action="edit-filter-rules" aria-label="Edit advanced filter: ${escape(text)}" title="${escape(text)}">${escape(text)}</button>
-      <button type="button" data-action="remove-filter-rules" aria-label="Remove advanced filter">×</button></span>`);
-  }
+  if (filters.rules) chips.insertAdjacentHTML('beforeend', filterRulesChip(filterTarget()));
   document.querySelector('#clear-filters').hidden = !total;
+}
+
+function filterRulesChip({ rules, labels, valueName }) {
+  const text = describeFilterRules(rules, valueName, labels);
+  return `<span class="filter-chip filter-rules-chip"><button type="button" data-action="edit-filter-rules" aria-label="Edit advanced filter: ${escape(text)}" title="${escape(text)}">${escape(text)}</button>
+      <button type="button" data-action="remove-filter-rules" aria-label="Remove advanced filter">×</button></span>`;
+}
+
+function planningRulesChip() {
+  const target = filterTarget();
+  return target?.rules ? `<div class="active-filters">${filterRulesChip(target)}</div>` : '';
 }
 
 // Quick filter fields plus the ones only nested conditions offer.
@@ -4003,41 +4072,72 @@ function filterRuleFields() {
     ...(teams.length > 1 ? { team: ['Team', data.teams.filter(team => teams.includes(team.id))] } : {}) };
 }
 
-function filterValueNames(fields = filterRuleFields()) {
+function filterValueNames(fields, labels = issueFilterFields, collections = { label: 'labels', team: 'teams' }) {
   const names = new Map(Object.entries(fields).map(([field, [, items]]) => [field, new Map(items.map(item => [String(item.id), item.name]))]));
   return (field, value) => {
     const name = names.get(field)?.get(value);
     if (name) return name;
-    if (field === 'status') {
+    if (field === 'status' && labels === issueFilterFields) {
       const status = value.startsWith('id:') ? get('statuses', value.slice(3)) : { name: value };
       if (status) return status.name;
     }
-    return get({ label: 'labels', team: 'teams' }[field] || 'projects', value)?.name || `Unavailable ${issueFilterFields[field].toLowerCase()}`;
+    return get(collections[field] || 'projects', value)?.name || `Unavailable ${labels[field].toLowerCase()}`;
   };
 }
 
-function filterRulesForm() {
+// The page's nested filter: its conditions, the choices to offer, and how to count and apply matches.
+function filterTarget() {
+  const collection = projectCollection();
+  if (collection) {
+    const state = projectDisplay(collection);
+    const rows = projectRows(collection);
+    const fields = projectRuleFields(rows);
+    return { noun: 'project', labels: projectFilterFields, fields, rules: state.rules, others: projectViewFilters.some(key => state[key]),
+      valueName: filterValueNames(fields, projectFilterFields, { status: 'projectStatuses', lead: 'people', member: 'people', team: 'teams', label: 'projectLabels', initiative: 'initiatives' }),
+      count: rules => matchingProjects(rows, state, rules).length,
+      apply: rules => { state.rules = rules ?? undefined; render(); }, control: '[popovertarget="project-filters"]' };
+  }
+  const { page, id } = context();
+  if (page === 'initiatives' && !id) {
+    const current = currentInitiativeFilters();
+    const fields = initiativeRuleFields(data);
+    return { noun: 'initiative', labels: initiativeFilterFields, fields, rules: current.rules, others: Object.keys(current).some(key => key !== 'rules' && current[key]),
+      valueName: filterValueNames(fields, initiativeFilterFields, { owner: 'people', team: 'teams', label: 'labels' }),
+      count: rules => matchingInitiatives(data, initiativeDisplay().tab, current, rules).items.length,
+      apply: rules => { if (rules) current.rules = rules; else delete current.rules; render(); }, control: '[popovertarget="initiative-filters"]' };
+  }
+  if (!main.querySelector('#issue-results')) return null;
   const fields = filterRuleFields();
-  const others = Object.keys(filterDefinitions()).some(key => filters[key]) || filters.query;
-  openForm('Advanced filter', 'filter-rules', `<div id="filter-rules-editor"></div>
-    ${others ? '<p class="field-hint">Your other filters stay on. Issues must match those too.</p>' : ''}<p class="filter-match" role="status"></p>`, 'Apply filter');
-  formDialog.classList.add('filter-dialog');
   const issueDependencies = dependencies();
-  const editor = connectFilterEditor(formDialog.querySelector('#filter-rules-editor'), filters.rules, {
-    fields, valueName: filterValueNames(fields),
+  return { noun: 'issue', labels: issueFilterFields, fields, rules: filters.rules, others: Object.keys(filterDefinitions()).some(key => filters[key]) || filters.query,
+    valueName: filterValueNames(fields), count: rules => shownIssues(issueDependencies, rules).length,
+    apply: rules => {
+      const { rules: _previous, ...rest } = filters;
+      filters = rules ? { ...rest, rules } : rest;
+      renderResults();
+    }, control: '[popovertarget="property-filters"]' };
+}
+
+function filterRulesForm() {
+  const target = filterTarget();
+  if (!target) return;
+  openForm('Advanced filter', 'filter-rules', `<div id="filter-rules-editor"></div>
+    ${target.others ? `<p class="field-hint">Your other filters stay on. ${target.noun[0].toUpperCase()}${target.noun.slice(1)}s must match those too.</p>` : ''}<p class="filter-match" role="status"></p>`, 'Apply filter');
+  formDialog.classList.add('filter-dialog');
+  const editor = connectFilterEditor(formDialog.querySelector('#filter-rules-editor'), target.rules, {
+    fields: target.fields, labels: target.labels, valueName: target.valueName,
     onChange: () => {
-      const count = shownIssues(issueDependencies, editor.value()).length;
-      formDialog.querySelector('.filter-match').textContent = `${count} matching ${count === 1 ? 'issue' : 'issues'}`;
+      const count = target.count(editor.value());
+      formDialog.querySelector('.filter-match').textContent = `${count} matching ${target.noun}${count === 1 ? '' : 's'}`;
     },
   });
   editing.rules = editor;
 }
 
 function setFilterRules(rules) {
-  const { rules: _previous, ...rest } = filters;
-  filters = rules ? { ...rest, rules } : rest;
-  renderResults();
-  main.querySelector('[popovertarget="property-filters"]')?.focus();
+  const target = filterTarget();
+  target?.apply(rules);
+  if (target) main.querySelector(target.control)?.focus();
 }
 
 function issueGroupOptions() {
@@ -4870,12 +4970,17 @@ function commentReactions(id, reactions, writable, action = 'react-comment') {
       <div class="issue-actions-menu reaction-picker" id="comment-reactions-${id}" popover aria-label="Choose a reaction">
         <div class="reaction-choices">${quickReactions.map(([emoji, label]) => `<button type="button" class="icon-button" data-action="${action}" data-id="${id}" data-emoji="${emoji}"
           aria-label="${label}" title="${label}" aria-pressed="${current(emoji)}">${emoji}</button>`).join('')}</div>
-        <form class="reaction-form" data-id="${id}" data-resource="${action === 'react-document-comment' ? 'documents' : 'issues'}">
+        <form class="reaction-form" data-id="${id}" data-resource="${action === 'react-page-comment' ? 'pages' : 'issues'}">
           <label><span class="visually-hidden">Custom emoji</span><input name="emoji" required maxlength="40" placeholder="Paste an emoji"></label>
           <button class="button compact" type="submit">Add</button>
           <p class="form-error" role="alert"></p>
         </form>
       </div>` : ''}</div>`;
+}
+
+function restoreCommentFocus(id) {
+  const comment = id && document.activeElement === document.body && document.getElementById(id);
+  if (comment) (comment.querySelector('.resolved-thread > summary') || comment).focus({ preventScroll: true });
 }
 
 function focusDiscussionTarget(target) {
@@ -4905,20 +5010,20 @@ function rememberResolved(details) {
 
 async function setThreadResolved(id, resolved) {
   const issue = issueDialog.open && openedIssue();
-  const page = !issue && context().page === 'documents' && context().item;
-  if (!issue && !page) return;
-  const comments = issue ? data.activity : documentLoad?.detail?.comments || [];
+  const discussed = !issue && discussedPage();
+  if (!issue && !discussed) return;
+  const comments = issue ? data.activity : discussed.comments;
   const comment = comments.find(entry => String(entry.id) === id);
   if (!comment) return;
   const root = comment.reply_to_id ?? comment.id;
-  await api(`/api/${issue ? 'issues' : 'documents'}/${(issue || page).id}/comments/${id}/resolution`, 'PATCH', { resolved });
+  await api(`/api/${issue ? 'issues' : discussed.page}/${(issue || discussed.item).id}/comments/${id}/resolution`, 'PATCH', { resolved });
   openResolved.delete(issue ? `${issue.id}/${root}` : root);
   if (issue) await refreshQueueState();
   else {
     data = await api();
-    await loadDocumentNow(page.id);
+    await showDiscussionNow(discussed);
   }
-  const target = issue ? issueDialog.querySelector(`#comment-${root}`) : main.querySelector(`#document-comment-${CSS.escape(root)}`);
+  const target = issue ? issueDialog.querySelector(`#comment-${root}`) : main.querySelector(`#page-comment-${CSS.escape(root)}`);
   (target?.querySelector('.resolved-thread > summary') || target)?.focus({ preventScroll: true });
   toast(resolved ? 'Thread resolved' : 'Thread reopened');
 }
@@ -5951,10 +6056,10 @@ function commentableText() {
     const container = issue?.description && !issueReadOnly(issue) && issueDialog.querySelector('#description-content .markdown-content');
     return container ? { container, issue } : null;
   }
-  const { page, item } = context();
-  const container = page === 'documents' && item && documentLoad?.id === item.id && documentLoad.detail?.can_comment && documentLoad.detail.body
-    && main.querySelector('#document-content');
-  return container ? { container, item } : null;
+  const discussed = discussedPage();
+  const container = discussed?.can_comment && (discussed.page === 'documents' ? discussed.body && main.querySelector('#document-content')
+    : discussed.item.description && main.querySelector('#project-description-content:not(:has(form))'));
+  return container ? { container, item: discussed.item } : null;
 }
 
 function commentableSelection() {
@@ -5993,7 +6098,7 @@ function commentOnSelection() {
   const { issue, item, quote, quote_before } = selected;
   document.querySelector('#selection-comment')?.remove();
   getSelection().removeAllRanges();
-  if (item) documentCommentForm(item, null, false, { quote, quote_before });
+  if (item) pageCommentForm(null, false, { quote, quote_before });
   else {
     openForm('Comment on selected text', 'text-comment', `<blockquote class="comment-quote">${escape(quote)}</blockquote>
       ${markdownEditor({ name: 'body', label: 'Comment', max: 5000, required: true, mentionTeam: issue.team_id, attachments: true })}`, 'Post comment', issue.id);
@@ -6014,20 +6119,30 @@ document.addEventListener('scroll', () => { if (document.querySelector('#selecti
 document.addEventListener('pointerdown', event => { if (event.target.closest?.('#selection-comment')) event.preventDefault(); });
 document.addEventListener('mousedown', event => { if (event.target.closest?.('#selection-comment')) event.preventDefault(); });
 
-function documentCommentForm(item, comment, remove = false, target = {}) {
-  if (!documentLoad?.detail?.can_comment || documentLoad.id !== item.id) return;
-  openForm(remove ? 'Delete comment' : comment ? 'Edit comment' : target.reply_to_id ? 'Reply' : target.quote ? 'Comment on selected text' : 'Add comment', 'document-comment',
-    remove ? '<p>Delete this comment from the document?</p>' : (target.quote ? `<blockquote class="comment-quote">${escape(target.quote)}</blockquote>` : '') + markdownEditor({ name: 'body', label: 'Comment', value: comment?.body, required: true, max: 5000, mentionDocument: true }),
-    remove ? 'Delete comment' : comment ? 'Save comment' : target.reply_to_id ? 'Post reply' : 'Post comment', item.id);
+function pageCommentForm(comment, remove = false, target = {}) {
+  const discussed = discussedPage();
+  if (!discussed?.can_comment) return;
+  openForm(remove ? 'Delete comment' : comment ? 'Edit comment' : target.reply_to_id ? 'Reply' : target.quote ? 'Comment on selected text' : 'Add comment', 'page-comment',
+    remove ? '<p>Delete this comment?</p>' : (target.quote ? `<blockquote class="comment-quote">${escape(target.quote)}</blockquote>` : '') + markdownEditor({ name: 'body', label: 'Comment', value: comment?.body, required: true, max: 5000, mentionDocument: true }),
+    remove ? 'Delete comment' : comment ? 'Save comment' : target.reply_to_id ? 'Post reply' : 'Post comment', discussed.item.id);
+  editing.page = discussed.page;
   editing.target = target;
   editing.comment = comment;
   editing.remove = remove;
-  editing.mentionable = documentLoad.detail.mentionable;
+  editing.mentionable = discussed.mentionable;
   formDialog.querySelector(remove ? '[data-action="close-form"]' : 'textarea')?.focus();
 }
 
+async function submitPageComment(form) {
+  const { page, id, comment, remove, target } = editing;
+  await api(`/api/${page}/${id}/comments${comment ? `/${comment.id}` : ''}`, remove ? 'DELETE' : comment ? 'PATCH' : 'POST',
+    { ...target, body: new FormData(form).get('body'), version: comment?.version });
+  formDialog.close();
+  await refreshQueueState();
+}
+
 async function submitDocumentForm(form) {
-  const { kind, id, version, parentId, comment, remove, target } = editing;
+  const { kind, id, version, parentId } = editing;
   if (kind === 'document-editor' && id) return finishDocumentEditing(form);
   const values = new FormData(form);
   const path = `/api/documents/${id}`;
@@ -6045,8 +6160,6 @@ async function submitDocumentForm(form) {
       : { audience: values.get('audience'), version });
   }
   if (kind === 'document-history' && editing.canEdit) await api(`${path}/history`, 'PATCH', { revision: Number(values.get('revision')), version });
-  if (kind === 'document-comment') await api(`${path}/comments${comment ? '/' + comment.id : ''}`, remove ? 'DELETE' : comment ? 'PATCH' : 'POST',
-    { ...target, body: values.get('body'), version: comment?.version });
   formDialog.close();
   await refreshQueueState();
   if (saved && !id) location.hash = `#documents/${saved.id}`;
@@ -6156,24 +6269,26 @@ function focusCommentReaction(id, emoji) {
   (chip || reactions?.querySelector('.add-reaction'))?.focus({ preventScroll: true });
 }
 
-async function changeDocumentCommentReaction(id, commentId, emoji, active) {
-  await api(`/api/documents/${id}/comments/${commentId}/reaction`, 'PATCH', { emoji, active });
+async function changePageCommentReaction(commentId, emoji, active) {
+  const discussed = discussedPage();
+  if (!discussed) return;
+  await api(`/api/${discussed.page}/${discussed.item.id}/comments/${commentId}/reaction`, 'PATCH', { emoji, active });
   data = await api();
-  if (!await loadDocumentNow(id)) return;
-  const comment = document.getElementById(`document-comment-${commentId}`);
+  if (!await showDiscussionNow(discussed)) return;
+  const comment = document.getElementById(`page-comment-${commentId}`);
   const chip = comment?.querySelector(`.reaction-chip[data-emoji="${CSS.escape(emoji.trim())}"]`);
   (chip || comment?.querySelector('.add-reaction'))?.focus({ preventScroll: true });
 }
 
-// Loads the open document before drawing, so focus can return to the comment that changed.
-async function loadDocumentNow(id) {
-  const item = get('documents', id);
-  if (item && scope === `documents/${id}`) {
+// Loads an open document before drawing, so focus can return to the comment that changed.
+async function showDiscussionNow({ page, item: { id } }) {
+  const item = get(page, id);
+  if (page === 'documents' && item && scope === `documents/${id}`) {
     const detail = await api(`/api/documents/${id}`);
     if (scope === `documents/${id}`) documentLoad = { id, detail, version: item.version, updated: item.updated_at };
   }
   render();
-  return Boolean(item) && scope === `documents/${id}`;
+  return Boolean(item) && scope === `${page}/${id}`;
 }
 
 function updateComposerProperties(form) {
@@ -9254,7 +9369,7 @@ function workspaceCommands() {
   const favorite = currentFavoriteControl();
   const display = [
     control('find', 'Find in issue view', main, '[data-action="find-in-view"]', platformShortcut('F'), 'Open an issue view first.'),
-    control('filter-rules', 'Advanced issue filter', main, '[data-action="edit-filter-rules"]', 'Shift F', 'Open an issue view first.'),
+    control('filter-rules', 'Advanced filter', main, '[data-action="edit-filter-rules"]', 'Shift F', 'Open a list of issues, projects, or initiatives first.'),
     control('layout', layout === 'board' ? 'Switch to issue list' : 'Switch to issue board', main, `[data-layout="${layout === 'board' ? 'list' : 'board'}"]`, platformShortcut('B'), 'Open an issue view first.'),
     control('properties', 'Toggle project properties', main, '[data-action="project-properties"]', platformShortcut('I'), 'Open a project first.'),
     { key: 'favorite', label: favorite?.title || 'Toggle favorite', shortcut: 'Alt F', run: favorite ? () => currentFavoriteControl()?.click() : null, unavailable: 'Open an item that supports favorites.' },
@@ -9272,7 +9387,7 @@ function shortcutHelp() {
     'Issue views': [['Find in view', platformShortcut('F')], ['Switch list or board', platformShortcut('B')], ['Display options', 'Shift V'], ['Advanced filter', 'Shift F'], ['Navigate rows', 'J / K or ↑ / ↓'], ['Select range', 'Shift + navigation'], ['Select visible issues', platformShortcut('A')], ['Select focused issue', 'X'], ['Preview focused issue', 'Space'], ['Open row menu', 'Shift F10'], ['Clear preview or selection', 'Esc']],
     'Issue detail and composer': [['Previous or next issue', 'K / J'], ['Change status', 'S'], ['Change assignee', 'A'], ['Change priority', 'P'], ['Edit labels', 'L'], ['Choose due date', 'D'], ['Change project', 'Shift P'], ['Change cycle', 'Shift C'], ['Move issue', platformShortcut('Shift M')], ['Copy branch name', platformShortcut('Shift .')], ['Comment on selected text', platformShortcut('Alt M')], ['Focus estimate', 'Shift E'], ['Follow issue', 'Shift S'], ['Add relationship', 'M then R'], ['Set blocked by', 'M then B'], ['Set blocks', 'M then X'], ['Submit composer', platformShortcut('Enter')]],
     'Inbox and Triage': [['Navigate queue', 'J / K or ↑ / ↓'], ['Toggle Inbox read state', 'U'], ['Snooze', 'H'], ['Accept / decline / duplicate Triage', '1 / 2 / 3'], ['Close preview', 'Esc']],
-    Projects: [['Toggle properties panel', platformShortcut('I')]],
+    'Projects and initiatives': [['Advanced filter', 'Shift F'], ['Toggle project properties', platformShortcut('I')]],
     Documents: [['Comment on selected text', platformShortcut('Alt M')]],
   };
   return `<div class="search-results shortcut-help">${Object.entries(groups).map(([label, entries]) => `<section><h3 class="search-group">${label}</h3><dl>${entries.map(([action, keys]) => `<div><dt>${action}</dt><dd>${hint(keys, keys)}</dd></div>`).join('')}</dl></section>`).join('')}</div>`;
@@ -9572,7 +9687,7 @@ async function submitEditor(form) {
       const state = projectDisplay(collection);
       body.config = {
         scope: collection.route, display: projectDirectorySettings({ ...state, layout: collection.timeline ? 'timeline' : state.layout }),
-        filters: Object.fromEntries(projectViewFilters.filter(key => state[key]).map(key => [key, state[key]])),
+        filters: Object.fromEntries([...projectViewFilters, 'rules'].filter(key => state[key]).map(key => [key, state[key]])),
       };
     } else body.config = current.page === 'initiatives' ? { scope: 'initiatives', display: initiativeDisplay(), filters: currentInitiativeFilters() }
       : { scope: current.id ? `${current.page}/${current.id}` : current.page, tab, layout, filters: issueViewFilters(), display: displayPreferences(),
@@ -9857,7 +9972,7 @@ document.addEventListener('click', event => {
     main.querySelector('#project-dependencies')?.focus();
     return;
   }
-  const control = event.target.closest('button[data-action], button[data-tab], button[data-layout], button[data-queue-tab]');
+  const control = event.target.closest('button[data-action], mark[data-action], button[data-tab], button[data-layout], button[data-queue-tab]');
   if (control?.dataset.action === 'switch-account') {
     write(async () => {
       await api('/api/sign-out', 'POST', {});
@@ -10043,10 +10158,6 @@ document.addEventListener('click', event => {
     case 'document-history':
     case 'export-document':
     case 'publish-document':
-    case 'comment-document':
-    case 'reply-document-comment':
-    case 'edit-document-comment':
-    case 'delete-document-comment':
     case 'archive-document':
     case 'restore-document':
     case 'delete-document': {
@@ -10069,12 +10180,6 @@ document.addEventListener('click', event => {
         await navigator.clipboard.writeText(link.href);
         toast('Document link copied');
       });
-      if (action === 'comment-document') documentCommentForm(item);
-      if (action === 'reply-document-comment') documentCommentForm(item, null, false, { reply_to_id: control.dataset.id });
-      if (['edit-document-comment', 'delete-document-comment'].includes(action)) {
-        const comment = documentLoad?.detail?.comments.find(entry => entry.id === control.dataset.id);
-        if (comment) documentCommentForm(item, comment, action === 'delete-document-comment');
-      }
       if (action === 'archive-document' || action === 'restore-document') write(() => changeDocumentState(item, action.split('-')[0]));
       if (action === 'delete-document') {
         openForm('Delete document', 'document-delete', `<p>Delete “${escape(item.title)}”?</p>
@@ -10621,17 +10726,22 @@ document.addEventListener('click', event => {
     case 'react-comment':
       if (issue) write(() => changeCommentReaction(issue, control.dataset.id, control.dataset.emoji, control.getAttribute('aria-pressed') !== 'true'));
       break;
-    case 'react-document-comment': {
-      const { page, item } = context();
-      if (page === 'documents' && item) write(() => changeDocumentCommentReaction(item.id, control.dataset.id, control.dataset.emoji,
-        control.getAttribute('aria-pressed') !== 'true'));
+    case 'react-page-comment':
+      write(() => changePageCommentReaction(control.dataset.id, control.dataset.emoji, control.getAttribute('aria-pressed') !== 'true'));
+      break;
+    case 'add-page-comment': pageCommentForm(); break;
+    case 'reply-page-comment': pageCommentForm(null, false, { reply_to_id: control.dataset.id }); break;
+    case 'edit-page-comment':
+    case 'delete-page-comment': {
+      const comment = discussedPage()?.comments.find(entry => entry.id === control.dataset.id);
+      if (comment) pageCommentForm(comment, action === 'delete-page-comment');
       break;
     }
     case 'comment-on-selection': commentOnSelection(); break;
     case 'show-quoted-text': showQuotedText(control.dataset.id); break;
     case 'open-quoted-comment': {
       if (!getSelection().isCollapsed) break;
-      const comment = document.getElementById(`${issueDialog.open ? 'comment' : 'document-comment'}-${control.dataset.quote}`);
+      const comment = document.getElementById(`${issueDialog.open ? 'comment' : 'page-comment'}-${control.dataset.quote}`);
       if (comment) focusDiscussionTarget(comment);
       break;
     }
@@ -11332,6 +11442,7 @@ document.addEventListener('click', event => {
     case 'clear-project-filters': {
       const state = projectDisplay(projectCollection());
       for (const key of projectViewFilters) state[key] = '';
+      delete state.rules;
       render();
       main.querySelector('[popovertarget="project-filters"]')?.focus();
       break;
@@ -12482,6 +12593,7 @@ document.addEventListener('submit', event => {
       if (editing.kind === 'notification-preferences') return submitNotificationPreferences(form);
       if (editing.kind === 'triage-routing') return submitTriageRouting(form);
       if (['customer-account', 'customer-account-lifecycle', 'customer-request', 'customer-followup'].includes(editing.kind)) return submitCustomerChange(form);
+      if (editing.kind === 'page-comment') return submitPageComment(form);
       if (editing.kind.startsWith('document-')) return submitDocumentForm(form);
       if (['delete-project', 'delete-initiative', 'archive-initiative'].includes(editing.kind)) {
         return changePlanningState({ id: editing.id, version: editing.version }, editing.kind);
@@ -12680,9 +12792,8 @@ document.addEventListener('submit', event => {
   }
   if (form.matches('.reaction-form')) {
     event.preventDefault();
-    if (form.dataset.resource === 'documents') {
-      const { page, item } = context();
-      if (page === 'documents' && item) write(() => changeDocumentCommentReaction(item.id, form.dataset.id, form.elements.emoji.value, true), form);
+    if (form.dataset.resource === 'pages') {
+      write(() => changePageCommentReaction(form.dataset.id, form.elements.emoji.value, true), form);
       return;
     }
     const issue = openedIssue();
@@ -12981,16 +13092,16 @@ document.addEventListener('keydown', event => {
       }
     }
   }
+  if (!issueDialog.open && event.shiftKey && key === 'f' && main.querySelector('[data-action="edit-filter-rules"]')) {
+    event.preventDefault();
+    filterRulesForm();
+    return;
+  }
   if (!issueDialog.open && document.querySelector('#issue-results')) {
     const openPopover = document.querySelector(':popover-open');
     if (event.shiftKey && key === 'v') {
       event.preventDefault();
       main.querySelector('[popovertarget="display-options"]')?.click();
-      return;
-    }
-    if (event.shiftKey && key === 'f') {
-      event.preventDefault();
-      filterRulesForm();
       return;
     }
     if (['j', 'k', 'arrowdown', 'arrowup'].includes(key) && !openPopover && !event.target.closest('#bulk-actions')) {

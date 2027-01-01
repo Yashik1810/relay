@@ -21,6 +21,8 @@ A key has the same access as the person who created it, and stops working if the
 | `GET /teams` | Teams with their statuses |
 | `GET /users`, `/labels`, `/cycles` | People, labels, and cycles |
 | `GET /projects`, `/projects/:id` | Projects |
+| `GET /projects/:id/comments` | Comments on a project |
+| `POST /projects/:id/comments` | Add a comment with `body` and an optional `reply_to_id` |
 | `GET /issues` | Issues, most recently updated first |
 | `GET /issues/:id` | One issue, by ID or by identifier such as `ENG-123` |
 | `POST /issues` | Create an issue |
@@ -72,7 +74,7 @@ Errors have a message in `error`.
 
 ## Webhooks
 
-The workspace owner creates webhooks under **Workspace settings → API and webhooks**. Relay sends a `POST` within a few seconds of a change to an issue, comment, or project, including changes made by automations and GitHub.
+The workspace owner creates webhooks under **Workspace settings → API and webhooks**. Relay sends a `POST` within a few seconds of a change to an issue, issue comment, or project, including changes made by automations and GitHub.
 
 ```json
 {

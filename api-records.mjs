@@ -41,6 +41,12 @@ export function commentRecord(comment) {
     created_at: comment.created_at, edited_at: comment.edited_at, url: link(`#issues?issue=${encodeURIComponent(issue.identifier)}`) };
 }
 
+export function projectCommentRecord(comment) {
+  return { id: comment.id, project: reference('projects', comment.project_id), body: comment.body, author: personRecord(comment.author_id), reply_to_id: comment.reply_to_id,
+    quote: comment.quote, resolved_at: comment.resolved_at, resolved_by: personRecord(comment.resolved_by_id), created_at: comment.created_at,
+    edited_at: comment.version > 1 ? comment.updated_at : null, url: link(`#projects/${comment.project_id}?focus=page-comment-${comment.id}`) };
+}
+
 export function projectRecord(project, canSee) {
   return {
     id: project.id, name: project.name, summary: project.summary, description: project.description,

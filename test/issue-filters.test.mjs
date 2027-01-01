@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compactFilterRules, describeFilterRules, filterFieldValues, matchesFilterRules, replaceFilterValue, validFilterRules } from '../public/issue-filters.js';
+import { compactFilterRules, describeFilterRules, filterFieldValues, filterSchemas, matchesFilterRules, matchesTargetDate, projectFilterFields, replaceFilterValue, validFilterRules } from '../public/issue-filters.js';
 
 const is = (field, ...values) => ({ field, op: 'is', values });
 const not = (field, ...values) => ({ field, op: 'not', values });
@@ -30,4 +30,27 @@ test('filter values are found and replaced at every level', () => {
   assert.deepEqual(filterFieldValues({}, 'status'), []);
   assert.deepEqual(replaceFilterValue(rules, 'status', value => value === 'a', 'b'), all(is('status', 'b'), any(not('status', 'b'), is('label', 'a'))));
   assert.equal(describeFilterRules(rules, (field, value) => value.toUpperCase()), 'Status is A or B, and (Status is not A, or Label is A)');
+});
+
+test('projects and initiatives accept only their own filter fields and values', () => {
+  const { project, initiative } = filterSchemas;
+  assert.ok(validFilterRules(all(is('member', 'me', 'none'), any(is('health', 'at_risk'), not('target', 'overdue'))), project));
+  assert.ok(validFilterRules(all(is('status', 'Active'), is('favorite', 'yes')), initiative));
+  for (const [rule, schema] of [[is('assignee', 'me'), project], [is('dependency', 'later'), project], [is('priority', 'high'), project],
+    [is('member', 'me'), initiative], [is('status', 'Todo'), initiative], [is('favorite', 'no'), initiative], [is('member', 'me'), undefined]]) {
+    assert.ok(!validFilterRules(all(rule), schema), rule.field);
+  }
+  assert.equal(describeFilterRules(all(is('label', 'a'), any(is('target', 'none'), is('lead', 'b'))), (field, value) => value, projectFilterFields),
+    'Project label is a, and (Target date is none, or Lead is b)');
+});
+
+test('target date filters skip finished work', () => {
+  const day = '2027-01-01';
+  assert.equal(matchesTargetDate('2026-12-31', 'overdue', day, true), true);
+  assert.equal(matchesTargetDate('2026-12-31', 'overdue', day, false), false);
+  assert.equal(matchesTargetDate('2027-01-01', 'overdue', day, true), false);
+  assert.equal(matchesTargetDate('2027-01-31', 'month', day, true), true);
+  assert.equal(matchesTargetDate('2027-02-01', 'month', day, true), false);
+  assert.equal(matchesTargetDate(null, 'none', day, false), true);
+  assert.equal(matchesTargetDate(null, 'month', day, true), false);
 });
