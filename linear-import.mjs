@@ -39,7 +39,7 @@ export const collections = [
   ['initiativeToProjects', 100, `id archivedAt ${ref('initiative')} ${ref('project')}`],
   ['initiativeUpdates', 50, `id body health createdAt updatedAt archivedAt ${ref('initiative')} ${ref('user')}`],
   ['customers', 50, `id name domains revenue size archivedAt status { name } tier { displayName } ${ref('owner')}`],
-  ['customerNeeds', 50, `id body priority createdAt updatedAt archivedAt ${ref('customer')} ${ref('issue')} ${ref('creator')}`],
+  ['customerNeeds', 50, `id body priority createdAt updatedAt archivedAt ${ref('customer')} ${ref('issue')} ${ref('project')} ${ref('creator')}`],
   ['documents', 20, `id title content createdAt updatedAt archivedAt trashed ${ref('creator')} ${ref('owner')} ${ref('project')} ${ref('initiative')}
     ${ref('team')} issue { id team { id } } cycle { id team { id } } ${ref('parentDocument')} ${ref('personalUser')}`],
 ];
@@ -400,8 +400,10 @@ export function loadWorkspace(db, source, { dryRun = false } = {}) {
     }
     for (const need of source.customerNeeds || []) {
       if (need.archivedAt) continue;
-      if (!customers.has(need.customer?.id) || !issues.has(need.issue?.id)) { note('customer requests without an imported issue, left out'); continue; }
-      put('customer_needs', { id: need.id, customer_id: need.customer.id, issue_id: need.issue.id, body: need.body || '', important: Number(need.priority > 0), creator_id: author(need.creator),
+      const issue = issues.has(need.issue?.id) ? need.issue.id : null;
+      const project = !issue && projects.has(need.project?.id) ? need.project.id : null;
+      if (!customers.has(need.customer?.id) || !issue && !project) { note('customer requests without an imported issue or project, left out'); continue; }
+      put('customer_needs', { id: need.id, customer_id: need.customer.id, issue_id: issue, project_id: project, body: need.body || '', important: Number(need.priority > 0), creator_id: author(need.creator),
         created_at: need.createdAt, updated_at: need.updatedAt }, { bump: 'version' });
       count('customer requests');
     }

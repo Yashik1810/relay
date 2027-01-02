@@ -1,13 +1,14 @@
 // Nested filters for issues, projects, and initiatives, shared by the browser and the server.
 // A group is { match: 'all' | 'any', rules }. A condition is { field, op: 'is' | 'not', values }.
+const customerFields = { customer: 'Customer', customerRequest: 'Customer requests', customerStatus: 'Customer status', customerTier: 'Customer tier' };
 export const issueFilterFields = {
   status: 'Status', priority: 'Priority', assignee: 'Assignee', creator: 'Creator', label: 'Label', team: 'Team', project: 'Project',
   projectLabel: 'Project label', milestone: 'Milestone', cycle: 'Cycle', template: 'Template', estimate: 'Estimate', due: 'Due date', dependency: 'Dependency',
-  customer: 'Customer', customerRequest: 'Customer requests', customerStatus: 'Customer status', customerTier: 'Customer tier',
+  ...customerFields,
 };
 export const projectFilterFields = {
   status: 'Status', health: 'Health', priority: 'Priority', lead: 'Lead', member: 'Member', team: 'Team', label: 'Project label',
-  initiative: 'Initiative', dependency: 'Dependencies', target: 'Target date',
+  initiative: 'Initiative', dependency: 'Dependencies', target: 'Target date', ...customerFields,
 };
 export const initiativeFilterFields = {
   status: 'Status', health: 'Health', priority: 'Priority', owner: 'Owner', team: 'Lead team', label: 'Label', target: 'Target date', favorite: 'Favorites',
@@ -16,11 +17,12 @@ export const targetDateFilters = [{ id: 'overdue', name: 'Overdue' }, { id: 'mon
 export const filterRuleLimits = { depth: 3, conditions: 50, values: 50 };
 
 const planningValues = { health: /^(?:none|on_track|at_risk|off_track)$/, priority: /^[0-4]$/, target: /^(?:overdue|month|none)$/ };
+const customerValues = { customerRequest: /^(?:any|important|none)$/, customerStatus: /^(?:prospect|active|churned|lost)$/ };
 export const filterSchemas = {
   issue: { fields: issueFilterFields, values: {
     priority: /^(?:high|[0-4])$/, due: /^(?:overdue|week|none)$/, dependency: /^(?:blocked|blocking)$/, estimate: /^(?:none|[0-9]|[1-5][0-9]|6[0-4])$/,
-    customerRequest: /^(?:any|important|none)$/, customerStatus: /^(?:prospect|active|churned|lost)$/ } },
-  project: { fields: projectFilterFields, values: { ...planningValues, dependency: /^(?:blocked|blocking|conflict|linked|none)$/ } },
+    ...customerValues } },
+  project: { fields: projectFilterFields, values: { ...planningValues, ...customerValues, dependency: /^(?:blocked|blocking|conflict|linked|none)$/ } },
   initiative: { fields: initiativeFilterFields, values: { ...planningValues, favorite: /^yes$/, status: /^(?:Proposed|Planned|Active|Completed|Canceled)$/ } },
 };
 const hasExactly = (value, keys) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)

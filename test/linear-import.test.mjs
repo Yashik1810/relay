@@ -50,7 +50,8 @@ const workspace = () => ({
   customers: [{ id: 'cu1', name: 'Acme', domains: ['acme.example'], revenue: 900, size: 12, archivedAt: null, status: { name: 'Prospect' }, tier: { displayName: 'Gold' }, owner: { id: 'u-asha' } },
     { id: 'cu2', name: 'ACME', domains: [], revenue: null, size: null, archivedAt: null, status: { name: 'Active' }, tier: null, owner: null }],
   customerNeeds: [{ id: 'cn1', body: 'Exports', priority: 1, createdAt: at(4), updatedAt: at(4), archivedAt: null, customer: { id: 'cu1' }, issue: { id: 'i1' }, creator: null },
-    { id: 'cn2', body: 'On a project', priority: 0, createdAt: at(4), updatedAt: at(4), archivedAt: null, customer: { id: 'cu1' }, issue: null, creator: null }],
+    { id: 'cn2', body: 'On a project', priority: 0, createdAt: at(4), updatedAt: at(4), archivedAt: null, customer: { id: 'cu1' }, issue: null, project: { id: 'pr-a' }, creator: null },
+    { id: 'cn3', body: 'Nowhere', priority: 0, createdAt: at(4), updatedAt: at(4), archivedAt: null, customer: { id: 'cu1' }, issue: null, project: null, creator: null }],
   documents: [document(childDocument, { parentDocument: { id: 'doc-a' } }), document('doc-a', { project: { id: 'pr-a' } }), document('doc-c', { issue: { id: 'i1', team: { id: 't-eng' } } })],
 });
 
@@ -132,8 +133,8 @@ test('a Linear workspace loads into Relay, stays the same when loaded again, and
 
   assert.deepEqual(one("SELECT name, website, status, tier, revenue, size, owner_id, team_id FROM customer_accounts"),
     { name: 'Acme', website: 'https://acme.example/', status: 'prospect', tier: 'Gold', revenue: 900, size: 12, owner_id: 'u-asha', team_id: null });
-  assert.deepEqual(one('SELECT count(*) AS n, min(issue_id) AS issue, min(important) AS important FROM customer_needs'), { n: 1, issue: 'i1', important: 1 });
-  assert.deepEqual([notes['customers with a name Relay already uses, left out'], notes['customer requests without an imported issue, left out']], [1, 1]);
+  assert.deepEqual(one('SELECT count(*) AS n, min(issue_id) AS issue, min(project_id) AS project, max(important) AS important FROM customer_needs'), { n: 2, issue: 'i1', project: 'pr-a', important: 1 });
+  assert.deepEqual([notes['customers with a name Relay already uses, left out'], notes['customer requests without an imported issue or project, left out']], [1, 1]);
 
   const loaded = totals();
   const changed = workspace();

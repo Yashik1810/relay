@@ -4256,6 +4256,60 @@ test('workspace customers carry details and requests that stay hidden from guest
   assert.deepEqual((await owner.request('/api/workspace')).customerNeeds, []);
 });
 
+test('customers take requests on projects, merge with duplicates, and export as CSV', { timeout: 25_000 }, async t => {
+  const address = await startServer(t);
+  const [owner, guest] = [client(address), client(address)];
+  await owner.request('/api/setup', 'POST', { email: 'owner@example.test', name: 'Owner', workspace: 'Customer merging', password });
+  const { token } = await owner.request('/api/settings/invitations', 'POST', { email: 'guest@example.test', role: 'guest', team_ids: ['studio'] }, 201);
+  await guest.request('/api/invitations/accept', 'POST', { token, name: 'Guest', password });
+  const accounts = '/api/customer-accounts/workspace';
+  const keep = await owner.request(accounts, 'POST', { name: 'Acme', tier: 'Gold', notes: 'Main account' }, 201);
+  const twin = await owner.request(accounts, 'POST', { name: '=Acme Ltd', tier: 'Silver', revenue: 700, notes: 'Second account' }, 201);
+  const team = await owner.request('/api/customer-accounts/studio', 'POST', { name: 'Team customer' }, 201);
+  const issue = await owner.request('/api/issues', 'POST', { team_id: 'studio', title: 'Weekly export' }, 201);
+  const project = await owner.request('/api/projects', 'POST', { name: 'Exports', team_ids: ['studio'] }, 201);
+  const path = `/api/projects/${project.id}/customer-requests`;
+  const need = await owner.request(path, 'POST', { customer_id: twin.id, body: 'Exports, "soon"', important: true }, 201);
+  await owner.request(`/api/issues/${issue.id}/customer-requests`, 'POST', { customer_id: twin.id, body: 'Mondays' }, 201);
+  await guest.request(path, 'POST', { customer_id: twin.id }, 403);
+  await owner.request(`/api/issues/${issue.id}/customer-requests/${need.id}`, 'PATCH', { version: 1, body: 'Wrong place' }, 404);
+  await owner.request(`${path}/${need.id}`, 'PATCH', { version: 1, body: 'Exports, "now"' });
+  const workspace = () => owner.request('/api/workspace');
+  assert.deepEqual((await workspace()).customerNeeds.filter(item => item.project_id === project.id).map(item => [item.id, item.issue_id]), [[need.id, null]]);
+  assert.deepEqual((await guest.request('/api/workspace')).customerNeeds, []);
+
+  const shared = filters => owner.request('/api/views', 'POST', { name: 'By customer', visibility: 'team', share_team_id: 'studio', config: { scope: 'team/studio/projects', display: {}, filters } }, 201);
+  const view = await shared({ rules: { match: 'all', rules: [{ field: 'customer', op: 'is', values: [twin.id] }] } });
+  const sorted = await owner.request('/api/views', 'POST', { name: 'By revenue', visibility: 'team', share_team_id: 'studio', config: { scope: 'team/studio/projects', display: { sort: 'revenue' }, filters: {} } }, 201);
+  await shared({});
+  const guestViews = (await guest.request('/api/workspace')).views.map(item => item.id);
+  assert.ok(guestViews.length && !guestViews.includes(view.id) && !guestViews.includes(sorted.id));
+
+  const csv = async (query, status = 200) => { const response = await owner.file(query); assert.equal(response.status, status); return response.text(); };
+  const exported = await csv(`/api/customer-needs/export?customer=${twin.id}`);
+  assert.equal(exported.trim().split('\r\n').length, 3);
+  assert.match(exported, /"'=Acme Ltd","Active","Silver","700","Exports, "{2}now"{2}","Yes","Project","","Exports"/);
+  assert.equal((await csv(`/api/customer-needs/export?issue=${issue.id}`)).trim().split('\r\n').length, 2);
+  await csv('/api/customer-needs/export?customer=missing', 404);
+  assert.equal((await guest.file('/api/customers/export')).status, 403);
+  assert.match(await csv('/api/customers/export'), /"Acme","Active","Gold",(?:"",){4}"All members","0","Main account",/);
+
+  const merge = (from, input, status) => owner.request(`${accounts}/${from}/merge`, 'POST', input, status);
+  await merge(twin.id, { target_id: keep.id, version: 9, target_version: 1 }, 409);
+  await merge(twin.id, { target_id: twin.id, version: 1, target_version: 1 }, 400);
+  await merge(twin.id, { target_id: team.id, version: 1, target_version: 1 }, 400);
+  await guest.request(`${accounts}/${twin.id}/merge`, 'POST', { target_id: keep.id, version: 1, target_version: 1 }, 404);
+  await merge(twin.id, { target_id: keep.id, version: 1, target_version: 1 });
+  const merged = await workspace();
+  const customer = merged.customers.find(item => item.id === keep.id);
+  assert.deepEqual([customer.tier, customer.revenue, customer.notes, customer.version], ['Gold', 700, 'Main account\n\nSecond account', 2]);
+  assert.ok(!merged.customers.some(item => item.id === twin.id));
+  assert.deepEqual(merged.customerNeeds.map(item => item.customer_id), [keep.id, keep.id]);
+  assert.deepEqual(merged.views.find(item => item.id === view.id).config.filters.rules.rules[0].values, [keep.id]);
+  await owner.request(`${path}/${need.id}`, 'DELETE', { version: 3 });
+  assert.equal((await workspace()).customerNeeds.length, 1);
+});
+
 test('shared-link follow-up is private, independent of the form, and supports retry-safe conversations', { timeout: 25_000 }, async t => {
   let filename;
   const address = await startServer(t, file => { filename = file; });

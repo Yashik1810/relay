@@ -1491,7 +1491,7 @@ button.comment-quote:enabled:hover { color: var(--ink); }
 .estimate-settings-fields { display: grid; gap: 8px; }
 .estimate-settings-fields p { margin: 0; }
 .estimate-pill { align-self: center; padding: 1px 6px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); white-space: nowrap; font-size: .75rem; line-height: 1.35; }
-.project-updates, .project-dependencies, .project-resources, .document-group { margin-bottom: 18px; }
+.project-updates, .project-dependencies, .project-resources, .project-customers, .document-group { margin-bottom: 18px; }
 .project-resource-name { display: grid; gap: 2px; min-width: 0; font-size: .8125rem; }
 .project-resource-name > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-resource-name > a:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -1783,7 +1783,7 @@ a.project-dependency-badge:is(:hover, :focus-visible) { border-color: currentCol
 .customer-request-meta { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); overflow-wrap: anywhere; }
 .customer-request-meta dt { margin-bottom: 3px; color: var(--muted); font-size: .82rem; }
 .customer-request-meta dd { margin: 0; white-space: pre-wrap; }
-.customer-request-detail a { color: var(--accent); }
+.customer-request-detail a:where(:not(.button)) { color: var(--accent); }
 .issue-intake-source .intake-back { margin: 7px 0 0; }
 @media (max-width: 540px) {
   .customer-rows li > a { flex-wrap: wrap; }
@@ -1798,6 +1798,7 @@ a.project-dependency-badge:is(:hover, :focus-visible) { border-color: currentCol
 .customer-need-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .customer-need-heading > a { color: var(--ink); font-weight: 600; }
 .customer-need-heading .settings-actions { margin-left: auto; }
+.settings-section > .customer-needs { margin: 0; padding: 12px 14px; }
 .customer-notes { white-space: pre-wrap; }
 @media (max-width: 700px) { .row-properties .customer-pill { display: none; } }
 .customer-unread { color: var(--accent); font-size: .78rem; font-weight: 650; }

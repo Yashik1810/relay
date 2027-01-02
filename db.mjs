@@ -1304,11 +1304,15 @@ if (!readOnly) {
       CREATE UNIQUE INDEX IF NOT EXISTS customer_workspace_names ON customer_accounts(name COLLATE NOCASE) WHERE team_id IS NULL;
       CREATE TABLE IF NOT EXISTS customer_needs (
         id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES customer_accounts(id) ON DELETE CASCADE,
-        issue_id TEXT NOT NULL REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        issue_id TEXT REFERENCES issues(id) ON UPDATE CASCADE ON DELETE CASCADE,
         body TEXT NOT NULL, important INTEGER NOT NULL DEFAULT 0 CHECK(important IN (0, 1)), creator_id TEXT REFERENCES people(id),
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS customer_needs_by_issue ON customer_needs(issue_id);
       CREATE INDEX IF NOT EXISTS customer_needs_by_customer ON customer_needs(customer_id);`);
   });
+  // Each request belongs to one issue or one project.
+  copyTable('customer_needs', sql => sql.replace('issue_id TEXT NOT NULL', 'issue_id TEXT'));
+  if (!all('PRAGMA table_info(customer_needs)').some(column => column.name === 'project_id')) db.exec('ALTER TABLE customer_needs ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE CASCADE');
+  db.exec('CREATE INDEX IF NOT EXISTS customer_needs_by_project ON customer_needs(project_id)');
 }

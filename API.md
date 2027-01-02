@@ -31,8 +31,8 @@ A key has the same access as the person who created it, and stops working if the
 | `GET /issues/:id/comments` | Comments on an issue |
 | `POST /issues/:id/comments` | Add a comment with `body` and an optional `reply_to_id` |
 | `GET /customers` | Customers the person can see |
-| `GET /issues/:id/requests` | Customer requests added to an issue. Form submissions aren't included |
-| `POST /issues/:id/requests` | Add a request with `customer_id`, `body`, and an optional `important` |
+| `GET /issues/:id/requests`, `/projects/:id/requests` | Customer requests added to an issue or project. Form submissions aren't included |
+| `POST /issues/:id/requests`, `/projects/:id/requests` | Add a request with `customer_id`, `body`, and an optional `important` |
 
 Comments include `quote` when they point at text in the description, and `resolved_at` and `resolved_by` on the first comment of a resolved thread.
 

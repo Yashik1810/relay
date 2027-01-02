@@ -386,7 +386,7 @@ export function canSeeViewScope(actor, scope) {
 }
 
 export function canSeeView(actor, config) {
-  if (actor.role === 'guest' && (customerSorts.includes(config.filters.sort) || customerFilterFields.some(field => filterFieldValues(config.filters, field).length))) return false;
+  if (actor.role === 'guest' && (customerSorts.includes(config.filters.sort) || customerSorts.includes(config.display?.sort) || customerFilterFields.some(field => filterFieldValues(config.filters, field).length))) return false;
   if (!filterFieldValues(config.filters, 'customer').every(id => canSeeCustomer(actor, one('SELECT team_id FROM customer_accounts WHERE id = ?', id)))) return false;
   const projects = projectViewScope(config.scope);
   for (const projectLabel of filterFieldValues(config.filters, projects ? 'label' : 'projectLabel')) {

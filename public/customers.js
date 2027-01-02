@@ -7,24 +7,38 @@ const statusName = id => customerStatuses.find(status => status.id === id)?.name
 const requestCount = count => `${count} ${count === 1 ? 'request' : 'requests'}`;
 export const customerLink = id => `#requests/customer/${encodeURIComponent(id)}`;
 
-// Requests and distinct customers for each issue, worked out once per workspace refresh.
+// Requests and distinct customers for each issue and project, worked out once per workspace refresh.
 const summaries = new WeakMap();
-export function issueCustomers({ customers, customerNeeds }) {
+function customerSummaries({ customers, customerNeeds }) {
   if (!summaries.has(customerNeeds)) {
     const accounts = new Map(customers.map(customer => [customer.id, customer]));
-    const issues = new Map();
+    const items = { issue: new Map(), project: new Map() };
     for (const need of customerNeeds) {
-      if (!issues.has(need.issue_id)) issues.set(need.issue_id, { needs: [], customers: new Set(), revenue: 0, important: false });
-      const entry = issues.get(need.issue_id);
+      const [group, id] = need.project_id ? [items.project, need.project_id] : [items.issue, need.issue_id];
+      if (!group.has(id)) group.set(id, { needs: [], customers: new Set(), revenue: 0, important: false });
+      const entry = group.get(id);
       const customer = accounts.get(need.customer_id);
       if (!entry.customers.has(customer)) entry.revenue += customer.revenue || 0;
       entry.customers.add(customer);
       entry.needs.push(need);
       entry.important ||= Boolean(need.important);
     }
-    summaries.set(customerNeeds, issues);
+    summaries.set(customerNeeds, items);
   }
   return summaries.get(customerNeeds);
+}
+export const issueCustomers = workspace => customerSummaries(workspace).issue;
+export const projectCustomers = workspace => customerSummaries(workspace).project;
+
+// One test per customer filter, given the summaries and the ID to look up.
+export function customerFilterTests(entries) {
+  const some = (id, test) => [...entries.get(id)?.customers || []].some(test);
+  return {
+    customer: (id, value) => some(id, customer => customer.id === value),
+    customerRequest: (id, value) => value === 'none' ? !entries.has(id) : value === 'important' ? Boolean(entries.get(id)?.important) : entries.has(id),
+    customerStatus: (id, value) => some(id, customer => customer.status === value),
+    customerTier: (id, value) => some(id, customer => customer.tier?.toLowerCase() === value.toLowerCase()),
+  };
 }
 
 export function customerTiers(customers) {
@@ -77,26 +91,36 @@ function needItem(need, title, workspace, { renderMarkdown, editable }) {
       ? ` · <a href="#requests/${encodeURIComponent(need.form_id)}/${encodeURIComponent(need.request_id)}">Form submission</a>` : ''}</small></li>`;
 }
 
-export function issueCustomerSection(issue, workspace, { editable, renderMarkdown }) {
-  const needs = issueCustomers(workspace).get(issue.id)?.needs || [];
+const exportLink = (kind, id) => `<a class="button compact" href="/api/customer-needs/export?${kind}=${encodeURIComponent(id)}" download>Export</a>`;
+
+export function customerSection(kind, item, workspace, { editable, renderMarkdown }) {
+  const needs = customerSummaries(workspace)[kind].get(item.id)?.needs || [];
   if (!needs.length && !(editable && workspace.customers.some(customer => !customer.archived_at))) return '';
   const names = new Map(workspace.customers.map(customer => [customer.id, customer.name]));
-  return `<section class="detail-section issue-customers" aria-labelledby="issue-customers"><div class="detail-section-heading">
-    <h3 id="issue-customers" tabindex="-1">Customer requests ${needs.length ? `<span class="lane-count">${needs.length}</span>` : ''}</h3>
-    ${editable ? '<button type="button" class="button compact" data-action="add-customer-need">+ Add request</button>' : ''}</div>
+  const heading = `Customer requests ${needs.length ? `<span class="lane-count">${needs.length}</span>` : ''}`;
+  const actions = `<div class="settings-actions">${needs.length ? exportLink(kind, item.id) : ''}${editable ? `<button type="button" class="button compact" data-action="add-customer-need" data-kind="${kind}">+ Add request</button>` : ''}</div>`;
+  return `<section class="${kind === 'issue' ? 'detail-section' : 'settings-section project-customers'}" aria-labelledby="${kind}-customers">${kind === 'issue'
+    ? `<div class="detail-section-heading"><h3 id="issue-customers" tabindex="-1">${heading}</h3>${actions}</div>` : `<header><h2 id="project-customers" tabindex="-1">${heading}</h2>${actions}</header>`}
     ${needs.length ? `<ul class="customer-needs">${needs.map(need => needItem(need, `<a href="${customerLink(need.customer_id)}">${escape(names.get(need.customer_id))}</a>`, workspace, { renderMarkdown, editable })).join('')}</ul>` : ''}</section>`;
 }
 
-export function customerDetail(customer, workspace, { issueHref, statusIcon, renderMarkdown, canEditIssue }) {
+export function customerMergeTargets(customer, { customers }) {
+  return customers.filter(item => item.id !== customer.id && !item.archived_at && (!item.team_id || item.team_id === customer.team_id));
+}
+
+export function customerDetail(customer, workspace, { issueHref, statusIcon, projectIcon, renderMarkdown, canEdit }) {
   const back = '<a href="#requests?tab=accounts" class="intake-back">Customers</a>';
   if (!customer) return `<article class="customer-request-detail">${back}<h2>Customer unavailable</h2><p>It may have been removed, or you may not have access to it.</p></article>`;
   const issues = new Map(workspace.issues.map(issue => [issue.id, issue]));
+  const projects = new Map(workspace.projects.map(project => [project.id, project]));
   const needs = workspace.customerNeeds.filter(need => need.customer_id === customer.id);
   const fact = (name, value) => `<div><dt>${name}</dt><dd>${value || '<span class="muted">Not set</span>'}</dd></div>`;
   const number = value => value === null ? '' : whole.format(value);
   return `<article class="customer-request-detail">${back}
     <header><div><h2>${escape(customer.name)}</h2>${customer.archived_at ? '<span class="subtle-tag">Archived</span>' : ''}</div><div class="settings-actions">
       ${customer.archived_at ? '' : `<button type="button" class="button compact" data-action="edit-customer-account" data-id="${customer.id}">Edit</button>`}
+      ${needs.length ? exportLink('customer', customer.id) : ''}
+      ${customerMergeTargets(customer, workspace).length ? `<button type="button" class="button compact" data-action="merge-customer-account" data-id="${customer.id}">Merge</button>` : ''}
       <button type="button" class="button compact" data-action="change-customer-account-lifecycle" data-id="${customer.id}">${customer.archived_at ? 'Restore' : 'Archive'}</button></div></header>
     <dl class="customer-request-meta">${fact('Status', statusName(customer.status))}${fact('Tier', escape(customer.tier || ''))}${fact('Revenue', number(customer.revenue))}${fact('Size', number(customer.size))}
       ${fact('Owner', escape(workspace.people.find(person => person.id === customer.owner_id)?.name || ''))}
@@ -105,7 +129,9 @@ export function customerDetail(customer, workspace, { issueHref, statusIcon, ren
     ${customer.notes ? `<section><h3>Notes</h3><p class="customer-notes">${escape(customer.notes)}</p></section>` : ''}
     <section aria-labelledby="customer-page-requests"><h3 id="customer-page-requests">Requests ${needs.length ? `<span class="lane-count">${needs.length}</span>` : ''}</h3>
       ${needs.length ? `<ul class="customer-needs">${needs.map(need => {
-        const issue = issues.get(need.issue_id);
-        return needItem(need, `<a href="${issueHref(issue)}">${statusIcon(issue)} <span class="issue-id">${escape(issue.identifier)}</span> ${escape(issue.title)}</a>`, workspace, { renderMarkdown, editable: canEditIssue(issue) });
-      }).join('')}</ul>` : '<p class="muted">Open an issue and choose Add request to record what this customer asked for.</p>'}</section></article>`;
+        const [kind, item] = need.project_id ? ['project', projects.get(need.project_id)] : ['issue', issues.get(need.issue_id)];
+        const title = kind === 'project' ? `<a href="#projects/${encodeURIComponent(item.id)}">${projectIcon(item.status)} ${escape(item.name)}</a>`
+          : `<a href="${issueHref(item)}">${statusIcon(item)} <span class="issue-id">${escape(item.identifier)}</span> ${escape(item.title)}</a>`;
+        return needItem(need, title, workspace, { renderMarkdown, editable: canEdit(kind, item) });
+      }).join('')}</ul>` : '<p class="muted">Open an issue or project and choose Add request to record what this customer asked for.</p>'}</section></article>`;
 }

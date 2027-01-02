@@ -69,6 +69,7 @@ export function requestDirectory(state, workspace, filters, tab) {
     <input type="search" data-request-filter="accountQuery" value="${escape(filters.accountQuery)}" placeholder="Search customers…" aria-label="Search customers">
     <select data-request-filter="accountStatus" aria-label="Customer status">${option('', 'All statuses', filters.accountStatus)}${customerStatuses.map(item => option(item.id, item.name, filters.accountStatus)).join('')}</select>
     <select data-request-filter="accountSort" aria-label="Sort customers">${customerSortOptions.map(item => option(item.id, item.name, filters.accountSort)).join('')}</select>
+    ${workspace.role !== 'guest' && workspace.customers.length ? '<a class="button compact" href="/api/customers/export" download>Export</a>' : ''}
     ${!archived && canAdd ? '<button type="button" class="button primary compact" data-action="create-customer-account">New customer</button>' : ''}</div></div>
     <div id="customer-account-results">${customerRows(workspace, filters, archived)}</div>`;
   return `<div class="tracker-bar customer-toolbar">${tabs}<div class="customer-filters">

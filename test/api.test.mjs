@@ -261,4 +261,8 @@ test('customers and their requests are available to members through the API', as
   assert.deepEqual((await read(`/issues/${issue.id}/requests`)).data, [request]);
   await read(`/issues/${issue.id}/requests`, 'POST', { customer_id: customer.id }, 403);
   await write(`/issues/${issue.id}/requests`, 'POST', { customer_id: customer.id, extra: 1 }, 400);
+  const project = await owner('/api/projects', 'POST', { name: 'Customer exports', team_ids: ['studio'] }, 201);
+  const { data: onProject } = await write(`/projects/${project.id}/requests`, 'POST', { customer_id: customer.id, body: 'Whole project' }, 201);
+  assert.deepEqual((await read(`/projects/${project.id}/requests`)).data, [onProject]);
+  await read('/projects/missing/requests', 'GET', undefined, 404);
 });

@@ -10,7 +10,7 @@ import { acceptInvitation, allowAuthentication, createInvitation, endSession, ne
 import { activeProjectInTeam, activeTeam, assignablePeople, requireActiveTeam, canAssign, canEditProject, canManageSavedView, canReadSavedView, canReadSharedViewFilters, canSeeProject, canSeeTeam, canSeeView, canSeeViewScope, canShareViewWithTeam, changeWorkspaceMemberAccess, changeWorkspaceMemberRole, eligibleProjectOwner, isTeamDefaultView, moveProjectView, moveSavedView, nextIssueTimestamp, projectLabelTeamIds, projectTeamIds, recordActivity, snapshot, updateTeamAccess, visibleIssue, workspaceSettings } from './workspace.mjs';
 import { defaultProjectStatus, initiativeDirectorySettings, projectColorOptions, projectDependencyFilters, projectDirectorySettings, projectIconOptions, projectViewFilters, projectViewScope } from './public/planning-views.js';
 import { changeProjectSubscription, documentNotifications, markInboxRead, issueSubscribers, manageIssueSubscription, notifyAssignment, notifyMentions, notifySubscribers, notifyThreadParticipants, projectCommentNotifications, projectNotifications, releaseInboxNotices, setSubscription, subscribeAutomatically, updateNotification, updateNotifications } from './notifications.mjs';
-import { projectCommentSnapshot, projectDiscussion } from './project-comments.mjs';
+import { openProject, projectCommentSnapshot, projectDiscussion } from './project-comments.mjs';
 import { notificationPreferences, saveNotificationPreferences } from './notification-preferences.mjs';
 import { clearReviewConnectionRequest, requestReviewConnection, reviewSetup, setReviewNavigation } from './reviews.mjs';
 import { insightsCsv, issueInsights } from './insights.mjs';
@@ -63,7 +63,7 @@ import { changeTeamParent } from './team-hierarchy.mjs';
 import { applyProjectUpdateReminders, previewProjectCadence, projectReminderNotifications, readProjectCadence, saveProjectCadence } from './project-update-reminders.mjs';
 import { allowPublicIntake, intakeFormDirectory, intakeIssueSources, manageIntakeForms, readIntakeAnswers, readIntakeForm, saveIntakeForm, submitIntakeForm } from './intake.mjs';
 import { listCustomerRequests, manageFollowupLink, markCustomerConversationRead, postCustomerMessage, readCustomerRequest, readPublicFollowup, setCustomerRequestLinks } from './customer-requests.mjs';
-import { changeCustomerNeed, customerSnapshot, saveCustomerAccount } from './customers.mjs';
+import { changeCustomerNeed, customerNeedsCsv, customersCsv, customerSnapshot, mergeCustomers, saveCustomerAccount } from './customers.mjs';
 import { applyRequestResponseAlerts, requestResponseAlerts, saveTeamResponseRule, teamResponseRule } from './request-sla.mjs';
 import { canReadDocument, changeDocumentLifecycle, changeProjectDocumentLink, createDocument, documentAccess, documentDiscussion, documentHistory, documentSnapshot, documentSubtree, favoriteDocument, moveDocument, newDocumentMentionable, purgeDeletedDocuments, readDocument, restoreDocumentVersion, saveDocument, searchDocuments, visibleProjectDocumentLinks, visitDocument } from './documents.mjs';
 
@@ -1376,7 +1376,7 @@ async function answer(req, res) {
         projectSubscriptions: all('SELECT project_id FROM project_subscriptions WHERE person_id = ?', actor.id)
           .map(follow => follow.project_id).filter(id => state.projects.some(project => project.id === id)),
         ...projectCommentSnapshot(state.projects),
-        ...customerSnapshot(actor, state.issues),
+        ...customerSnapshot(actor, state.issues, state.projects),
         issueDrafts: draftSummaries(actor, state.teams.map(team => team.id)),
         deletedIssues: recentlyDeletedIssues(actor, state.teams),
         deletedProjects: recentlyDeletedProjects(actor),
@@ -1556,6 +1556,35 @@ async function answer(req, res) {
         const { teamId, version } = setCustomerRequestLinks(actor, formId, requestId, input);
         publish({ teams: [teamId] });
         return json(res, 200, { version });
+      }
+    }
+    const customerMerge = method === 'POST' && path.match(/^\/api\/customer-accounts\/([a-z0-9-]+)\/([0-9a-f-]{36})\/merge$/);
+    if (customerMerge) {
+      const [, team, id] = customerMerge;
+      const result = mergeCustomers(actor, team === 'workspace' ? null : team, id, input);
+      if (result.teamId) publish({ teams: [result.teamId] });
+      else publishToWorkspaceMembers();
+      return json(res, 200, { id: result.id });
+    }
+    if (['/api/customers/export', '/api/customer-needs/export'].includes(path) && method === 'GET') {
+      assert(actor.role !== 'guest', 'Workspace membership is required to export customers.', 403);
+      const state = snapshot(actor);
+      Object.assign(state, customerSnapshot(actor, state.issues, state.projects));
+      const all = path === '/api/customers/export';
+      const contents = all ? customersCsv(state) : customerNeedsCsv(state, url.searchParams);
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="relay-${all ? 'customers' : 'customer-requests'}.csv"`, 'Cache-Control': 'no-store' });
+      return res.end(contents);
+    }
+    const customerNeed = path.match(/^\/api\/(issue|project)s\/([a-z0-9-]+)\/customer-requests(?:\/([0-9a-f-]{36}))?$/i);
+    if (customerNeed) {
+      const [, kind, itemId, id] = customerNeed;
+      if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
+        const result = transaction(() => {
+          const item = kind === 'issue' ? activeIssue(actor, itemId) : openProject(actor, itemId);
+          return { id: changeCustomerNeed(actor, kind, item, input, id, method === 'DELETE'), teams: kind === 'issue' ? [item.team_id] : projectTeamIds(item.id) };
+        });
+        publish({ teams: result.teams });
+        return json(res, id ? 200 : 201, { id: result.id });
       }
     }
     const customerAccount = path.match(/^\/api\/customer-accounts\/([a-z0-9-]+)(?:\/([0-9a-f-]{36}))?$/);
@@ -2102,18 +2131,6 @@ async function answer(req, res) {
       if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
         const result = changeIssueResource(actor, issueId, input, id, method === 'DELETE');
         publish({ teams: [result.teamId] });
-        return json(res, id ? 200 : 201, { id: result.id });
-      }
-    }
-    const customerNeed = path.match(/^\/api\/issues\/([a-z0-9-]+)\/customer-requests(?:\/([0-9a-f-]{36}))?$/i);
-    if (customerNeed) {
-      const [, issueId, id] = customerNeed;
-      if (!id && method === 'POST' || id && ['PATCH', 'DELETE'].includes(method)) {
-        const result = transaction(() => {
-          const issue = activeIssue(actor, issueId);
-          return { id: changeCustomerNeed(actor, issue, input, id, method === 'DELETE'), team: issue.team_id };
-        });
-        publish({ teams: [result.team] });
         return json(res, id ? 200 : 201, { id: result.id });
       }
     }

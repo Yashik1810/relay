@@ -2,7 +2,7 @@ import { all, one, transaction } from './db.mjs';
 import { commentRecord, customerNeedRecord, customerRecord, issueRecord, personRecord, projectCommentRecord, projectRecord, projectVisible } from './api-records.mjs';
 import { changeCustomerNeed, visibleCustomers } from './customers.mjs';
 import { assert } from './validation.mjs';
-import { projectDiscussion } from './project-comments.mjs';
+import { openProject, projectDiscussion } from './project-comments.mjs';
 import { projectTeamIds, visibleTeams } from './workspace.mjs';
 
 const editable = ['title', 'description', 'status_id', 'priority', 'assignee_id', 'project_id', 'milestone_id', 'cycle_id', 'parent_id', 'due_date', 'estimate', 'label_ids'];
@@ -145,17 +145,21 @@ export function handlePublicApi({ actor, access }, method, path, search, input, 
       return { status: 201, body: { data: commentRecord(one('SELECT * FROM activity WHERE id = ?', activityId)) }, teams: [issue.team_id] };
     }
     case 'GET customers': return { body: everything(visibleCustomers(actor).map(customerRecord)) };
-    case 'GET issues/:id/requests': {
-      const issue = issues.find(actor, id);
+    case 'GET issues/:id/requests':
+    case 'GET projects/:id/requests': {
+      assert(resource === 'issues' || projectVisible(id, canSee), 'Project not found.', 404);
+      const item = resource === 'issues' ? issues.find(actor, id).id : id;
       const customers = new Set(actor.role === 'guest' ? [] : visibleCustomers(actor).map(customer => customer.id));
-      return { body: everything(all('SELECT * FROM customer_needs WHERE issue_id = ? ORDER BY created_at, rowid', issue.id).filter(need => customers.has(need.customer_id)).map(customerNeedRecord)) };
+      return { body: everything(all(`SELECT * FROM customer_needs WHERE ${resource === 'issues' ? 'issue' : 'project'}_id = ? ORDER BY created_at, rowid`, item)
+        .filter(need => customers.has(need.customer_id)).map(customerNeedRecord)) };
     }
-    case 'POST issues/:id/requests': {
+    case 'POST issues/:id/requests':
+    case 'POST projects/:id/requests': {
       only(input, ['customer_id', 'body', 'important']);
       return transaction(() => {
-        const issue = issues.active(actor, id);
-        const created = changeCustomerNeed(actor, issue, input);
-        return { status: 201, body: { data: customerNeedRecord(one('SELECT * FROM customer_needs WHERE id = ?', created)) }, teams: [issue.team_id] };
+        const issue = resource === 'issues' && issues.active(actor, id);
+        const created = issue ? changeCustomerNeed(actor, 'issue', issue, input) : changeCustomerNeed(actor, 'project', openProject(actor, id), input);
+        return { status: 201, body: { data: customerNeedRecord(one('SELECT * FROM customer_needs WHERE id = ?', created)) }, teams: issue ? [issue.team_id] : projectTeamIds(id) };
       });
     }
     default: return assert(false, 'Not found. The API reference in API.md lists every address.', 404);

@@ -18,6 +18,7 @@ export function initiativeDirectorySettings(saved = {}) {
 export const projectSorts = [
   { id: 'name', name: 'Name' }, { id: 'priority', name: 'Priority' }, { id: 'lead', name: 'Lead' },
   { id: 'target', name: 'Target date' }, { id: 'issues', name: 'Issues' }, { id: 'status', name: 'Status' },
+  { id: 'customers', name: 'Customer count' }, { id: 'revenue', name: 'Customer revenue' },
 ];
 export const projectStatusCategories = { planned: 'Planned', started: 'In progress', completed: 'Completed' };
 export const defaultProjectStatus = 'Planned';
@@ -36,6 +37,7 @@ export const projectListColumns = {
   lead: { name: 'Lead', width: 64, sortable: true }, members: { name: 'Members', width: 98 }, assignees: { name: 'Assignees', width: 98 },
   target: { name: 'Target date', width: 104, sortable: true }, issues: { name: 'Issues', width: 65, sortable: true },
   status: { name: 'Status', width: 80, sortable: true }, dependencies: { name: 'Dependencies', width: 276 },
+  customers: { name: 'Customers', width: 140, sortable: true },
 };
 export const projectViewFilters = ['status', 'priority', 'health', 'initiative', 'lead', 'label', 'dependency'];
 export const projectLabelGroupKey = id => `group:${id}`;

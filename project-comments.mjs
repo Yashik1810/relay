@@ -4,14 +4,17 @@ import { notifyProjectComment } from './notifications.mjs';
 import { assert } from './validation.mjs';
 import { canDiscussProject, canSeeProject, projectRow } from './workspace.mjs';
 
+// Returns a project the person may comment on or add customer requests to.
+export function openProject(actor, id) {
+  assert(canSeeProject(actor, id), 'Project not found.', 404);
+  assert(canDiscussProject(actor, id), 'You cannot add to this project.', 403);
+  return projectRow(id);
+}
+
 export const projectDiscussion = pageDiscussion({
   table: 'project_comments', reactions: 'project_comment_reactions', page: 'project_id',
   related: [['project_comment_reactions', 'comment_id'], ['project_comment_notifications', 'project_comment_id'], ['pending_inbox_notices', 'project_comment_id']],
-  open(actor, id) {
-    assert(canSeeProject(actor, id), 'Project not found.', 404);
-    assert(canDiscussProject(actor, id), 'You cannot comment on this project.', 403);
-    return projectRow(id);
-  },
+  open: openProject,
   notify: notifyProjectComment,
 });
 
